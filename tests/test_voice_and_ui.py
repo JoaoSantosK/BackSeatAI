@@ -1,0 +1,1111 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
+
+from audio.audio_engine import AudioEngine, FRAME_SAMPLES, SAMPLE_RATE, VOICE_PRESETS
+from audio.stt_client import GroqWhisperSTT, STTRouter
+from brain.gemini_client import GeminiBrain
+from core.config_manager import (
+    ConfigManager,
+    DEFAULT_CONFIG,
+    default_notes_path,
+    get_config_dir,
+    get_persistent_config_path,
+    resource_path,
+)
+from core.hotkey_utils import (
+    build_hotkey_string,
+    format_hotkey_label,
+    format_hotkey_string_as_label,
+    is_modifier_only_event,
+    is_single_key_hotkey,
+    normalize_hotkey_string,
+    parse_hotkey_string,
+    qkeyevent_to_pynput_hotkey,
+)
+from skills.fast_router import FastCommandRouter
+from skills.text_normalizer import normalize_open_application_command
+from ui.sidebar import CircularCloseButton, ClosePopup, SidebarWindow
+from ui.settings_dialog import HotkeyCaptureEdit, SettingsDialog
+
+import main as main_module
+from main import BackseatController
+
+
+APP = QApplication.instance() or QApplication([])
+
+
+class FakeConfig:
+    def __init__(self):
+        self.values = {"wake_word": "", "wake_word_aliases": []}
+
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+
+class FakeSTTConfig:
+    def get(self, key, default=None):
+        return {"groq_api_key": "test-key", "groq_whisper_model": "whisper-large-v3"}.get(key, default)
+
+
+class FakeTools:
+    def __init__(self):
+        self.calls = []
+        self.os = SimpleNamespace(open_url=lambda _url: None)
+
+    def execute(self, name, **kwargs):
+        self.calls.append((name, kwargs))
+        return "ok"
+
+
+class _FakeFollowUpTimer:
+    def __init__(self):
+        self.started = []
+
+    def start(self, ms):
+        self.started.append(ms)
+
+    def stop(self):
+        pass
+
+
+class _FakeTriggerAudio:
+    def __init__(self):
+        self.trigger_calls = []
+
+    def trigger_listening(self, is_follow_up=False, origin="manual"):
+        self.trigger_calls.append({"is_follow_up": is_follow_up, "origin": origin})
+
+
+class VoiceAndUITests(unittest.TestCase):
+    def test_voice_app_commands_route_to_canonical_apps(self):
+        tools = FakeTools()
+        router = FastCommandRouter(tools, FakeConfig())
+        cases = {
+            "abrir chrome": "chrome",
+            "abre o crome": "chrome",
+            "abrir google cromo": "chrome",
+            "abre o crone aí": "chrome",
+            "abrir vscode": "vscode",
+            "abrir vs code": "vscode",
+            "abre o vê esse code": "vscode",
+            "abrir vescode": "vscode",
+            "abre o best code por favor": "vscode",
+        }
+        for utterance, expected in cases.items():
+            with self.subTest(utterance=utterance):
+                handled, response, _skip_tts = router.route(utterance)
+                self.assertTrue(handled)
+                self.assertEqual(response, "ok")
+                self.assertEqual(tools.calls[-1], ("open_application", {"app_name": expected}))
+                self.assertEqual(normalize_open_application_command(utterance), expected)
+
+    def test_unknown_open_targets_are_not_mistaken_for_apps(self):
+        self.assertIsNone(normalize_open_application_command("abrir meu projeto novo"))
+
+    def test_current_time_fast_route_keeps_tts_enabled(self):
+        router = FastCommandRouter(FakeTools())
+        handled, response, skip_tts = router.route("Qual o horário atual?")
+        self.assertTrue(handled)
+        self.assertEqual(response, "ok")
+        self.assertFalse(skip_tts)
+
+    def test_fast_router_calculates_simple_arithmetic_safely(self):
+        router = FastCommandRouter(FakeTools())
+        handled, response, skip_tts = router.route("Quanto é 15 + 15?")
+        self.assertTrue(handled)
+        self.assertEqual(response, "30")
+        self.assertFalse(skip_tts)
+
+        handled, response, _skip_tts = router.route("12 / 4 + 2")
+        self.assertTrue(handled)
+        self.assertEqual(response, "5")
+
+    def test_fast_router_rejects_non_arithmetic_python_expressions(self):
+        router = FastCommandRouter(FakeTools())
+        handled, _response, _skip_tts = router.route("__import__('os').system('echo unsafe')")
+        self.assertFalse(handled)
+
+    def test_fast_router_searches_locally_on_google_youtube_and_github(self):
+        tools = FakeTools()
+        router = FastCommandRouter(tools, FakeConfig())
+        cases = {
+            "pesquisa clima em são paulo": ("clima em sao paulo", "google"),
+            "procura lo-fi no youtube": ("lo-fi", "youtube"),
+            "busca projeto no github": ("projeto", "github"),
+        }
+        for utterance, expected in cases.items():
+            with self.subTest(utterance=utterance):
+                handled, response, skip_tts = router.route(utterance)
+                self.assertTrue(handled)
+                self.assertEqual(response, "ok")
+                self.assertFalse(skip_tts)
+                self.assertEqual(tools.calls[-1], ("web_search", {"query": expected[0], "engine": expected[1]}))
+
+    def test_fast_router_opens_a_site_without_losing_url_punctuation(self):
+        tools = FakeTools()
+        opened = []
+        tools.os.open_url = opened.append
+        router = FastCommandRouter(tools, FakeConfig())
+
+        handled, response, skip_tts = router.route("hey jarvis abre o site https://example.com/docs")
+
+        self.assertTrue(handled)
+        self.assertEqual(response, "Abrindo https://example.com/docs.")
+        self.assertFalse(skip_tts)
+        self.assertEqual(opened, ["https://example.com/docs"])
+
+    def test_gemini_audio_history_is_replaced_with_light_text_and_keeps_turn_order(self):
+        class Config:
+            def get(self, key, default=None):
+                return {"wake_word": "hey jarvis", "assistant_name": "BackseatAI"}.get(key, default)
+
+        class Tools:
+            def get_tools(self):
+                return []
+
+        brain = object.__new__(GeminiBrain)
+        brain._client = object()
+        brain.config = Config()
+        brain.tools_registry = Tools()
+        brain._history = []
+        brain._model = "gemini-3.5-flash-lite"
+        brain._fallback_models = []
+        brain._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+        model_content = __import__("google.genai", fromlist=["types"]).types.Content(
+            role="model", parts=[__import__("google.genai", fromlist=["types"]).types.Part.from_text(text="Entendido.")]
+        )
+        histories_sent = []
+
+        def generate(contents, _config):
+            histories_sent.append(list(contents))
+            return SimpleNamespace(candidates=[SimpleNamespace(content=model_content)])
+
+        brain._generate_with_retry = generate
+
+        response = brain._ask_loop(is_audio=True, wav_bytes=b"fake wav data")
+
+        self.assertEqual(response, "Entendido.")
+        self.assertEqual([turn.role for turn in brain._history], ["user", "model"])
+        self.assertTrue(all(
+            getattr(part, "inline_data", None) is None
+            for turn in brain._history
+            for part in turn.parts
+        ))
+        user_text = [part.text for part in brain._history[0].parts if getattr(part, "text", None)]
+        self.assertEqual(len(user_text), 2)
+        self.assertEqual(user_text[-1], "[Comando de voz do usuário]")
+
+        self.assertEqual(brain._ask_loop(user_text="pergunta de follow-up"), "Entendido.")
+        self.assertEqual([turn.role for turn in histories_sent[-1]], ["user", "model", "user"])
+        self.assertTrue(all(
+            getattr(part, "inline_data", None) is None
+            for turn in histories_sent[-1]
+            for part in turn.parts
+        ))
+
+    def test_groq_defaults_to_turbo_model(self):
+        class Config:
+            def get(self, key, default=None):
+                return {"groq_api_key": "test-key"}.get(key, default)
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"text": "abrir VS Code"}
+
+        stt = GroqWhisperSTT(Config())
+        with patch.object(stt._session, "post", return_value=Response()) as post:
+            self.assertEqual(stt.transcribe(b"wav"), "abrir VS Code")
+        self.assertEqual(post.call_args.kwargs["data"]["model"], "whisper-large-v3-turbo")
+
+    def test_gemini_invalid_argument_does_not_sleep_or_retry(self):
+        class InvalidArgumentError(Exception):
+            code = 400
+
+        class Models:
+            calls = 0
+
+            def generate_content(self, **_kwargs):
+                self.calls += 1
+                raise InvalidArgumentError("400 INVALID_ARGUMENT: bad parameter")
+
+        class Client:
+            models = Models()
+
+        brain = object.__new__(GeminiBrain)
+        brain._client = Client()
+        brain._model = "gemini-test"
+        brain._fallback_models = ["gemini-fallback"]
+        brain._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+        config = type("Config", (), {"model_dump": lambda self, **_kwargs: {}})()
+
+        with patch("brain.gemini_client.time.sleep") as sleep:
+            self.assertIsNone(brain._generate_with_retry([], config))
+        self.assertEqual(brain._client.models.calls, 1)
+        sleep.assert_not_called()
+
+    def test_groq_falls_back_from_large_v3_to_turbo(self):
+        class Response:
+            def __init__(self, text="", error=False):
+                self.text = text
+                self.error = error
+
+            def raise_for_status(self):
+                if self.error:
+                    import requests
+                    raise requests.HTTPError("rate limit")
+
+            def json(self):
+                return {"text": self.text}
+
+        stt = GroqWhisperSTT(FakeSTTConfig())
+        models = []
+
+        def post(*_args, **kwargs):
+            model = kwargs["data"]["model"]
+            models.append(model)
+            return Response(error=model == "whisper-large-v3") if len(models) == 1 else Response("abrir VS Code")
+
+        with patch.object(stt._session, "post", side_effect=post):
+            self.assertEqual(stt.transcribe(b"wav"), "abrir VS Code")
+        self.assertEqual(models, ["whisper-large-v3", "whisper-large-v3-turbo"])
+
+    def test_close_button_matches_mute_and_opens_confirmation_popup(self):
+        config = ConfigManager("/dev/null/backseatai-test-config.json")
+        config._config = dict(DEFAULT_CONFIG)
+        config._config["island_position"] = "top_center"
+        sidebar = SidebarWindow(config, object())
+        self.assertIsInstance(sidebar._close_btn, CircularCloseButton)
+        self.assertEqual(sidebar._close_btn.size(), sidebar._mute_btn.size())
+        self.assertEqual(sidebar._close_btn.width(), sidebar._close_btn.height())
+
+        sidebar._close_btn.click()
+        APP.processEvents()
+        popup = sidebar._close_popup
+        self.assertIsInstance(popup, ClosePopup)
+        self.assertEqual(popup.findChild(QLabel).text(), "Deseja fechar?")
+        clicked = []
+        popup.confirmed.connect(lambda: clicked.append(True))
+        yes_button = next(button for button in popup.findChildren(QPushButton) if button.text() == "Sim")
+        yes_button.click()
+        APP.processEvents()
+        self.assertEqual(clicked, [True])
+        sidebar.close()
+
+    def test_settings_dialog_exposes_and_loads_both_whisper_models(self):
+        config = ConfigManager("/dev/null/backseatai-test-config.json")
+        config._config = dict(DEFAULT_CONFIG)
+        config._config["groq_whisper_model"] = "whisper-large-v3-turbo"
+        dialog = SettingsDialog(config, object())
+        self.assertEqual(dialog.combo_groq_model.count(), 2)
+        self.assertEqual(dialog.combo_groq_model.currentData(), "whisper-large-v3-turbo")
+        dialog.close()
+
+    def test_voice_profiles_sync_and_test_uses_current_selection(self):
+        config = ConfigManager("/dev/null/backseatai-test-config.json")
+        config._config = dict(DEFAULT_CONFIG)
+        dialog = SettingsDialog(config, object())
+        self.assertEqual(dialog.combo_voice_profile.count(), 4)
+        requested = []
+        dialog.test_voice_requested.connect(requested.append)
+        dialog.combo_voice_profile.setCurrentIndex(dialog.combo_voice_profile.findData("vision"))
+        self.assertEqual(dialog.edt_voice.text(), VOICE_PRESETS["vision"]["voice"])
+        dialog.btn_test_voice.click()
+        self.assertEqual(requested, ["vision"])
+        dialog.close()
+
+    def test_clean_tts_removes_markdown_urls_and_truncates_on_sentence(self):
+        clean = AudioEngine._clean_tts(
+            "**Olá** [mundo](https://example.com) https://example.org #teste `código`"
+        )
+        self.assertEqual(clean, "Olá mundo teste código")
+        long_text = "Primeira frase completa. " + ("palavra " * 100) + " Última frase."
+        clipped = AudioEngine._clean_tts(long_text)
+        self.assertLessEqual(len(clipped), 500)
+        self.assertTrue(clipped.endswith("."))
+
+    def test_stealth_blocks_speak_and_cancel_invalidates_tts_generation(self):
+        config = FakeConfig()
+        config.values["stealth_mode"] = True
+        engine = AudioEngine(config)
+        with patch("audio.audio_engine.sd.stop") as stop:
+            engine.speak("Não deve falar")
+            self.assertEqual(engine._tts_generation, 0)
+            config.values["stealth_mode"] = False
+            engine.cancel_tts()
+        self.assertEqual(engine._tts_generation, 1)
+        stop.assert_called_once()
+        engine._wake.close()
+
+    def test_audio_engine_preroll_and_final_wav_padding(self):
+        with patch.object(AudioEngine, "_save_debug_capture", staticmethod(lambda _pcm: None)):
+            engine = AudioEngine(FakeConfig())
+            self.assertGreaterEqual(engine._pre_roll.maxlen * FRAME_SAMPLES / SAMPLE_RATE, 0.450)
+
+            engine._recording = [np.full(FRAME_SAMPLES, 1000, dtype=np.int16) for _ in range(60)]
+            engine._silence_frames = 25
+            captured = []
+            engine.audio_command_captured.connect(lambda wav_bytes, _text: captured.append(wav_bytes))
+            engine._finish_capture()
+            self.assertEqual(len(captured), 1)
+            with wave.open(io.BytesIO(captured[0]), "rb") as wav_file:
+                self.assertEqual(wav_file.getframerate(), SAMPLE_RATE)
+                pcm = np.frombuffer(wav_file.readframes(wav_file.getnframes()), dtype=np.int16)
+            pad_samples = round(0.150 * SAMPLE_RATE)
+            self.assertTrue(np.all(pcm[:pad_samples] == 0))
+            self.assertTrue(np.all(pcm[-pad_samples:] == 0))
+            self.assertLessEqual(int(np.max(np.abs(pcm.astype(np.int32)))), round(0.75 * 32767))
+            engine._wake.close()
+
+    def test_fast_router_web_search_natural_phrasings_and_conversational_safety(self):
+        tools = FakeTools()
+        router = FastCommandRouter(tools, FakeConfig())
+        positives = {
+            "pesquisa python no google": ("python", "google"),
+            "busca python no google": ("python", "google"),
+            "procura python no google": ("python", "google"),
+            "pesquisa lo-fi no youtube": ("lo-fi", "youtube"),
+            "busca musica no youtube": ("musica", "youtube"),
+            "procura video no youtube": ("video", "youtube"),
+            "pesquisar receita de bolo": ("receita de bolo", "google"),
+        }
+        for utterance, expected in positives.items():
+            with self.subTest(utterance=utterance):
+                handled, response, skip_tts = router.route(utterance)
+                self.assertTrue(handled)
+                self.assertEqual(response, "ok")
+                self.assertFalse(skip_tts)
+                self.assertEqual(
+                    tools.calls[-1],
+                    ("web_search", {"query": expected[0], "engine": expected[1]}),
+                )
+
+        # Perguntas conversacionais comuns não devem virar busca automática.
+        for utterance in (
+            "como pesquisar em python",
+            "o que e busca binaria",
+            "voce pode pesquisar isso",
+        ):
+            with self.subTest(negative=utterance):
+                handled, _response, _skip_tts = router.route(utterance)
+                self.assertFalse(handled)
+
+    def test_groq_stt_reuses_http_session_with_bounded_timeout(self):
+        import requests as _requests
+
+        class Config:
+            def get(self, key, default=None):
+                return {"groq_api_key": "test-key"}.get(key, default)
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"text": "abrir VS Code"}
+
+        stt = GroqWhisperSTT(Config())
+        # Conexão reutilizada (keep-alive) em vez de abrir socket por requisição.
+        self.assertIsInstance(stt._session, _requests.Session)
+        with patch.object(stt._session, "post", return_value=Response()) as post:
+            self.assertEqual(stt.transcribe(b"wav"), "abrir VS Code")
+        timeout = post.call_args.kwargs["timeout"]
+        self.assertGreaterEqual(timeout, 10)
+        self.assertLessEqual(timeout, 15)
+
+    def test_gemini_strips_audio_history_even_when_generation_fails(self):
+        class Config:
+            def get(self, key, default=None):
+                return {"wake_word": "hey jarvis", "assistant_name": "BackseatAI"}.get(key, default)
+
+        class Tools:
+            def get_tools(self):
+                return []
+
+        brain = object.__new__(GeminiBrain)
+        brain._client = object()
+        brain.config = Config()
+        brain.tools_registry = Tools()
+        brain._history = []
+        brain._model = "gemini-3.5-flash-lite"
+        brain._fallback_models = []
+        brain._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+        # Força o caminho de retorno antecipado (servidor indisponível) para
+        # validar que o bloco finally limpa o áudio mesmo sem sucesso.
+        brain._generate_with_retry = lambda _contents, _config: None
+
+        response = brain._ask_loop(is_audio=True, wav_bytes=b"fake wav data", fallback_text="")
+
+        self.assertIn("Gemini", response)
+        self.assertEqual([turn.role for turn in brain._history], ["user"])
+        self.assertTrue(all(
+            getattr(part, "inline_data", None) is None
+            for turn in brain._history
+            for part in turn.parts
+        ))
+        texts = [part.text for part in brain._history[0].parts if getattr(part, "text", None)]
+        self.assertIn("[Comando de voz do usuário]", texts)
+
+    # ------------------------------------------------------------------ #
+    # Follow-up pós-TTS, origens de escuta e cooldown de wake word
+    # ------------------------------------------------------------------ #
+    def test_follow_up_disabled_by_default(self):
+        self.assertIn("follow_up_enabled", DEFAULT_CONFIG)
+        self.assertFalse(DEFAULT_CONFIG["follow_up_enabled"])
+
+    def test_follow_up_not_scheduled_when_disabled(self):
+        controller = SimpleNamespace(
+            config=FakeConfig(),
+            audio=_FakeTriggerAudio(),
+            _follow_up_timer=_FakeFollowUpTimer(),
+        )
+        # JSON/deep-merge já garante o default, mas o gate explícito também vale.
+        controller.config.values["follow_up_enabled"] = False
+        BackseatController._schedule_follow_up(controller, 6)
+        self.assertEqual(controller._follow_up_timer.started, [])
+        BackseatController._follow_up_stop(controller)
+        self.assertEqual(controller.audio.trigger_calls, [])
+
+    def test_follow_up_opens_after_short_cooldown_when_enabled(self):
+        config = FakeConfig()
+        config.values["follow_up_enabled"] = True
+        controller = SimpleNamespace(
+            config=config,
+            audio=_FakeTriggerAudio(),
+            _follow_up_timer=_FakeFollowUpTimer(),
+        )
+        BackseatController._schedule_follow_up(controller, 6)
+        # Abre a escuta após um curto cooldown antieco, NUNCA esperando follow_up_seconds.
+        self.assertEqual(controller._follow_up_timer.started, [main_module.FOLLOW_UP_COOLDOWN_MS])
+        self.assertLess(main_module.FOLLOW_UP_COOLDOWN_MS, 6000)
+        BackseatController._follow_up_stop(controller)
+        self.assertEqual(
+            controller.audio.trigger_calls,
+            [{"is_follow_up": True, "origin": "follow_up"}],
+        )
+
+    def test_hotkey_and_ui_listening_origins_are_distinguished(self):
+        controller = SimpleNamespace(config=FakeConfig(), audio=_FakeTriggerAudio())
+        BackseatController._process_command(controller, "__HOTKEY__")
+        BackseatController._process_command(controller, "__MIC__")
+        self.assertEqual(
+            [call["origin"] for call in controller.audio.trigger_calls],
+            ["hotkey", "ui"],
+        )
+        self.assertTrue(all(call["is_follow_up"] is False for call in controller.audio.trigger_calls))
+
+    def test_trigger_listening_logs_origin_tag(self):
+        cases = {"hotkey": "[Hotkey]", "ui": "[UI]", "follow_up": "[FollowUp]", "manual": "[Audio]"}
+        for origin, tag in cases.items():
+            with self.subTest(origin=origin):
+                engine = AudioEngine(FakeConfig())
+                try:
+                    with patch.object(engine, "play_chime"):
+                        with patch("sys.stdout", new_callable=io.StringIO) as out:
+                            engine.trigger_listening(is_follow_up=(origin == "follow_up"), origin=origin)
+                    log = out.getvalue()
+                    self.assertIn(tag, log)
+                    self.assertIn(f"origem={origin}", log)
+                    self.assertEqual(engine.state, "listening")
+                finally:
+                    engine._wake.close()
+
+    def test_wake_detector_cooldown_is_armed_after_reset(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            self.assertGreater(AudioEngine.POST_TTS_WAKE_COOLDOWN, 0.0)
+            engine._reset_wake_detector(cooldown=AudioEngine.POST_TTS_WAKE_COOLDOWN)
+            self.assertGreater(engine._wake._cooldown_until, time.monotonic())
+            # Sem cooldown o reset continua limpando o estado (uso no unmute).
+            engine._reset_wake_detector()
+            self.assertEqual(engine._wake._cooldown_until, 0.0)
+        finally:
+            engine._wake.close()
+
+
+def _key_event(key, modifiers=Qt.KeyboardModifier.NoModifier, text=""):
+    """Constroi um ``QKeyEvent`` de KeyPress para os testes de captura."""
+    return QKeyEvent(QEvent.Type.KeyPress, key, modifiers, text)
+
+
+class _FakeSignal:
+    def __init__(self):
+        self.emitted = []
+
+    def emit(self, value=None):
+        self.emitted.append(value)
+
+
+class _FakeGlobalHotKeys:
+    instances = []
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.stopped = False
+        _FakeGlobalHotKeys.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def join(self):
+        return None
+
+    def stop(self):
+        self.stopped = True
+
+
+class _SyncThread:
+    """Thread fake que executa o target de forma sincrona (sem bloquear)."""
+
+    def __init__(self, target=None, daemon=None, name=None, **_kwargs):
+        self._target = target
+
+    def start(self):
+        if self._target is not None:
+            self._target()
+
+    def is_alive(self):
+        return False
+
+    def join(self, timeout=None):
+        return None
+
+
+class HotkeyConfigTests(unittest.TestCase):
+    # ------------------------ conversao pura ------------------------- #
+    def test_default_config_has_manual_listen_hotkey(self):
+        self.assertIn("manual_listen_hotkey", DEFAULT_CONFIG)
+        self.assertEqual(DEFAULT_CONFIG["manual_listen_hotkey"], "<ctrl>+<space>")
+
+    def test_parse_build_and_label_round_trip(self):
+        cases = {
+            "<ctrl>+<space>": ({"ctrl"}, "space"),
+            "<alt>+<f8>": ({"alt"}, "f8"),
+            "<ctrl>+p": ({"ctrl"}, "p"),
+            "<ctrl>+\\": ({"ctrl"}, "\\"),
+            "z": (set(), "z"),
+            "": (set(), None),
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                parsed = parse_hotkey_string(raw)
+                self.assertEqual(parsed, expected)
+                self.assertEqual(build_hotkey_string(*parsed), raw)
+
+    def test_symbols_use_raw_char_and_named_keys_use_angle_brackets(self):
+        # pynput rejeita <\>; simbolos crus vao sem <...>.
+        self.assertEqual(build_hotkey_string({"ctrl"}, "\\"), "<ctrl>+\\")
+        self.assertEqual(build_hotkey_string({"ctrl"}, "f8"), "<ctrl>+<f8>")
+        self.assertEqual(build_hotkey_string({"ctrl"}, ""), "")
+        self.assertEqual(build_hotkey_string({"alt"}, "space"), "<alt>+<space>")
+
+    def test_readable_labels(self):
+        self.assertEqual(format_hotkey_label({"ctrl"}, "p"), "Ctrl + P")
+        self.assertEqual(format_hotkey_label(set(), "z"), "Z")
+        self.assertEqual(format_hotkey_label({"alt"}, "space"), "Alt + Espaco")
+        self.assertEqual(format_hotkey_label({"ctrl", "shift"}, "k"), "Ctrl + Shift + K")
+        self.assertEqual(format_hotkey_string_as_label("<ctrl>+<space>"), "Ctrl + Espaco")
+        self.assertEqual(format_hotkey_string_as_label(""), "")
+        self.assertEqual(format_hotkey_string_as_label("<f8>"), "F8")
+
+    def test_qkeyevent_conversion_single_key_and_combos(self):
+        cases = [
+            (_key_event(Qt.Key_P, Qt.KeyboardModifier.ControlModifier, "p"), "<ctrl>+p"),
+            (_key_event(Qt.Key_Z, Qt.KeyboardModifier.NoModifier, "z"), "z"),
+            (_key_event(Qt.Key_Backslash, Qt.KeyboardModifier.ControlModifier, "\\"), "<ctrl>+\\"),
+            (_key_event(Qt.Key_F8, Qt.KeyboardModifier.NoModifier, ""), "<f8>"),
+            (_key_event(Qt.Key_Space, Qt.KeyboardModifier.AltModifier, " "), "<alt>+<space>"),
+            (
+                _key_event(
+                    Qt.Key_K,
+                    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+                    "K",
+                ),
+                "<ctrl>+<shift>+k",
+            ),
+        ]
+        for event, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(qkeyevent_to_pynput_hotkey(event), expected)
+
+    def test_qkeyevent_uses_keycode_when_ctrl_text_is_control_char(self):
+        # Em eventos reais com Ctrl o text() pode vir como char de controle; o
+        # mapeamento deve cair no key code (Qt.Key_P -> 'p').
+        event = _key_event(Qt.Key_P, Qt.KeyboardModifier.ControlModifier, "\x10")
+        self.assertEqual(qkeyevent_to_pynput_hotkey(event), "<ctrl>+p")
+
+    def test_modifier_only_events_are_not_hotkeys(self):
+        for key in (Qt.Key_Control, Qt.Key_Alt, Qt.Key_Shift, Qt.Key_AltGr):
+            with self.subTest(key=key):
+                self.assertTrue(
+                    is_modifier_only_event(_key_event(key, Qt.KeyboardModifier.ControlModifier, ""))
+                )
+        self.assertFalse(
+            is_modifier_only_event(_key_event(Qt.Key_P, Qt.KeyboardModifier.ControlModifier, "p"))
+        )
+
+    def test_normalize_rejects_invalid_and_modifier_only(self):
+        self.assertEqual(normalize_hotkey_string("<ctrl>+<space>"), "<ctrl>+<space>")
+        self.assertEqual(normalize_hotkey_string("<ctrl>+\\"), "<ctrl>+\\")
+        self.assertEqual(normalize_hotkey_string("z"), "z")
+        # Apenas modificador -> invalido (desativado).
+        self.assertEqual(normalize_hotkey_string("<ctrl>"), "")
+        self.assertEqual(normalize_hotkey_string(""), "")
+        self.assertEqual(normalize_hotkey_string(None), "")
+
+    def test_is_single_key_hotkey(self):
+        self.assertTrue(is_single_key_hotkey("z"))
+        self.assertTrue(is_single_key_hotkey("f8"))
+        self.assertFalse(is_single_key_hotkey("<ctrl>+z"))
+        self.assertFalse(is_single_key_hotkey(""))
+
+    # ------------------------ UI: SettingsDialog -------------------- #
+    def _make_dialog(self, hotkey="<ctrl>+<space>", os_adapter=None):
+        config = ConfigManager(os.path.join(tempfile.gettempdir(), "backseatai_hotkey_test.json"))
+        config._config = dict(DEFAULT_CONFIG)
+        config._config["manual_listen_hotkey"] = hotkey
+        return SettingsDialog(config, os_adapter if os_adapter is not None else object())
+
+    def test_hotkey_widget_reports_recording_state(self):
+        dialog = self._make_dialog()
+        started, finished = [], []
+        dialog.hotkey_recording_started.connect(lambda: started.append(True))
+        dialog.hotkey_recording_finished.connect(lambda: finished.append(True))
+        dialog.btn_change_hotkey.click()
+        APP.processEvents()
+        self.assertTrue(dialog.edt_hotkey.is_recording())
+        self.assertEqual(started, [True])
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_P, Qt.KeyboardModifier.ControlModifier, "p")
+        )
+        self.assertFalse(dialog.edt_hotkey.is_recording())
+        self.assertEqual(finished, [True])
+        dialog.close()
+
+    def test_hotkey_capture_combo_single_key_and_display(self):
+        dialog = self._make_dialog()
+        dialog._on_change_hotkey()
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_P, Qt.KeyboardModifier.ControlModifier, "p")
+        )
+        self.assertEqual(dialog._hotkey_pending, "<ctrl>+p")
+        self.assertEqual(dialog.edt_hotkey.text(), "Ctrl + P")
+        # Tecla unica -> salva e mostra o aviso discreto.
+        dialog._on_change_hotkey()
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_Z, Qt.KeyboardModifier.NoModifier, "z")
+        )
+        self.assertEqual(dialog._hotkey_pending, "z")
+        self.assertEqual(dialog.edt_hotkey.text(), "Z")
+        self.assertFalse(dialog.lbl_hotkey_warning.isHidden())
+        dialog.close()
+
+    def test_hotkey_escape_cancels_without_change(self):
+        dialog = self._make_dialog(hotkey="<ctrl>+p")
+        dialog._on_change_hotkey()
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_Escape, Qt.KeyboardModifier.NoModifier, "")
+        )
+        self.assertEqual(dialog._hotkey_pending, "<ctrl>+p")
+        self.assertEqual(dialog.edt_hotkey.text(), "Ctrl + P")
+        self.assertFalse(dialog.edt_hotkey.is_recording())
+        dialog.close()
+
+    def test_hotkey_clear_disables_and_hides_warning(self):
+        dialog = self._make_dialog(hotkey="z")
+        self.assertFalse(dialog.lbl_hotkey_warning.isHidden())
+        dialog.btn_clear_hotkey.click()
+        self.assertEqual(dialog._hotkey_pending, "")
+        self.assertEqual(dialog.edt_hotkey.text(), "Desativado")
+        self.assertTrue(dialog.lbl_hotkey_warning.isHidden())
+        self.assertFalse(dialog.btn_clear_hotkey.isEnabled())
+        dialog.close()
+
+    def test_hotkey_modifier_only_press_keeps_recording(self):
+        dialog = self._make_dialog()
+        dialog._on_change_hotkey()
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_Control, Qt.KeyboardModifier.ControlModifier, "")
+        )
+        self.assertTrue(dialog.edt_hotkey.is_recording())
+        self.assertEqual(dialog.edt_hotkey.text(), "Pressione a tecla ou combinação...")
+        dialog.close()
+
+    def test_hotkey_persisted_to_config_on_save(self):
+        class _FakeOS:
+            def set_autostart(self, _enabled):
+                return None
+
+        dialog = self._make_dialog(os_adapter=_FakeOS())
+        dialog._hotkey_pending = "<alt>+<f8>"
+        dialog._on_save()
+        self.assertEqual(dialog.config.get("manual_listen_hotkey"), "<alt>+<f8>")
+        dialog.close()
+
+    def test_backslash_combo_round_trips_through_dialog(self):
+        dialog = self._make_dialog()
+        dialog._on_change_hotkey()
+        dialog.edt_hotkey.keyPressEvent(
+            _key_event(Qt.Key_Backslash, Qt.KeyboardModifier.ControlModifier, "\\")
+        )
+        self.assertEqual(dialog._hotkey_pending, "<ctrl>+\\")
+        self.assertEqual(dialog.edt_hotkey.text(), "Ctrl + \\")
+        dialog.close()
+
+    # ------------------------ controller (main.py) ------------------ #
+    def _make_controller(self, hotkey):
+        config = FakeConfig()
+        config.values["manual_listen_hotkey"] = hotkey
+        controller = SimpleNamespace(
+            config=config,
+            notify_tray=_FakeSignal(),
+            command_text=_FakeSignal(),
+            _hotkeys=None,
+            _hotkey_thread=None,
+            _hotkeys_paused=False,
+            _on_hotkey=lambda: None,
+        )
+        controller._start_hotkeys = lambda: BackseatController._start_hotkeys(controller)
+        return controller
+
+    def test_controller_hotkey_pause_blocks_trigger(self):
+        controller = SimpleNamespace(_hotkeys_paused=False, command_text=_FakeSignal())
+        BackseatController._pause_hotkeys(controller)
+        BackseatController._on_hotkey(controller)
+        self.assertEqual(controller.command_text.emitted, [])
+        BackseatController._resume_hotkeys(controller)
+        BackseatController._on_hotkey(controller)
+        self.assertEqual(controller.command_text.emitted, ["__HOTKEY__"])
+
+    def test_controller_start_hotkeys_disabled_on_empty(self):
+        controller = self._make_controller("")
+        BackseatController._start_hotkeys(controller)
+        self.assertIsNone(controller._hotkey_thread)
+        self.assertIsNone(controller._hotkeys)
+
+    def test_controller_registers_only_chosen_hotkey(self):
+        _FakeGlobalHotKeys.instances = []
+        controller = self._make_controller("<ctrl>+p")
+        with patch("pynput.keyboard.GlobalHotKeys", _FakeGlobalHotKeys), patch.object(
+            main_module.threading, "Thread", _SyncThread
+        ):
+            BackseatController._start_hotkeys(controller)
+        self.assertEqual(list(_FakeGlobalHotKeys.instances[-1].mapping.keys()), ["<ctrl>+p"])
+
+    def test_controller_reload_stops_previous_and_registers_new(self):
+        _FakeGlobalHotKeys.instances = []
+        controller = self._make_controller("<ctrl>+p")
+        with patch("pynput.keyboard.GlobalHotKeys", _FakeGlobalHotKeys), patch.object(
+            main_module.threading, "Thread", _SyncThread
+        ):
+            BackseatController._start_hotkeys(controller)
+            first = controller._hotkeys
+            controller.config.values["manual_listen_hotkey"] = "<alt>+<f8>"
+            BackseatController._reload_hotkeys(controller)
+        self.assertTrue(first.stopped)
+        self.assertIsNot(first, controller._hotkeys)
+        self.assertEqual(list(controller._hotkeys.mapping.keys()), ["<alt>+<f8>"])
+
+
+class ApiKeyCleanupTests(unittest.TestCase):
+    """Limpeza real de chaves de API em disco, memória e componentes ativos."""
+
+    _KEY_ENV_VARS = ("GEMINI_API_KEY", "GROQ_API_KEY", "DEEPGRAM_API_KEY")
+
+    class _KeyConfig:
+        """Config fake que COMPARTILHA o dict (mutações ficam visíveis)."""
+
+        def __init__(self, values):
+            # Mantém a referência (sem cópia) para que '' atribuído no teste
+            # seja observado por reload()/is_configured() dos componentes.
+            self.values = values
+
+        def get(self, key, default=None):
+            return self.values.get(key, default)
+
+    def setUp(self):
+        # Isola as variáveis de ambiente de chaves entre testes.
+        self._saved_env = {var: os.environ.get(var) for var in self._KEY_ENV_VARS}
+        for var in self._KEY_ENV_VARS:
+            os.environ.pop(var, None)
+
+    def tearDown(self):
+        for var, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
+
+    def _make_config(self, **overrides):
+        config = ConfigManager(os.path.join(tempfile.mkdtemp(), "config.json"))
+        config._config = json.loads(json.dumps(DEFAULT_CONFIG))
+        config._config.update(overrides)
+        return config
+
+    def _make_dialog(self, config):
+        class _FakeOS:
+            def set_autostart(self, _enabled):
+                return None
+
+        return SettingsDialog(config, _FakeOS())
+
+    def test_clearing_key_fields_persists_empty_and_clears_memory(self):
+        config = self._make_config(
+            gemini_api_key="old-gemini",
+            groq_api_key="old-groq",
+            deepgram_api_key="old-deepgram",
+            spotify={"client_id": "cid", "client_secret": "sec", "redirect_uri": "http://127.0.0.1:8888/callback"},
+        )
+        dialog = self._make_dialog(config)
+        self.assertEqual(dialog.edt_gemini.text(), "old-gemini")
+        self.assertEqual(dialog.edt_groq.text(), "old-groq")
+
+        # Usuário apaga os campos e clica em Salvar.
+        dialog.edt_gemini.clear()
+        dialog.edt_groq.clear()
+        dialog.edt_deepgram.clear()
+        dialog.edt_spotify_id.clear()
+        dialog.edt_spotify_secret.clear()
+        with patch("ui.settings_dialog.threading.Thread", _SyncThread):
+            dialog._on_save()
+
+        # Memória imediatamente limpa (sem merge preservando o valor antigo).
+        self.assertEqual(config.get("gemini_api_key"), "")
+        self.assertEqual(config.get("groq_api_key"), "")
+        self.assertEqual(config.get("deepgram_api_key"), "")
+        self.assertEqual(config.get("spotify")["client_id"], "")
+        self.assertEqual(config.get("spotify")["client_secret"], "")
+
+        # Disco realmente limpo.
+        on_disk = json.loads(Path(config.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["gemini_api_key"], "")
+        self.assertEqual(on_disk["groq_api_key"], "")
+        self.assertEqual(on_disk["deepgram_api_key"], "")
+        self.assertEqual(on_disk["spotify"]["client_id"], "")
+        self.assertEqual(on_disk["spotify"]["client_secret"], "")
+        dialog.close()
+
+    def test_clear_all_keys_button_clears_fields_and_config(self):
+        config = self._make_config(
+            gemini_api_key="g",
+            groq_api_key="kr",
+            deepgram_api_key="d",
+            spotify={"client_id": "cid", "client_secret": "sec", "redirect_uri": "http://127.0.0.1:8888/callback"},
+        )
+        dialog = self._make_dialog(config)
+        self.assertTrue(hasattr(dialog, "btn_clear_keys"))
+        with (
+            patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes),
+            patch("ui.settings_dialog.threading.Thread", _SyncThread),
+        ):
+            dialog.btn_clear_keys.click()
+
+        self.assertEqual(dialog.edt_gemini.text(), "")
+        self.assertEqual(config.get("gemini_api_key"), "")
+        self.assertEqual(config.get("groq_api_key"), "")
+        self.assertEqual(config.get("deepgram_api_key"), "")
+        self.assertEqual(config.get("spotify")["client_id"], "")
+        on_disk = json.loads(Path(config.config_path).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["gemini_api_key"], "")
+        dialog.close()
+
+    def test_clear_all_keys_button_aborts_on_no(self):
+        config = self._make_config(gemini_api_key="keep-me")
+        dialog = self._make_dialog(config)
+        with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+            dialog.btn_clear_keys.click()
+        self.assertEqual(dialog.edt_gemini.text(), "keep-me")
+        self.assertEqual(config.get("gemini_api_key"), "keep-me")
+        dialog.close()
+
+    def test_sync_api_keys_to_environment_sets_and_removes(self):
+        controller = SimpleNamespace(
+            config=self._KeyConfig(
+                {"gemini_api_key": "g-key", "groq_api_key": "", "deepgram_api_key": "d-key"}
+            )
+        )
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "stale", "GROQ_API_KEY": "stale", "DEEPGRAM_API_KEY": "stale"},
+        ):
+            BackseatController._sync_api_keys_to_environment(controller)
+            self.assertEqual(os.environ["GEMINI_API_KEY"], "g-key")
+            self.assertNotIn("GROQ_API_KEY", os.environ)
+            self.assertEqual(os.environ["DEEPGRAM_API_KEY"], "d-key")
+
+    def test_brain_reload_drops_client_when_key_cleared(self):
+        values = {
+            "gemini_api_key": "old-key",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "gemini_fallback_models": [],
+        }
+        brain = object.__new__(GeminiBrain)
+        brain.config = self._KeyConfig(values)
+        brain.tools_registry = SimpleNamespace(get_tools=lambda: [])
+        brain._lock = threading.Lock()
+        brain._client = object()
+        brain._model = "gemini-3.5-flash-lite"
+        brain._fallback_models = []
+        brain._history = []
+        brain._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+
+        values["gemini_api_key"] = ""
+        brain.reload()
+        self.assertIsNone(brain._client)
+
+    def test_stt_router_reload_drops_cleared_keys_immediately(self):
+        values = {"groq_api_key": "gk", "deepgram_api_key": "dk"}
+        router = STTRouter(self._KeyConfig(values))
+        self.assertTrue(router.groq.is_configured())
+        self.assertTrue(router.deepgram.is_configured())
+
+        values["groq_api_key"] = ""
+        values["deepgram_api_key"] = ""
+        router.reload()
+        self.assertFalse(router.groq.is_configured())
+        self.assertFalse(router.deepgram.is_configured())
+
+    def test_config_clear_api_keys_method_clears_all(self):
+        config = self._make_config(
+            gemini_api_key="g",
+            groq_api_key="kr",
+            deepgram_api_key="d",
+            spotify={"client_id": "cid", "client_secret": "sec", "redirect_uri": "http://127.0.0.1:8888/callback"},
+        )
+        config.clear_api_keys()
+        self.assertEqual(config.get("gemini_api_key"), "")
+        self.assertEqual(config.get("groq_api_key"), "")
+        self.assertEqual(config.get("deepgram_api_key"), "")
+        self.assertEqual(config.get("spotify")["client_id"], "")
+        self.assertEqual(config.get("spotify")["client_secret"], "")
+        # redirect_uri e demais campos não-sensíveis são preservados.
+        self.assertEqual(config.get("spotify")["redirect_uri"], "http://127.0.0.1:8888/callback")
+
+
+class PackagingPathTests(unittest.TestCase):
+    """Caminhos de recursos e config compatíveis com dev e PyInstaller."""
+
+    def test_resource_path_dev_points_to_project_root(self):
+        path = resource_path("assets/backseat-icon.png")
+        self.assertTrue(os.path.isfile(path))
+        self.assertNotIn("_MEIPASS", path)
+
+    def test_resource_path_prefers_meipass_when_frozen(self):
+        with patch.object(sys, "_MEIPASS", "/tmp/_frozen_bundle", create=True):
+            self.assertEqual(
+                resource_path("models/openwakeword/hey_jarvis_v0.1.onnx"),
+                os.path.join("/tmp/_frozen_bundle", "models/openwakeword/hey_jarvis_v0.1.onnx"),
+            )
+
+    def test_config_dir_dev_is_project_root(self):
+        self.assertEqual(get_config_dir(), str(Path(__file__).resolve().parent.parent))
+
+    def test_persistent_config_path_dev_ends_with_config_json(self):
+        path = get_persistent_config_path()
+        self.assertTrue(path.endswith(os.sep + "config.json"))
+        self.assertNotIn("_MEIPASS", path)
+
+    def test_config_dir_frozen_linux_never_uses_meipass(self):
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "platform", "linux"),
+            patch.object(sys, "_MEIPASS", "/tmp/_frozen_bundle", create=True),
+        ):
+            result = get_config_dir()
+        self.assertEqual(result, str(Path.home() / ".config" / "backseatai"))
+        self.assertNotIn("_MEIPASS", result)
+
+    def test_config_dir_frozen_windows_always_uses_appdata_not_exec_dir(self):
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "platform", "win32"),
+            patch.object(sys, "executable", "/opt/BackseatAI/BackseatAI"),
+            patch("core.config_manager.os.access", return_value=True),
+            patch.dict(os.environ, {"APPDATA": "/home/user/AppData/Roaming"}),
+        ):
+            result = get_config_dir()
+        self.assertEqual(result, str(Path("/home/user/AppData/Roaming") / "BackseatAI"))
+        self.assertNotEqual(result, "/opt/BackseatAI")
+        self.assertNotIn("_MEIPASS", result)
+
+    def test_config_dir_frozen_windows_falls_back_to_home_appdata(self):
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "platform", "win32"),
+            patch.object(sys, "executable", "/opt/BackseatAI/BackseatAI"),
+            patch.dict(os.environ, {"APPDATA": ""}),
+        ):
+            result = get_config_dir()
+        self.assertEqual(result, str(Path.home() / "AppData" / "Roaming" / "BackseatAI"))
+
+    def test_config_dir_frozen_windows_falls_back_to_appdata(self):
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "platform", "win32"),
+            patch.object(sys, "executable", "/opt/readonly/BackseatAI"),
+            patch("core.config_manager.os.access", return_value=False),
+            patch.dict(os.environ, {"APPDATA": "/home/user/AppData/Roaming"}),
+        ):
+            result = get_config_dir()
+        self.assertEqual(result, str(Path("/home/user/AppData/Roaming") / "BackseatAI"))
+
+    def test_default_config_is_neutral_without_keys_or_personal_paths(self):
+        dumped = json.dumps(DEFAULT_CONFIG)
+        self.assertEqual(DEFAULT_CONFIG["notes_path"], "")
+        self.assertEqual(DEFAULT_CONFIG["gemini_api_key"], "")
+        self.assertEqual(DEFAULT_CONFIG["groq_api_key"], "")
+        self.assertEqual(DEFAULT_CONFIG["deepgram_api_key"], "")
+        self.assertEqual(DEFAULT_CONFIG["custom_icon_path"], "")
+        self.assertEqual(DEFAULT_CONFIG["spotify"]["client_id"], "")
+        self.assertEqual(DEFAULT_CONFIG["spotify"]["client_secret"], "")
+        self.assertNotIn("kaizen", dumped)
+        for value in DEFAULT_CONFIG.values():
+            if isinstance(value, str):
+                self.assertNotIn("/home/", value)
+                self.assertNotIn("C:\\Users", value)
+
+    def test_first_run_without_config_uses_neutral_defaults(self):
+        missing = Path(tempfile.mkdtemp()) / "no-such-dir" / "config.json"
+        self.assertFalse(missing.exists())
+        config = ConfigManager(str(missing))
+        self.assertEqual(config.get("gemini_api_key"), "")
+        self.assertEqual(config.get("groq_api_key"), "")
+        self.assertEqual(config.get("deepgram_api_key"), "")
+        self.assertEqual(config.get("notes_path"), "")
+        # Resolve dinamicamente sem persistir caminho absoluto no DEFAULT_CONFIG.
+        self.assertEqual(config.resolve_notes_path(), default_notes_path())
+        self.assertEqual(config.resolve_notes_path(), str(Path.home() / "Documents" / "BackseatAI_Notas.md"))
+
+    def test_custom_notes_path_is_used_when_present(self):
+        config = ConfigManager(os.path.join(tempfile.gettempdir(), "backseatai_notes_test.json"))
+        config._config = dict(DEFAULT_CONFIG)
+        config.set("notes_path", "/tmp/minhas_notas.md")
+        self.assertEqual(config.resolve_notes_path(), "/tmp/minhas_notas.md")
+
+
+if __name__ == "__main__":
+    unittest.main()

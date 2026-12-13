@@ -1,0 +1,17 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+models/
+dist/
+build/
+*.spec
+config.json
+debug_last_command.wav
+.spotify_cache
+.cache/
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import io
+import json
+import re
+import unicodedata
+import wave
+
+import requests
+
+
+class GroqWhisperSTT:
+    """Cliente opcional Groq Whisper com português fixo por padrão."""
+
+    ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
+    PROMPT = (
+        "Abrir Google Chrome, abrir VS Code, Visual Studio Code, IntelliJ IDEA, PyCharm, "
+        "DBeaver, pgAdmin, Spotify, Discord, Firefox. Criar timer, iniciar Pomodoro, "
+        "pausar música, próxima música, bloquear tela, tirar print, ler área de transferência."
+    )
+    _HALLUCINATIONS = ("obrigado.", "legendado por", "amara.org")
+    _KNOWN_WAKE_WORDS = ("hey jarvis", "ray jarvis", "jarvis", "jarves", "alexa", "hey mycroft")
+
+    def __init__(self, config_manager):
+        self.config = config_manager
+        self._session = requests.Session()
+        self._session.headers.update({"Authorization": f"Bearer {str(config_manager.get('groq_api_key', '')).strip()}"})
+        self._vosk_model = None
+
+    def reload(self) -> None:
+        """Recria a sessão HTTP aplicando a chave atual (ou removendo se vazia)."""
+        self._session = requests.Session()
+        api_key = str(self.config.get("groq_api_key", "") or "").strip()
+        if api_key:
+            self._session.headers.update({"Authorization": f"Bearer {api_key}"})
+
+    def is_configured(self) -> bool:
+        return bool(str(self.config.get("groq_api_key", "")).strip())
+
+    @staticmethod
+    def normalize_text(text: str) -> str:
+        value = unicodedata.normalize("NFKC", text or "").casefold()
+        value = unicodedata.normalize("NFD", value)
+        value = "".join(char for char in value if unicodedata.category(char) != "Mn")
+        value = re.sub(r"[^\w\s'-]", " ", value, flags=re.UNICODE)
+        return re.sub(r"\s+", " ", value).strip()
+
+    def clean_transcript(self, text: str) -> str:
+        normalized = self.normalize_text(text)
+        if len(normalized) < 2:
+            return ""
+        configured = self.normalize_text(str(self.config.get("wake_word", "")))
+        targets = set(self._KNOWN_WAKE_WORDS)
+        if configured:
+            targets.add(configured)
+            if configured == "jarvis":
+                targets.update(("hey jarvis", "ray jarvis", "jarves"))
+        aliases = self.config.get("wake_word_aliases", []) or []
+        targets.update(self.normalize_text(str(alias)) for alias in aliases if alias)
+        if normalized in targets:
+            return ""
+        for wake in sorted(targets, key=len, reverse=True):
+            if normalized.startswith(wake + " "):
+                return normalized[len(wake):].strip()
+        return text.strip()
+
+    def transcribe(self, wav_bytes: bytes, fallback_offline: bool = True) -> str | None:
+        api_key = str(self.config.get("groq_api_key", "")).strip()
+        if not wav_bytes:
+            return ""
+        if not api_key:
+            return self._transcribe_vosk(wav_bytes) if fallback_offline else None
+        selected_model = str(self.config.get("groq_whisper_model", "whisper-large-v3-turbo")).strip()
+        allowed_models = {"whisper-large-v3", "whisper-large-v3-turbo"}
+        if selected_model not in allowed_models:
+            selected_model = "whisper-large-v3-turbo"
+        models = [selected_model]
+        if selected_model == "whisper-large-v3":
+            models.append("whisper-large-v3-turbo")
+        self._session.headers["Authorization"] = f"Bearer {api_key}"
+        for model in models:
+            try:
+                response = self._session.post(
+                    self.ENDPOINT,
+                    files={"file": ("command.wav", wav_bytes, "audio/wav")},
+                    data={
+                        "model": model,
+                        "response_format": "json",
+                        "temperature": "0",
+                        "prompt": self.PROMPT,
+                        **({} if self.config.get("stt_auto_language", False) else {"language": "pt"}),
+                    },
+                    timeout=15,
+                )
+                response.raise_for_status()
+                text = str(response.json().get("text", "")).strip()
+                normalized = text.casefold()
+                if not text or any(term in normalized for term in self._HALLUCINATIONS):
+                    print(f"[Groq Whisper] Transcrição vazia/descartada: {text!r}", flush=True)
+                    return self._transcribe_vosk(wav_bytes) if fallback_offline else None
+                cleaned = self.clean_transcript(text)
+                print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"', flush=True)
+                return cleaned
+            except requests.RequestException as exc:
+                print(f"[Groq Whisper] Erro HTTP/rede ({model}): {exc}", flush=True)
+            except (ValueError, KeyError, TypeError) as exc:
+                print(f"[Groq Whisper] Resposta inválida ({model}): {exc}", flush=True)
+        return self._transcribe_vosk(wav_bytes) if fallback_offline else None
+
+    def _transcribe_vosk(self, wav_bytes: bytes) -> str | None:
+        """Fallback offline para filtrar wake-word e evitar enviar áudio vazio à nuvem."""
+        try:
+            if self._vosk_model is None:
+                from vosk import Model
+                model_path = self.config.resolve_vosk_model_path()
+                self._vosk_model = Model(model_path)
+            from vosk import KaldiRecognizer
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+                if wav_file.getnchannels() != 1 or wav_file.getsampwidth() != 2 or wav_file.getframerate() != 16000:
+                    return None
+                recognizer = KaldiRecognizer(self._vosk_model, 16000)
+                recognizer.AcceptWaveform(wav_file.readframes(wav_file.getnframes()))
+                text = str(json.loads(recognizer.FinalResult()).get("text", "")).strip()
+            cleaned = self.clean_transcript(text)
+            if not text:
+                return None
+            print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"', flush=True)
+            if not cleaned:
+                print("[BackseatAI] Apenas wake word detectada, ignorando.", flush=True)
+            return cleaned
+        except Exception as exc:
+            print(f"[Vosk STT] Fallback offline indisponível: {exc}", flush=True)
+            return None
+
+
+class DeepgramSTT:
+    """Cliente HTTP leve para transcrição multilíngue Deepgram Nova-3."""
+
+    ENDPOINT = "https://api.deepgram.com/v1/listen"
+    KEYTERMS = (
+        "Spotify", "Chrome", "VS Code", "IntelliJ", "DBeaver", "PyCharm",
+        "pgAdmin", "Discord", "Firefox", "Pomodoro",
+    )
+
+    def __init__(self, config_manager):
+        self.config = config_manager
+        self._session = requests.Session()
+        self._cleaner = GroqWhisperSTT(config_manager)
+
+    def reload(self) -> None:
+        """Reaplica as credenciais atuais.
+
+        O Deepgram envia o ``Authorization`` por requisição (lido do config em
+        tempo real), então recriar a sessão e o limpador basta para refletir uma
+        chave removida sem reiniciar o app.
+        """
+        self._session = requests.Session()
+        self._cleaner.reload()
+
+    def is_configured(self) -> bool:
+        return bool(str(self.config.get("deepgram_api_key", "")).strip())
+
+    def transcribe(self, wav_bytes: bytes) -> str | None:
+        api_key = str(self.config.get("deepgram_api_key", "")).strip()
+        if not api_key or not wav_bytes:
+            return None
+        params = [
+            ("model", "nova-3"), ("language", "multi"),
+            ("smart_format", "true"), ("punctuate", "true"),
+        ]
+        params.extend(("keyterm", term) for term in self.KEYTERMS)
+        try:
+            response = self._session.post(
+                self.ENDPOINT,
+                params=params,
+                headers={"Authorization": f"Token {api_key}", "Content-Type": "audio/wav"},
+                data=wav_bytes,
+                timeout=20,
+            )
+            response.raise_for_status()
+            result = response.json()["results"]["channels"][0]["alternatives"][0]["transcript"]
+            text = str(result).strip()
+            return self._cleaner.clean_transcript(text) if text else None
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+            print(f"[Deepgram Nova-3] Falha na transcrição: {exc}", flush=True)
+            return None
+
+
+class STTRouter:
+    """Tenta provedores configurados e retorna None para acionar Gemini Áudio."""
+
+    def __init__(self, config_manager):
+        self.config = config_manager
+        self.groq = GroqWhisperSTT(config_manager)
+        self.deepgram = DeepgramSTT(config_manager)
+
+    def reload(self) -> None:
+        """Recria os clientes STT para aplicar chaves alteradas sem reiniciar."""
+        self.groq = GroqWhisperSTT(self.config)
+        self.deepgram = DeepgramSTT(self.config)
+
+    def clean_transcript(self, text: str) -> str:
+        return self.groq.clean_transcript(text)
+
+    def transcribe(self, wav_bytes: bytes) -> str | None:
+        if not wav_bytes or self.config.get("stt_provider", "auto") == "gemini_audio":
+            return None
+        provider = str(self.config.get("stt_provider", "auto")).lower()
+        preferred = {
+            "deepgram": ["deepgram", "groq"],
+            "groq": ["groq", "deepgram"],
+            "auto": ["deepgram", "groq"],
+        }.get(provider, ["deepgram", "groq"])
+        for name in preferred:
+            client = self.deepgram if name == "deepgram" else self.groq
+            if not client.is_configured():
+                continue
+            try:
+                text = client.transcribe(wav_bytes, fallback_offline=False) if name == "groq" else client.transcribe(wav_bytes)
+                if text and text.strip():
+                    return text.strip()
+            except Exception as exc:
+                print(f"[STT] {name} falhou; tentando próximo provedor: {exc}", flush=True)
+        return None

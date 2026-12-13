@@ -1,0 +1,610 @@
+from __future__ import annotations
+
+import os
+import sys
+import re
+import threading
+import time
+import traceback
+
+from PySide6.QtCore import QObject, QTimer, Signal, Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication
+
+from core.config_manager import ConfigManager, get_app_dir
+from core.os_adapter import OSAdapter
+from core.hotkey_utils import normalize_hotkey_string
+from audio.audio_engine import AudioEngine, VOICE_PRESETS
+from audio.stt_client import STTRouter
+from brain.gemini_client import GeminiBrain
+from skills.timer_manager import TimerManager
+from skills.spotify_skill import SpotifySkill
+from skills.tools_registry import ToolsRegistry
+from skills.fast_router import FastCommandRouter
+from ui.sidebar import SidebarWindow
+from ui.tray import TrayManager
+from ui.settings_dialog import SettingsDialog
+
+
+# Cooldown curto (ms) após o término do TTS antes de reabrir o microfone no
+# follow-up, para não captar o eco residual da própria resposta.
+FOLLOW_UP_COOLDOWN_MS = 400
+
+
+def should_show_log(command: str = "", response: str = "", informative_tool: bool = False, typed_command: bool = False) -> bool:
+    """Decide se a interação exige leitura visual ou foi solicitada manualmente."""
+    if typed_command or informative_tool:
+        return True
+    prompt = (command or "").casefold()
+    if any(tool in prompt for tool in ("read_clipboard", "get_system_resources", "get_timers_status")):
+        return True
+    keywords = (
+        "mostre", "mostrar", "exiba", "exibir", "escreva", "resuma", "traduza", "explique",
+        "código", "codigo", "lista", "leia", "log", "histórico", "historico", "clipboard",
+        "copiei", "erro", "status do sistema", "timers", "temporizador", "recursos do sistema",
+        "uso de memória", "uso de memoria", "uso de cpu",
+    )
+    if any(word in prompt for word in keywords):
+        return True
+    answer = response or ""
+    return (
+        len(answer) > 160 or "\n" in answer or "```" in answer
+        or any(re.match(r"^\s*(?:[-*]\s+|\d+\.\s+)", line) for line in answer.splitlines())
+    )
+
+
+class BackseatController(QObject):
+    """Orquestra todos os componentes do BackseatAI."""
+
+    command_text = Signal(str)
+    show_sidebar = Signal()
+    hide_sidebar = Signal()
+    update_response = Signal(str)
+    update_state = Signal(str)
+    notify_tray = Signal(str, str)
+
+    _busy = False
+
+    def __init__(self, app: QApplication):
+        super().__init__()
+        self.app = app
+
+        # --- Core ---
+        self.config = ConfigManager()
+        self.os = OSAdapter(self.config)
+
+        # --- Skills ---
+        self.timers = TimerManager()
+        self.spotify = SpotifySkill(self.config, self.os)
+        self.tools = ToolsRegistry(
+            self.config, self.os, self.timers, self.spotify, brain=None
+        )
+        self.tools.set_stealth_callback(self._on_stealth_changed)
+        self.fast_router = FastCommandRouter(self.tools, self.config)
+
+        # --- Brain (Gemini) ---
+        self.brain = GeminiBrain(self.config, self.tools)
+        self.tools.brain = self.brain
+
+        # --- Audio ---
+        self.audio = AudioEngine(self.config)
+        self.stt = STTRouter(self.config)
+
+        # --- UI ---
+        self.sidebar = SidebarWindow(self.config, self.os)
+        self.tray = TrayManager(self.config)
+        self._settings_dialog = None  # referencia forte para o dialog de configuracoes
+        self._last_command_text = ""
+        self._last_command_typed = False
+        self._shutdown_started = False
+
+        # Timer de follow-up
+        self._follow_up_timer = QTimer()
+        self._follow_up_timer.setSingleShot(True)
+        self._follow_up_timer.timeout.connect(self._follow_up_stop)
+
+        # Atalho global de escuta manual (configuravel em config.json)
+        self._hotkey_thread = None
+        self._hotkeys = None
+        self._hotkeys_paused = False
+        self._start_hotkeys()
+
+        # --- Ligacao de sinais ---
+        self._connect_signals()
+
+        # Conexões já instaladas: iniciar captura após conectar todos os sinais.
+        self.audio.start()
+
+        # Aplicar configuracoes iniciais
+        self._apply_initial_settings()
+        self.sidebar.set_muted(self.audio.is_muted)
+        self.tray.set_muted(self.audio.is_muted)
+
+    # ------------------------------------------------------------------ #
+    # Sinais
+    # ------------------------------------------------------------------ #
+    def _connect_signals(self) -> None:
+        self.audio.state_changed.connect(self._on_audio_state)
+        self.audio.mute_changed.connect(self.sidebar.set_muted)
+        self.audio.mute_changed.connect(self.tray.set_muted)
+        self.audio.audio_level_changed.connect(self.sidebar._visualizer.set_level)
+        self.audio.command_recognized.connect(self._on_command_voice)
+        self.audio.audio_command_captured.connect(self._on_audio_command_captured)
+        self.audio.speaking_finished.connect(self._on_audio_speaking_finished)
+        self.audio.follow_up_open_requested.connect(self._schedule_follow_up)
+
+        self.timers.alert_triggered.connect(self._on_timer_alert)
+
+        self.tray.show_requested.connect(self.sidebar.expand)
+        self.tray.settings_requested.connect(self._on_tray_settings)
+        self.tray.quit_requested.connect(self.shutdown)
+        self.tray.stealth_toggled.connect(self._on_stealth_tray)
+        self.tray.mute_requested.connect(self.audio.toggle_mute)
+
+        # Sinais da sidebar — interatividade completa
+        self.sidebar.settings_clicked.connect(self._on_sidebar_settings)
+        self.sidebar.stealth_toggled.connect(self._on_sidebar_stealth)
+        self.sidebar.command_submitted.connect(self._on_sidebar_command)
+        self.sidebar.mic_clicked.connect(self._on_sidebar_mic)
+        self.sidebar.mute_clicked.connect(self.audio.toggle_mute)
+        self.sidebar.close_confirmed.connect(self.shutdown)
+
+        self.command_text.connect(self._process_command)
+        self.show_sidebar.connect(self.sidebar.expand)
+        self.hide_sidebar.connect(self.sidebar.collapse)
+        self.update_response.connect(self.sidebar.set_response)
+        self.update_state.connect(self.sidebar.set_state)
+        self.notify_tray.connect(self.tray.notify)
+        self.audio.status_message.connect(self._on_audio_status)
+
+    def _on_audio_status(self, message: str) -> None:
+        print(f"[BackseatAI] Audio status: {message}", flush=True)
+        self.update_response.emit(message)
+        if "Wake Word" in message or "openWakeWord" in message or "Erro" in message:
+            self.notify_tray.emit(self.config.get("assistant_name", "BackseatAI"), message)
+
+    # ------------------------------------------------------------------ #
+    # Inicializacao
+    # ------------------------------------------------------------------ #
+    def _apply_initial_settings(self) -> None:
+        name = self.config.get("assistant_name", "BackseatAI")
+        self.app.setApplicationName(name)
+        self.app.setWindowIcon(self.tray._current_icon())
+        self._sync_api_keys_to_environment()
+        self.tray.apply_settings()
+        self.sidebar.set_muted(self.audio.is_muted)
+        self.tray.set_muted(self.audio.is_muted)
+        self.spotify.reset_client()
+        self.sidebar.set_state("idle")
+
+    def _sync_api_keys_to_environment(self) -> None:
+        """Alinha ``os.environ`` com as chaves atuais do config.
+
+        Remove as variáveis quando a chave está vazia, para que nenhum processo
+        filho ou biblioteca continue usando uma credencial já apagada na UI.
+        """
+        for env_var, config_key in (
+            ("GEMINI_API_KEY", "gemini_api_key"),
+            ("GROQ_API_KEY", "groq_api_key"),
+            ("DEEPGRAM_API_KEY", "deepgram_api_key"),
+        ):
+            value = str(self.config.get(config_key, "") or "").strip()
+            if value:
+                os.environ[env_var] = value
+            else:
+                os.environ.pop(env_var, None)
+
+    # ------------------------------------------------------------------ #
+    # Abertura de Configuracoes (tray / sidebar)
+    # ------------------------------------------------------------------ #
+    def _on_tray_settings(self) -> None:
+        print("[BackseatAI] Menu da bandeja: 'Configuracoes' clicado.", flush=True)
+        QTimer.singleShot(0, self._open_settings)
+
+    def _on_sidebar_settings(self) -> None:
+        print("[BackseatAI] Sidebar: botao 'Configuracoes' clicado.", flush=True)
+        QTimer.singleShot(0, self._open_settings)
+
+    def _open_settings(self) -> None:
+        try:
+            print("[BackseatAI] _open_settings: entrada.", flush=True)
+            # Se ja existe e esta visivel, traz para frente
+            if self._settings_dialog is not None:
+                print("[BackseatAI] _open_settings: dialog ja existe, trazendo para frente.", flush=True)
+                self._settings_dialog.show()
+                self._settings_dialog.raise_()
+                self._settings_dialog.activateWindow()
+                return
+
+            # Cria novo dialog (parent=None para nao ficar preso ao tray)
+            print("[BackseatAI] _open_settings: criando novo SettingsDialog.", flush=True)
+            dlg = SettingsDialog(self.config, self.os, parent=None)
+            dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+            dlg.position_changed.connect(self.sidebar.apply_settings)
+            dlg.test_voice_requested.connect(self._test_voice_profile)
+            # Pausa/retoma o listener global enquanto o usuario grava o atalho.
+            dlg.hotkey_recording_started.connect(self._pause_hotkeys)
+            dlg.hotkey_recording_finished.connect(self._resume_hotkeys)
+            # Conecta accepted para aplicar as alteracoes apos salvar
+            dlg.accepted.connect(self.apply_settings)
+            self._settings_dialog = dlg  # referencia forte para nao ser coletado pelo GC
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            print("[BackseatAI] _open_settings: SettingsDialog exibido.", flush=True)
+        except Exception:
+            print("[BackseatAI] _open_settings: ERRO ao abrir configuracoes.", flush=True)
+            traceback.print_exc()
+
+    # ------------------------------------------------------------------ #
+    # Handlers da sidebar (interatividade)
+    # ------------------------------------------------------------------ #
+    def _on_sidebar_stealth(self, checked: bool) -> None:
+        print(f"[BackseatAI] Sidebar: stealth toggled -> {checked}", flush=True)
+        self.config.set("stealth_mode", bool(checked))
+        if checked:
+            self.audio.cancel_tts()
+        threading.Thread(target=self.config.save, daemon=True, name="BackseatConfigSave").start()
+        # Atualiza o botão da bandeja se estiver checkable
+        if self.tray.act_stealth is not None:
+            self.tray.act_stealth.setChecked(bool(checked))
+        self.update_state.emit("idle")
+
+    def _on_sidebar_command(self, text: str) -> None:
+        print(f"[BackseatAI] Sidebar: comando digitado -> {text}", flush=True)
+        self._last_command_typed = True
+        self._process_command(text)
+
+    def _on_sidebar_mic(self) -> None:
+        print("[BackseatAI] Sidebar: botão microfone clicado.", flush=True)
+        self.command_text.emit("__MIC__")
+
+    # ------------------------------------------------------------------ #
+    # Atalho global de escuta manual (configuravel)
+    # ------------------------------------------------------------------ #
+    def _start_hotkeys(self) -> None:
+        """Inicia o ``GlobalHotKeys`` com o atalho definido em config.json.
+
+        String vazia desativa o listener; ``<alt>+<space>`` hardcoded foi
+        removido -- apenas o atalho escolhido pelo usuario e registrado.
+        """
+        hotkey_str = normalize_hotkey_string(
+            self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
+        )
+        if not hotkey_str:
+            print("[BackseatAI] Atalho de escuta manual desativado.", flush=True)
+            return
+
+        def run():
+            try:
+                from pynput.keyboard import GlobalHotKeys
+
+                hotkeys = GlobalHotKeys({hotkey_str: self._on_hotkey})
+                self._hotkeys = hotkeys
+                with hotkeys:
+                    hotkeys.join()
+            except Exception as exc:
+                self.notify_tray.emit("BackseatAI", f"Erro no atalho global: {exc}")
+
+        self._hotkey_thread = threading.Thread(target=run, daemon=True)
+        self._hotkey_thread.start()
+        print(f"[BackseatAI] Atalho de escuta manual registrado: {hotkey_str}", flush=True)
+
+    def _reload_hotkeys(self) -> None:
+        """Para o listener antigo com seguranca e inicia o novo (sem reiniciar)."""
+        if self._hotkeys is not None:
+            try:
+                self._hotkeys.stop()
+            except Exception:
+                pass
+        if self._hotkey_thread is not None and self._hotkey_thread.is_alive():
+            self._hotkey_thread.join(timeout=1.0)
+        self._hotkeys = None
+        self._hotkey_thread = None
+        self._hotkeys_paused = False
+        self._start_hotkeys()
+
+    def _pause_hotkeys(self) -> None:
+        """Ignora disparos do atalho enquanto o usuario grava um novo combo."""
+        self._hotkeys_paused = True
+        print("[BackseatAI] Listener de atalho pausado (gravacao de atalho).", flush=True)
+
+    def _resume_hotkeys(self) -> None:
+        self._hotkeys_paused = False
+
+    def _on_hotkey(self) -> None:
+        if self._hotkeys_paused:
+            return
+        self.command_text.emit("__HOTKEY__")
+
+    # ------------------------------------------------------------------ #
+    # Processamento de comando (voz ou texto)
+    # ------------------------------------------------------------------ #
+    def _on_command_voice(self, text: str) -> None:
+        if text == "__HOTKEY__":
+            self.audio.trigger_listening(is_follow_up=False, origin="hotkey")
+            return
+        if text == "__MIC__":
+            self.audio.trigger_listening(is_follow_up=False, origin="ui")
+            return
+        self._process_command(text)
+
+    def _on_audio_command_captured(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+        """Inicia a transcrição no worker, sem enviar wake-word isolada ao modelo."""
+        self._process_audio_command(wav_bytes, fallback_text)
+
+    def _process_audio_command(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+        self._last_command_text = ""
+        self._last_command_typed = False
+        self.update_state.emit("processing")
+
+        def worker():
+            BackseatController._busy = True
+            command_start = time.perf_counter()
+            stt_ms = 0.0
+            router_ms = 0.0
+            llm_ms = 0.0
+            tool_exec_ms = 0.0
+            llm_attempts = 0
+            skip_tts = False
+            try:
+                stt_start = time.perf_counter()
+                transcript = self.stt.transcribe(wav_bytes)
+                stt_ms = (time.perf_counter() - stt_start) * 1000.0
+                if transcript is not None:
+                    transcript = self.stt.clean_transcript(transcript)
+                    if not transcript:
+                        print("[BackseatAI] Apenas wake word detectada, ignorando.", flush=True)
+                        self.audio._set_state("idle")
+                        self.audio._reset_capture()
+                        return
+                if transcript and transcript.strip():
+                    transcript = transcript.strip()
+                    self._last_command_text = transcript
+                    self._last_command_typed = False
+                    print(f"[STT] Transcrição: {transcript}", flush=True)
+                    self.update_response.emit(f"Você: {transcript}")
+                    route_start = time.perf_counter()
+                    handled, resposta, skip_tts = self.fast_router.route(transcript)
+                    router_ms = (time.perf_counter() - route_start) * 1000.0
+                    if handled:
+                        print(f"[FastPath] Executado localmente em {router_ms:.1f}ms", flush=True)
+                    else:
+                        llm_start = time.perf_counter()
+                        resposta = self.brain.ask(transcript)
+                        llm_ms = float(self.brain._last_metrics.get("llm_ms", (time.perf_counter() - llm_start) * 1000.0))
+                        llm_attempts = int(self.brain._last_metrics.get("attempts", 0))
+                        tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
+                elif transcript is None:
+                    route_start = time.perf_counter()
+                    if (self.config.get("stt_provider", "auto") in {"auto", "deepgram", "groq", "gemini_audio"}
+                            or self.config.get("use_multimodal_audio", True)) and str(self.config.get("gemini_api_key", "")).strip():
+                        llm_start = time.perf_counter()
+                        resposta = self.brain.ask_audio(wav_bytes, fallback_text=fallback_text)
+                        llm_ms = float(self.brain._last_metrics.get("llm_ms", (time.perf_counter() - llm_start) * 1000.0))
+                        llm_attempts = int(self.brain._last_metrics.get("attempts", 0))
+                        tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
+                    else:
+                        resposta = "Não consegui transcrever o comando de voz. Tente novamente."
+                else:
+                    return
+            except Exception as exc:
+                print(f"[BackseatAI] Falha no pipeline de voz: {exc}", flush=True)
+                traceback.print_exc()
+                resposta = "Não consegui transcrever o comando de voz. Tente novamente."
+            finally:
+                BackseatController._busy = False
+                total_ms = (time.perf_counter() - command_start) * 1000.0
+                encode_ms = float(getattr(self.audio, "_last_audio_encode_ms", 0.0))
+                print(
+                    f"[Perf] STT={stt_ms:.0f}ms | FastRouter={router_ms:.0f}ms | AudioEncode={encode_ms:.0f}ms | "
+                    f"LLM={llm_ms:.0f}ms ({llm_attempts} tentativas) | ToolExec={tool_exec_ms:.0f}ms | "
+                    f"TTS=pendente (síntese/1º áudio medidos no worker) | Total={total_ms:.0f}ms",
+                    flush=True,
+                )
+            self.command_response_ready.emit(resposta, skip_tts)
+
+        threading.Thread(target=worker, daemon=True, name="BackseatVoiceCommand").start()
+
+    def _process_command(self, user_text: str) -> None:
+        if user_text == "__HOTKEY__":
+            self.audio.trigger_listening(is_follow_up=False, origin="hotkey")
+            return
+        if user_text == "__MIC__":
+            self.audio.trigger_listening(is_follow_up=False, origin="ui")
+            return
+        if not user_text:
+            return
+        self.audio._last_audio_encode_ms = 0.0
+        self._last_command_text = user_text
+        if not self._last_command_typed:
+            self.update_response.emit(f"Você: {user_text}")
+        self.update_state.emit("processing")
+
+        def worker():
+            BackseatController._busy = True
+            command_start = time.perf_counter()
+            router_ms = 0.0
+            llm_ms = 0.0
+            tool_exec_ms = 0.0
+            llm_attempts = 0
+            skip_tts = False
+            try:
+                route_start = time.perf_counter()
+                handled, resposta, skip_tts = self.fast_router.route(user_text)
+                router_ms = (time.perf_counter() - route_start) * 1000.0
+                if handled:
+                    print(f"[FastPath] Executado localmente em {router_ms:.1f}ms", flush=True)
+                else:
+                    llm_start = time.perf_counter()
+                    resposta = self.brain.ask(user_text)
+                    llm_ms = float(self.brain._last_metrics.get("llm_ms", (time.perf_counter() - llm_start) * 1000.0))
+                    llm_attempts = int(self.brain._last_metrics.get("attempts", 0))
+                    tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
+            except Exception as exc:  # pragma: no cover
+                resposta = f"Erro: {exc}"
+            finally:
+                BackseatController._busy = False
+                total_ms = (time.perf_counter() - command_start) * 1000.0
+                encode_ms = float(getattr(self.audio, "_last_audio_encode_ms", 0.0))
+                print(
+                    f"[Perf] STT=0ms | FastRouter={router_ms:.0f}ms | AudioEncode={encode_ms:.0f}ms | "
+                    f"LLM={llm_ms:.0f}ms ({llm_attempts} tentativas) | ToolExec={tool_exec_ms:.0f}ms | "
+                    f"TTS=pendente (síntese/1º áudio medidos no worker) | Total={total_ms:.0f}ms",
+                    flush=True,
+                )
+            self.command_response_ready.emit(resposta, skip_tts)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    command_response_ready = Signal(str, bool)
+
+    def _on_brain_response(self, resposta: str, skip_tts: bool = False) -> None:
+        self.update_response.emit(resposta)
+        if should_show_log(self._last_command_text, resposta, typed_command=self._last_command_typed):
+            self.sidebar.show_log()
+        self._last_command_typed = False
+        stealth = bool(self.config.get("stealth_mode", False))
+        if stealth:
+            self.notify_tray.emit(
+                self.config.get("assistant_name", "BackseatAI"), resposta
+            )
+        elif not skip_tts:
+            self.audio.speak(
+                resposta,
+                open_follow_up=bool(self.config.get("follow_up_enabled", False)),
+            )
+        elif self.audio.state != "speaking":
+            self.update_state.emit("idle")
+
+    def _test_voice_profile(self, profile_id: str) -> None:
+        if profile_id not in VOICE_PRESETS:
+            return
+        if self.config.get("stealth_mode", False):
+            self.notify_tray.emit(
+                self.config.get("assistant_name", "BackseatAI"),
+                "Desative o Modo Silencioso para testar a voz.",
+            )
+            return
+        self.audio.speak(
+            "Olá, sistemas operacionais. Testando este perfil de voz.",
+            open_follow_up=False,
+            profile_id=profile_id,
+        )
+
+    def _on_audio_state(self, state: str) -> None:
+        self.update_state.emit(state)
+        if state == "speaking":
+            self._follow_up_timer.stop()
+
+    def _on_audio_speaking_finished(self) -> None:
+        self.update_state.emit("idle")
+
+    def _on_speaking_finished(self) -> None:
+        if not self.config.get("stealth_mode", False):
+            self._schedule_follow_up(int(self.config.get("follow_up_seconds", 6)))
+        self.update_state.emit("idle")
+
+    def _follow_up_stop(self) -> None:
+        if not self.config.get("follow_up_enabled", False):
+            return
+        self.audio.trigger_listening(is_follow_up=True, origin="follow_up")
+
+    def _schedule_follow_up(self, seconds: int = 0) -> None:
+        if not self.config.get("follow_up_enabled", False):
+            return
+        # O follow-up abre o microfone logo após o TTS (com um curto cooldown
+        # antieco), em vez de esperar `follow_up_seconds` para só então ouvir.
+        # `follow_up_seconds` é aplicado como tempo máximo de espera por fala
+        # em AudioEngine._begin_listening.
+        self._follow_up_timer.start(FOLLOW_UP_COOLDOWN_MS)
+
+    # ------------------------------------------------------------------ #
+    # Alertas de timer / pomodoro
+    # ------------------------------------------------------------------ #
+    def _on_timer_alert(self, tipo: str, mensagem: str) -> None:
+        threading.Thread(target=self.audio.play_alert_melody, daemon=True, name="BackseatTimerAlertAudio").start()
+        self.update_response.emit(mensagem)
+        if should_show_log("timers", mensagem, informative_tool=True):
+            self.sidebar.show_log()
+
+    # ------------------------------------------------------------------ #
+    # Stealth
+    # ------------------------------------------------------------------ #
+    def _on_stealth_changed(self, enabled: bool) -> None:
+        if enabled:
+            self.audio.cancel_tts()
+        self.update_state.emit("idle")
+
+    def _on_stealth_tray(self, checked: bool) -> None:
+        self.config.set("stealth_mode", checked)
+        if checked:
+            self.audio.cancel_tts()
+        threading.Thread(target=self.config.save, daemon=True, name="BackseatConfigSave").start()
+
+    # ------------------------------------------------------------------ #
+    # Aplicacao de configuracoes (salvo no SettingsDialog)
+    # ------------------------------------------------------------------ #
+    def apply_settings(self) -> None:
+        name = self.config.get("assistant_name", "BackseatAI")
+        self.app.setApplicationName(name)
+        self.app.setWindowIcon(self.tray._current_icon())
+        self._sync_api_keys_to_environment()
+        self.brain.reload()
+        self.stt.reload()
+        self.spotify.reset_client()
+        self.audio.reload_engines()
+        self._reload_hotkeys()
+        if self.config.get("stealth_mode", False):
+            self.audio.cancel_tts()
+        self.sidebar.apply_settings()
+        self.tray.apply_settings()
+        self.audio.state_changed.emit(self.audio.state)
+        self.notify_tray.emit(
+            name, f"Configuracoes aplicadas. Assistente: {name}"
+        )
+
+    # ------------------------------------------------------------------ #
+    # Encerramento ordenado
+    # ------------------------------------------------------------------ #
+    def shutdown(self) -> None:
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+        self._follow_up_timer.stop()
+        if self.tray._tray is not None:
+            self.tray._tray.hide()
+        self.sidebar.close()
+
+        # Fechamento de streams e joins podem bloquear a thread gráfica; mova
+        # a finalização para um worker daemon e encerre o Qt ao terminar.
+        def cleanup() -> None:
+            if self._hotkeys is not None:
+                self._hotkeys.stop()
+            self.timers.shutdown()
+            self.audio.stop()
+            if self._hotkey_thread is not None and self._hotkey_thread.is_alive():
+                self._hotkey_thread.join(timeout=1.0)
+            self.app.quit()
+
+        threading.Thread(target=cleanup, daemon=True, name="BackseatShutdown").start()
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    controller = BackseatController(app)
+    # Referência forte para evitar GC desconectar sinais entre componentes
+    app._controller = controller  # type: ignore[attr-defined]
+
+    # Conecta resposta do brain ao manipulador de UI
+    controller.command_response_ready.connect(controller._on_brain_response)
+
+    # Abre a sidebar ao iniciar
+    controller.sidebar.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

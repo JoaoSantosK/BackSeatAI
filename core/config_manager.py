@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict
+
+
+def get_app_dir() -> str:
+    """Retorna o diretorio da app, compatível com execução normal e executável congelado (PyInstaller)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return str(Path(__file__).resolve().parent.parent)
+
+
+def resource_path(relative_path: str) -> str:
+    """Caminho absoluto para um recurso somente-leitura (ícones, modelos ONNX...).
+
+    Compatível com execução normal (``python main.py``) e com o executável
+    empacotado pelo PyInstaller: quando congelado, os recursos embarcados são
+    extraídos para ``sys._MEIPASS``; em desenvolvimento usamos a raiz do projeto.
+    Nunca use este caminho para gravar arquivos (em ``_MEIPASS`` ele é temporário).
+    """
+    base_path = getattr(sys, "_MEIPASS", None)
+    if not base_path:
+        base_path = str(Path(__file__).resolve().parent.parent)
+    return os.path.join(str(base_path), relative_path)
+
+
+def get_config_dir() -> str:
+    """Diretório gravável e persistente para ``config.json`` e afins.
+
+    Em desenvolvimento mantém a raiz do projeto (compatível com o ``config.json``
+    já existente). Em modo congelado escolhe um local persistente e jamais cai em
+    ``sys._MEIPASS`` (que é uma pasta temporária):
+      - Windows: ``%APPDATA%/BackseatAI`` (nunca ao lado do ``.exe``), garantindo
+        isolamento por usuário e evitando vazar chaves ao zipar a pasta ``dist/``.
+      - Linux/outros: ``~/.config/backseatai``.
+    """
+    if not getattr(sys, "frozen", False):
+        return str(Path(__file__).resolve().parent.parent)
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return str(Path(appdata) / "BackseatAI")
+    return str(Path.home() / ".config" / "backseatai")
+
+
+def default_notes_path() -> str:
+    """Caminho padrão do arquivo de notas, resolvido em tempo de execução.
+
+    Deve ser usado apenas quando ``notes_path`` estiver vazio; nunca é gravado
+    no ``DEFAULT_CONFIG`` para não persistir caminhos absolutos de uma máquina.
+    """
+    return str(Path.home() / "Documents" / "BackseatAI_Notas.md")
+
+
+def get_persistent_config_path() -> str:
+    """Caminho de ``config.json`` garantidamente gravável (nunca dentro de ``_MEIPASS``)."""
+    config_dir = Path(get_config_dir())
+    config_dir.mkdir(parents=True, exist_ok=True)
+    return str(config_dir / "config.json")
+
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "assistant_name": "BackseatAI",
+    "custom_icon_path": "",
+    "wake_word": "hey jarvis",
+    "island_position": "top_center",
+    "island_top_margin": 14,
+    "island_edge_margin": 14,
+    "sidebar_position": "right",
+    "activation_chime_enabled": True,
+    "activation_chime_volume": 0.20,
+    "always_on_top": True,
+    "stealth_mode": False,
+    "autostart": False,
+    "manual_listen_hotkey": "<ctrl>+<space>",
+    "follow_up_enabled": False,
+    "follow_up_seconds": 6,
+    "tts_profile": "male_natural",
+    "tts_voice": "pt-BR-AntonioNeural",
+    "tts_voice_en": "en-US-AndrewNeural",
+    "gemini_api_key": "",
+    "gemini_model": "gemini-3.5-flash-lite",
+    "gemini_fallback_models": [],
+    "use_multimodal_audio": True,
+    "enable_noise_reduction": True,
+    "mic_sensitivity": 1.0,
+    "groq_api_key": "",
+    "groq_whisper_model": "whisper-large-v3-turbo",
+    "stt_provider": "auto",
+    "stt_auto_language": False,
+    "deepgram_api_key": "",
+    "wake_word_aliases": [],
+    "wake_word_engine": "openwakeword",
+    "oww_builtin_model": "hey_jarvis",
+    "oww_custom_model_path": "",
+    "oww_threshold": 0.35,
+    "vad_threshold": 0.30,
+    "vad_silence_seconds": 1.15,
+    "input_device_index": None,
+    "notes_path": "",
+    "vosk_model_path": "models/vosk-model-small-pt-0.3",
+    "spotify": {
+        "client_id": "",
+        "client_secret": "",
+        "redirect_uri": "http://127.0.0.1:8888/callback",
+    },
+    "apps": {
+        "vscode": "",
+        "intellij": "",
+        "pycharm": "",
+        "dbeaver": "",
+        "pgadmin": "",
+        "firefox": "",
+        "chrome": "",
+        "spotify": "",
+        "discord": "",
+    },
+    "workspaces": {},
+    "routines": {
+        "modo estudo": [
+            {"action": "open_app", "app_name": "vscode"},
+            {"action": "open_app", "app_name": "dbeaver"},
+            {"action": "play_spotify", "query": "lofi beats study"},
+            {"action": "start_pomodoro", "focus_minutes": 50, "break_minutes": 10, "cycles": 1},
+        ],
+        "modo foco": [
+            {"action": "open_app", "app_name": "vscode"},
+            {"action": "start_pomodoro", "focus_minutes": 25, "break_minutes": 5, "cycles": 1},
+        ],
+    },
+}
+
+
+class ConfigManager:
+    def __init__(self, config_path: str | None = None):
+        self.config_path = config_path or get_persistent_config_path()
+        self._config: Dict[str, Any] = {}
+        self.load()
+
+    def load(self) -> Dict[str, Any]:
+        """Carrega config.json fazendo deep-merge com DEFAULT_CONFIG."""
+        base = json.loads(json.dumps(DEFAULT_CONFIG))
+        user_cfg: Dict[str, Any] = {}
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+                if isinstance(user_cfg, dict):
+                    self._config = self._deep_merge(base, user_cfg)
+                else:
+                    self._config = base
+                    user_cfg = {}
+            except (json.JSONDecodeError, OSError):
+                self._config = base
+        else:
+            self._config = base
+        # Migra preferências antigas sem sobrescrever uma âncora já escolhida.
+        if "island_position" not in user_cfg and "sidebar_position" in user_cfg:
+            old_position = self._config.get("sidebar_position", "right")
+            self._config["island_position"] = {"left": "middle_left", "right": "middle_right"}.get(old_position, old_position)
+        if self._config.get("island_position") not in {
+            "top_left", "top_center", "top_right", "middle_left", "middle_right", "bottom_left", "bottom_right"
+        }:
+            self._config["island_position"] = "top_center"
+        # Normaliza o atalho de escuta manual (ignora combinacoes invalidas
+        # como apenas modificadores e grava a forma canonica).
+        try:
+            from core.hotkey_utils import normalize_hotkey_string
+            raw_hotkey = self._config.get("manual_listen_hotkey", "<ctrl>+<space>")
+            self._config["manual_listen_hotkey"] = normalize_hotkey_string(raw_hotkey)
+        except Exception:
+            self._config.setdefault("manual_listen_hotkey", "<ctrl>+<space>")
+        return self._config
+
+    @staticmethod
+    def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+        result: Dict[str, Any] = dict(base)
+        for key, value in override.items():
+            if (
+                key in result
+                and isinstance(result[key], dict)
+                and isinstance(value, dict)
+            ):
+                result[key] = ConfigManager._deep_merge(result[key], value)
+            else:
+                result[key] = value
+        return result
+
+    def save(self) -> None:
+        """Salva a configuracao atual em config.json (UTF-8, formatado)."""
+        directory = os.path.dirname(self.config_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self._config, f, indent=2, ensure_ascii=False)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._config.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        self._config[key] = value
+
+    def resolve_notes_path(self) -> str:
+        """Caminho efetivo do arquivo de notas.
+
+        Se o usuário não configurou um caminho (string vazia), resolve para o
+        padrão da máquina em tempo de execução, sem persistir caminho absoluto.
+        """
+        value = str(self.get("notes_path", "") or "").strip()
+        return value or default_notes_path()
+
+    def key_is_set(self, key: str) -> bool:
+        """Indica se um campo de chave/segredo possui valor não vazio em memória."""
+        return bool(str(self.get(key, "") or "").strip())
+
+    def clear_api_keys(self) -> None:
+        """Zera em memória todas as chaves de API e credenciais sensíveis.
+
+        Não grava no disco por si só; use :meth:`save` (ou o fluxo de salvar do
+        diálogo) em seguida. Mantém as chaves Spotify aninhadas em ``""``.
+        """
+        for key in ("gemini_api_key", "groq_api_key", "deepgram_api_key"):
+            self._config[key] = ""
+        spotify = self._config.get("spotify")
+        if not isinstance(spotify, dict):
+            spotify = {}
+            self._config["spotify"] = spotify
+        spotify["client_id"] = ""
+        spotify["client_secret"] = ""
+
+    def resolve_vosk_model_path(self) -> str:
+        """Resolve o caminho do modelo Vosk, priorizando o diretorio da app."""
+        rel = self.get("vosk_model_path", "models/vosk-model-small-pt-0.3")
+        p = Path(rel)
+        if p.is_absolute():
+            return str(p)
+        # Procura primeiro ao lado do executável/projeto e depois entre os
+        # recursos empacotados (_MEIPASS), cobrindo dev e build PyInstaller.
+        for candidate in (Path(get_app_dir()) / rel, Path(resource_path(rel))):
+            if candidate.exists():
+                return str(candidate)
+        return rel

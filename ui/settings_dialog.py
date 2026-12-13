@@ -1,0 +1,840 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import sounddevice as sd
+from typing import Optional
+
+import threading
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QPixmap
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QButtonGroup,
+    QComboBox,
+    QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+# Corrigir import invalido acima (HBoxLayout nao existe no Qt)
+from PySide6.QtWidgets import QHBoxLayout  # noqa: E402  (reimport correto)
+
+from core.hotkey_utils import (
+    format_hotkey_string_as_label,
+    is_modifier_only_event,
+    is_single_key_hotkey,
+    normalize_hotkey_string,
+    qkeyevent_to_pynput_hotkey,
+)
+from ui.tray import load_assistant_icon
+from audio.audio_engine import VOICE_PRESETS
+
+
+class HotkeyCaptureEdit(QLineEdit):
+    """Campo somente-leitura que captura uma tecla/combo em modo de gravacao.
+
+    Fluxo: :meth:`start_recording` -> usuário pressiona uma tecla ou combo ->
+    ``hotkey_recorded`` (string pynput) e o modo de gravacao encerra. ``Esc`` ou
+    perda de foco cancelam sem alterar (``canceled``). Modificadores sozinhos
+    (Ctrl/Alt/Shift) sao ignorados para nao fechar a gravacao por engano.
+    """
+
+    hotkey_recorded = Signal(str)
+    recording_changed = Signal(bool)
+    canceled = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self._recording = False
+
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def start_recording(self) -> None:
+        self._recording = True
+        self.recording_changed.emit(True)
+
+    def stop_recording(self) -> None:
+        if self._recording:
+            self._recording = False
+            self.recording_changed.emit(False)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (API Qt)
+        if not self._recording:
+            super().keyPressEvent(event)
+            return
+
+        if event.key() == Qt.Key_Escape:
+            self.stop_recording()
+            self.canceled.emit()
+            event.accept()
+            return
+
+        # Segurar apenas Ctrl/Alt/Shift (ou AltGr) nao deve gravar um atalho.
+        if is_modifier_only_event(event):
+            event.accept()
+            return
+
+        hotkey = qkeyevent_to_pynput_hotkey(event)
+        if hotkey:
+            self.stop_recording()
+            self.hotkey_recorded.emit(hotkey)
+        event.accept()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (API Qt)
+        if self._recording:
+            self.stop_recording()
+            self.canceled.emit()
+        super().focusOutEvent(event)
+
+
+class SettingsDialog(QDialog):
+    """Diálogo de configurações com 4 abas (dark mode)."""
+
+    save_finished = Signal(str)
+    input_devices_loaded = Signal(object)
+    position_changed = Signal()
+    test_voice_requested = Signal(str)
+    hotkey_recording_started = Signal()
+    hotkey_recording_finished = Signal()
+
+    def __init__(self, config_manager, os_adapter, parent=None):
+        super().__init__(parent)
+        self.config = config_manager
+        self.os = os_adapter
+        self._hotkey_pending = normalize_hotkey_string(
+            self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
+        )
+        self._hotkey_recording_original = self._hotkey_pending
+        self._original_island_position = self.config.get("island_position", self.config.get("sidebar_position", "top_center"))
+        self._original_island_margin = int(self.config.get("island_top_margin", 14))
+        self._saved_device_index = self.config.get("input_device_index", None)
+        self.save_finished.connect(self._finish_save)
+        self.input_devices_loaded.connect(self._populate_input_devices)
+        self.setWindowTitle("Configurações - BackseatAI")
+        self.setMinimumSize(680, 560)
+        self.setStyleSheet("QDialog { background:#09090B; color:#E4E4E7; } QTabWidget::pane { border:1px solid #2B2B33; background:#16161A; } QTabBar::tab { background:#1E1E24; color:#A1A1AA; padding:8px 16px; margin-right:4px; border-top-left-radius:6px; border-top-right-radius:6px; } QTabBar::tab:selected { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QGroupBox { border:1px solid #2B2B33; border-radius:8px; margin-top:12px; padding-top:8px; } QGroupBox::title { color:#E4E4E7; font-weight:bold; } QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox, QSpinBox { background:#141418; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:4px; } QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus { border:1.5px solid #FFFFFF; } QPushButton { background:#24242B; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:6px 12px; } QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; } QPushButton:checked { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QCheckBox { color:#E4E4E7; }")
+        self._build_ui()
+        self._load_into_ui()
+
+    # ------------------------------------------------------------------ #
+    # Construcao da UI
+    # ------------------------------------------------------------------ #
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        self._tabs = QTabWidget()
+        layout.addWidget(self._tabs)
+
+        self._tab_geral = QScrollArea()
+        self._tab_geral.setWidgetResizable(True)
+        self._tab_geral.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._geral_content = QWidget()
+        self._tab_geral.setWidget(self._geral_content)
+        self._tab_apis = QWidget()
+        self._tab_apps = QWidget()
+        self._tab_rotinas = QWidget()
+
+        self._tabs.addTab(self._tab_geral, "Geral")
+        self._tabs.addTab(self._tab_apis, "APIs")
+        self._tabs.addTab(self._tab_apps, "Apps & Projetos")
+        self._tabs.addTab(self._tab_rotinas, "Rotinas")
+
+        self._build_geral()
+        self._build_apis()
+        self._build_apps()
+        self._build_rotinas()
+
+        botoes = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        save_button = botoes.button(QDialogButtonBox.Save)
+        if save_button is not None:
+            save_button.setStyleSheet("QPushButton { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; border-radius:5px; padding:6px 14px; font-weight:600; } QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; }")
+        botoes.accepted.connect(self._on_save)
+        botoes.rejected.connect(self.reject)
+        layout.addWidget(botoes)
+
+    def _build_geral(self) -> None:
+        v = QVBoxLayout(self._geral_content)
+
+        grp = QGroupBox("Identidade do Assistente")
+        f = QFormLayout(grp)
+        self._configure_form(f)
+
+        self.edt_name = QLineEdit()
+        f.addRow("Nome do assistente:", self.edt_name)
+
+        self.edt_icon = QLineEdit()
+        self.edt_icon.setPlaceholderText("Caminho para .png, .ico, .svg ou .jpg")
+        self.lbl_icon_prev = QLabel()
+        self.lbl_icon_prev.setFixedSize(24, 24)
+        self.lbl_icon_prev.setStyleSheet("border: 1px solid #333333; border-radius: 4px;")
+        icon_row = self._create_file_picker_row(self.edt_icon, self._choose_icon, self._reset_icon, clear_text="Padrão")
+        icon_row.layout().addWidget(self.lbl_icon_prev)
+        f.addRow("Ícone personalizado:", icon_row)
+
+        self.position_buttons = {}
+        self._position_group = QButtonGroup(self)
+        self._position_group.setExclusive(True)
+        position_pad = QWidget()
+        grid = QGridLayout(position_pad)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        positions = {
+            (0, 0): ("top_left", "↖ Topo Esq"), (0, 1): ("top_center", "↑ Topo Centro"),
+            (0, 2): ("top_right", "↗ Topo Dir"), (1, 0): ("middle_left", "← Esq Meio"),
+            (1, 2): ("middle_right", "→ Dir Meio"), (2, 0): ("bottom_left", "↙ Esq Inf"),
+            (2, 1): (None, "Área da barra fixa"), (2, 2): ("bottom_right", "↘ Dir Inf"),
+        }
+        for (row, col), (value, label) in positions.items():
+            button = QPushButton(label)
+            button.setMinimumHeight(32)
+            if value is None:
+                button.setEnabled(False)
+                button.setStyleSheet("QPushButton:disabled { color:#6E6E7A; background:#16161A; border:1px dashed #2B2B33; }")
+            else:
+                button.setCheckable(True)
+                button.clicked.connect(lambda checked=False, pos=value: self._set_pos(pos))
+                self._position_group.addButton(button)
+                self.position_buttons[value] = button
+            grid.addWidget(button, row, col)
+        f.addRow("Posição da ilha:", position_pad)
+        self.spin_island_margin = QSpinBox()
+        self.spin_island_margin.setRange(0, 120)
+        self.spin_island_margin.valueChanged.connect(self._update_live_margin)
+        f.addRow("Margem superior extra (px):", self.spin_island_margin)
+
+        self.edt_voice = QLineEdit()
+        self.edt_voice.setReadOnly(True)
+        self.edt_voice.setToolTip("A voz é definida pelo perfil selecionado acima.")
+        self.combo_voice_profile = QComboBox()
+        for profile_id, preset in VOICE_PRESETS.items():
+            self.combo_voice_profile.addItem(preset["label"], profile_id)
+        self.btn_test_voice = QPushButton("Testar Voz")
+        self.btn_test_voice.clicked.connect(self._test_selected_voice)
+        voice_profile_row = QWidget()
+        voice_profile_layout = QHBoxLayout(voice_profile_row)
+        voice_profile_layout.setContentsMargins(0, 0, 0, 0)
+        voice_profile_layout.addWidget(self.combo_voice_profile, 1)
+        voice_profile_layout.addWidget(self.btn_test_voice)
+        f.addRow("Perfil de voz (prioritário):", voice_profile_row)
+        f.addRow("Voz neural selecionada:", self.edt_voice)
+        self.combo_voice_profile.currentIndexChanged.connect(self._sync_voice_profile)
+        self.edt_voice_en = QLineEdit()
+        f.addRow("Voz neural (edge-tts Inglês):", self.edt_voice_en)
+
+        voice_mode = QGroupBox("Wake Word e sensibilidade de voz")
+        vf = QFormLayout(voice_mode)
+        self._configure_form(vf)
+        self._wake_form = vf
+        self._wake_container = voice_mode
+        self.combo_wake_engine = QComboBox()
+        self.combo_wake_engine.addItem("Palavra Personalizada — Vosk Gramática", "vosk_grammar")
+        self.combo_wake_engine.addItem("Modelo Neural ONNX — openWakeWord", "openwakeword")
+        vf.addRow("Motor de Wake Word:", self.combo_wake_engine)
+
+        self.edt_wake = QLineEdit()
+        self.edt_wake.setPlaceholderText("Ex: jarvis, computador, ohana")
+        self.lbl_vosk_word = QLabel("Palavra de Ativação:")
+        vf.addRow(self.lbl_vosk_word, self.edt_wake)
+        self.lbl_wake_help = QLabel()
+        self.lbl_wake_help.setWordWrap(True)
+        self.lbl_wake_help.setStyleSheet("color: #A1A1AA; font-size: 11px;")
+        vf.addRow(self.lbl_wake_help)
+
+        self.combo_oww_model = QComboBox()
+        self.combo_oww_model.addItems(["hey_jarvis", "alexa", "hey_mycroft", "hey_rhasspy"])
+        self.lbl_oww_model = QLabel("Modelo pronto openWakeWord:")
+        vf.addRow(self.lbl_oww_model, self.combo_oww_model)
+        self.edt_oww_custom = QLineEdit()
+        self.edt_oww_custom.setPlaceholderText("Arquivo .onnx opcional")
+        self.lbl_oww_custom = QLabel("Modelo personalizado (.onnx):")
+        self.oww_picker = self._create_file_picker_row(self.edt_oww_custom, self._choose_oww_model, self.edt_oww_custom.clear)
+        vf.addRow(self.lbl_oww_custom, self.oww_picker)
+        self.spin_oww_threshold = QDoubleSpinBox()
+        self.spin_oww_threshold.setRange(0.20, 0.90)
+        self.spin_oww_threshold.setSingleStep(0.05)
+        self.spin_oww_threshold.setValue(0.50)
+        self.lbl_oww_threshold = QLabel("Sensibilidade openWakeWord:")
+        vf.addRow(self.lbl_oww_threshold, self.spin_oww_threshold)
+        self.spin_vad_threshold = QDoubleSpinBox()
+        self.spin_vad_threshold.setRange(0.15, 0.85)
+        self.spin_vad_threshold.setSingleStep(0.05)
+        self.spin_vad_threshold.setToolTip("Menor = mais sensível à voz baixa; maior = ignora mais ruído")
+        vf.addRow("Limiar do Silero VAD:", self.spin_vad_threshold)
+        self.spin_vad_silence = QDoubleSpinBox()
+        self.spin_vad_silence.setRange(1.00, 2.00)
+        self.spin_vad_silence.setSingleStep(0.05)
+        self.spin_vad_silence.setValue(1.15)
+        vf.addRow("Silêncio pós-fala VAD (s):", self.spin_vad_silence)
+        self.spin_mic_sensitivity = QDoubleSpinBox()
+        self.spin_mic_sensitivity.setRange(0.4, 2.5)
+        self.spin_mic_sensitivity.setSingleStep(0.1)
+        self.spin_mic_sensitivity.setToolTip("Valores menores aumentam a sensibilidade para voz baixa")
+        vf.addRow("Sensibilidade do microfone:", self.spin_mic_sensitivity)
+        self.combo_input_device = QComboBox()
+        self.combo_input_device.addItem("Padrão do sistema", None)
+        vf.addRow("Microfone de entrada:", self.combo_input_device)
+        threading.Thread(target=self._load_input_devices, daemon=True, name="BackseatInputDevices").start()
+        v.addWidget(voice_mode)
+
+        self.edt_notes = QLineEdit()
+        notes_row = self._create_file_picker_row(self.edt_notes, self._choose_notes, self.edt_notes.clear,
+                                                 clear_text="Limpar", browse_text="Selecionar...")
+        f.addRow("Arquivo de notas (.md):", notes_row)
+
+        v.addWidget(grp)
+
+        # Opcoes
+        grp2 = QGroupBox("Comportamento")
+        f2 = QFormLayout(grp2)
+        self._configure_form(f2)
+        self.chk_ontop = QCheckBox("Always on Top")
+        self.chk_stealth = QCheckBox("Modo Silencioso (Stealth)")
+        self.chk_autostart = QCheckBox("Iniciar com o sistema")
+        self.chk_activation_chime = QCheckBox("Som de confirmação ao ativar")
+        self.chk_noise_reduction = QCheckBox("Redução de ruído de fundo (Noise Reduction)")
+        self.chk_follow_up = QCheckBox("Permitir conversa contínua (follow-up)")
+        self.chk_follow_up.setToolTip(
+            "Quando ativado, o microfone reabre logo após a resposta para você continuar "
+            "falando sem dizer a wake word. Desativado por padrão."
+        )
+        self.spin_chime_volume = QDoubleSpinBox()
+        self.spin_chime_volume.setRange(0.05, 0.60)
+        self.spin_chime_volume.setSingleStep(0.05)
+        f2.addRow(self.chk_ontop)
+        f2.addRow(self.chk_stealth)
+        f2.addRow(self.chk_autostart)
+        f2.addRow(self.chk_activation_chime)
+        f2.addRow(self.chk_noise_reduction)
+        f2.addRow(self.chk_follow_up)
+        f2.addRow("Volume do som de ativação:", self.spin_chime_volume)
+
+        # --- Atalho de escuta manual (gravavel pelo usuario) ---
+        self.edt_hotkey = HotkeyCaptureEdit()
+        self.edt_hotkey.setMinimumHeight(32)
+        self.edt_hotkey.setPlaceholderText("Clique em Alterar e pressione a tecla ou combinação")
+        self.btn_change_hotkey = QPushButton("Alterar")
+        self.btn_clear_hotkey = QPushButton("Desativar")
+        for button in (self.btn_change_hotkey, self.btn_clear_hotkey):
+            button.setFixedHeight(32)
+            button.setCursor(Qt.PointingHandCursor)
+        hotkey_row = QWidget()
+        hotkey_layout = QHBoxLayout(hotkey_row)
+        hotkey_layout.setContentsMargins(0, 0, 0, 0)
+        hotkey_layout.setSpacing(8)
+        hotkey_layout.addWidget(self.edt_hotkey, 1)
+        hotkey_layout.addWidget(self.btn_change_hotkey, 0)
+        hotkey_layout.addWidget(self.btn_clear_hotkey, 0)
+        f2.addRow("Atalho de escuta manual:", hotkey_row)
+
+        self.lbl_hotkey_warning = QLabel(
+            "Aviso: uma tecla única sem modificador pode ativar a escuta "
+            "enquanto você digita em outros aplicativos."
+        )
+        self.lbl_hotkey_warning.setWordWrap(True)
+        self.lbl_hotkey_warning.setStyleSheet(
+            "color: #F2C14E; font-size: 11px; padding-left: 2px;"
+        )
+        f2.addRow(self.lbl_hotkey_warning)
+
+        v.addWidget(grp2)
+        v.addStretch()
+
+        self.btn_change_hotkey.clicked.connect(self._on_change_hotkey)
+        self.btn_clear_hotkey.clicked.connect(self._on_clear_hotkey)
+        self.edt_hotkey.hotkey_recorded.connect(self._on_hotkey_recorded)
+        self.edt_hotkey.recording_changed.connect(self._on_hotkey_recording_changed)
+        self.edt_hotkey.canceled.connect(self._on_hotkey_canceled)
+        self._refresh_hotkey_display()
+
+        self.combo_wake_engine.currentIndexChanged.connect(self._toggle_wake_controls)
+        self._toggle_wake_controls()
+
+    def _create_file_picker_row(self, line_edit: QLineEdit, browse_cb, clear_cb=None,
+                                clear_text: str = "Limpar", browse_text: str = "Escolher...") -> QWidget:
+        container = QWidget()
+        container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        container.setMinimumHeight(34)
+        row = QHBoxLayout(container)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        line_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        line_edit.setMinimumWidth(180)
+        line_edit.setMinimumHeight(32)
+        row.addWidget(line_edit, 1)
+        for text, callback, width in ((browse_text, browse_cb, 90), (clear_text, clear_cb, 72)):
+            if callback is None:
+                continue
+            button = QPushButton(text)
+            button.clicked.connect(callback)
+            button.setFixedHeight(32)
+            button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                "QPushButton { background:#24242B; color:#E4E4E7; border:1px solid #2B2B33; "
+                "border-radius:5px; padding:4px 8px; }"
+                "QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; }"
+            )
+            button.setMinimumWidth(max(width, button.sizeHint().width() + 8))
+            row.addWidget(button, 0)
+            if line_edit is getattr(self, "edt_oww_custom", None) and text == browse_text:
+                self._oww_browse_button = button
+            elif line_edit is getattr(self, "edt_oww_custom", None) and text == clear_text:
+                self._oww_clear_button = button
+        return container
+
+    def _toggle_wake_controls(self, *_args) -> None:
+        is_vosk = self.combo_wake_engine.currentData() == "vosk_grammar"
+        self._wake_form.setRowVisible(self.edt_wake, is_vosk)
+        self.lbl_wake_help.setText(
+            "Vosk Gramática: use uma palavra curta; o vocabulário do modelo local limita palavras fora do dicionário."
+            if is_vosk else
+            "openWakeWord: o modelo pronto hey_jarvis escuta ‘Hey Jarvis’; Alexa e Hey Mycroft também estão disponíveis."
+        )
+        for widget in (
+            self.combo_oww_model,
+            self.oww_picker,
+            self.spin_oww_threshold,
+        ):
+            self._wake_form.setRowVisible(widget, not is_vosk)
+        self._wake_container.updateGeometry()
+        self._wake_form.activate()
+
+    def _sync_voice_profile(self, *_args) -> None:
+        preset = VOICE_PRESETS.get(self.combo_voice_profile.currentData())
+        if preset is not None:
+            self.edt_voice.setText(preset["voice"])
+
+    def _test_selected_voice(self) -> None:
+        profile_id = self.combo_voice_profile.currentData()
+        if profile_id:
+            self.test_voice_requested.emit(str(profile_id))
+
+    @staticmethod
+    def _configure_form(form: QFormLayout) -> None:
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+    def _load_input_devices(self) -> None:
+        try:
+            devices = [(index, dict(device)) for index, device in enumerate(sd.query_devices())
+                       if device.get("max_input_channels", 0) > 0]
+            self.input_devices_loaded.emit(devices)
+        except Exception as exc:
+            print(f"[Settings] Não foi possível listar dispositivos de entrada: {exc}", flush=True)
+
+    def _populate_input_devices(self, devices) -> None:
+        for device_index, device in devices:
+            self.combo_input_device.addItem(
+                f"{device_index}: {device.get('name', 'Microfone')} ({device.get('default_samplerate', 0):.0f} Hz)",
+                device_index,
+            )
+        index = self.combo_input_device.findData(self._saved_device_index)
+        if index >= 0:
+            self.combo_input_device.setCurrentIndex(index)
+
+    def _set_pos(self, pos: str) -> None:
+        pos = {"left": "middle_left", "right": "middle_right"}.get(pos, pos)
+        for key, button in self.position_buttons.items():
+            button.setChecked(key == pos)
+        self.config.set("island_position", pos)
+        self.position_changed.emit()
+
+    def _update_live_margin(self, value: int) -> None:
+        self.config.set("island_top_margin", value)
+        self.position_changed.emit()
+
+    # ------------------------------------------------------------------ #
+    # Atalho de escuta manual (gravacao por deteccao de tecla)
+    # ------------------------------------------------------------------ #
+    def _refresh_hotkey_display(self) -> None:
+        """Atualiza o texto do campo e o aviso de tecla unica."""
+        label = format_hotkey_string_as_label(self._hotkey_pending)
+        self.edt_hotkey.setText(label or "Desativado")
+        self.lbl_hotkey_warning.setVisible(is_single_key_hotkey(self._hotkey_pending))
+        self.btn_clear_hotkey.setEnabled(bool(self._hotkey_pending))
+
+    def _set_hotkey_buttons_recording(self, recording: bool) -> None:
+        self.btn_change_hotkey.setText("Gravando..." if recording else "Alterar")
+        self.btn_change_hotkey.setEnabled(not recording)
+
+    def _on_change_hotkey(self) -> None:
+        """Entra em modo de gravacao: o proximo keyPress define o atalho."""
+        if self.edt_hotkey.is_recording():
+            return
+        self._hotkey_recording_original = self._hotkey_pending
+        self.edt_hotkey.setText("Pressione a tecla ou combinação...")
+        self._set_hotkey_buttons_recording(True)
+        self.edt_hotkey.start_recording()
+        self.edt_hotkey.setFocus()
+
+    def _on_clear_hotkey(self) -> None:
+        """Desativa o atalho (string vazia em config.json)."""
+        if self.edt_hotkey.is_recording():
+            self.edt_hotkey.stop_recording()
+        self._hotkey_pending = ""
+        self._set_hotkey_buttons_recording(False)
+        self._refresh_hotkey_display()
+
+    def _on_hotkey_recorded(self, hotkey_str: str) -> None:
+        """Recebe o atalho capturado (string pynput) e valida/normaliza."""
+        normalized = normalize_hotkey_string(hotkey_str)
+        if normalized:
+            self._hotkey_pending = normalized
+        self._set_hotkey_buttons_recording(False)
+        self._refresh_hotkey_display()
+
+    def _on_hotkey_canceled(self) -> None:
+        """Esc (ou perda de foco) restaura o atalho anterior."""
+        self._hotkey_pending = self._hotkey_recording_original
+        self._set_hotkey_buttons_recording(False)
+        self._refresh_hotkey_display()
+
+    def _on_hotkey_recording_changed(self, recording: bool) -> None:
+        """Notifica o controller para pausar/retomar o listener global."""
+        if recording:
+            self.hotkey_recording_started.emit()
+        else:
+            self.hotkey_recording_finished.emit()
+
+    def _build_apis(self) -> None:
+        v = QVBoxLayout(self._tab_apis)
+        grp = QGroupBox("Chaves de API")
+        f = QFormLayout(grp)
+        self._configure_form(f)
+        self.edt_gemini = QLineEdit()
+        self.edt_gemini.setEchoMode(QLineEdit.Password)
+        f.addRow("GEMINI_API_KEY:", self.edt_gemini)
+        self.edt_groq = QLineEdit()
+        self.edt_groq.setEchoMode(QLineEdit.Password)
+        f.addRow("Groq API Key (opcional):", self.edt_groq)
+        self.edt_deepgram = QLineEdit()
+        self.edt_deepgram.setEchoMode(QLineEdit.Password)
+        f.addRow("Deepgram API Key (Nova-3 Multi — opcional):", self.edt_deepgram)
+        self.combo_stt_provider = QComboBox()
+        self.combo_stt_provider.addItem("Automático (Deepgram → Groq → Gemini)", "auto")
+        self.combo_stt_provider.addItem("Deepgram Nova-3 Multi", "deepgram")
+        self.combo_stt_provider.addItem("Groq Whisper", "groq")
+        self.combo_stt_provider.addItem("Gemini Áudio Direto", "gemini_audio")
+        f.addRow("Motor de Transcrição (STT):", self.combo_stt_provider)
+        self.chk_stt_auto_language = QCheckBox("Detectar idioma automaticamente no Groq")
+        f.addRow(self.chk_stt_auto_language)
+        self.combo_groq_model = QComboBox()
+        self.combo_groq_model.addItem("Whisper large-v3 — máxima precisão", "whisper-large-v3")
+        self.combo_groq_model.addItem("Whisper large-v3 Turbo — menor latência", "whisper-large-v3-turbo")
+        f.addRow("Modelo Groq Whisper:", self.combo_groq_model)
+        v.addWidget(grp)
+
+        grp2 = QGroupBox("Spotify")
+        f2 = QFormLayout(grp2)
+        self._configure_form(f2)
+        self.edt_spotify_id = QLineEdit()
+        self.edt_spotify_secret = QLineEdit()
+        self.edt_spotify_secret.setEchoMode(QLineEdit.Password)
+        self.edt_spotify_redirect = QLineEdit()
+        f2.addRow("Client ID:", self.edt_spotify_id)
+        f2.addRow("Client Secret:", self.edt_spotify_secret)
+        f2.addRow("Redirect URI:", self.edt_spotify_redirect)
+        v.addWidget(grp2)
+
+        self.btn_clear_keys = QPushButton("Limpar todas as chaves")
+        self.btn_clear_keys.setToolTip(
+            "Zera as chaves de API (Gemini, Groq, Deepgram e Spotify) do arquivo e da memória."
+        )
+        self.btn_clear_keys.clicked.connect(self._on_clear_api_keys)
+        v.addWidget(self.btn_clear_keys)
+        v.addStretch()
+
+    def _on_clear_api_keys(self) -> None:
+        """Zera os campos de API/segredos após confirmação e salva a limpeza."""
+        from PySide6.QtWidgets import QMessageBox
+
+        resposta = QMessageBox.question(
+            self,
+            "Limpar todas as chaves",
+            "Isso remove as chaves de API (Gemini, Groq, Deepgram) e as credenciais "
+            "do Spotify do config.json.\n\nDeseja continuar?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if resposta != QMessageBox.StandardButton.Yes:
+            return
+        for widget in (
+            self.edt_gemini,
+            self.edt_groq,
+            self.edt_deepgram,
+            self.edt_spotify_id,
+            self.edt_spotify_secret,
+        ):
+            widget.clear()
+        # Persiste a limpeza imediatamente (grava "" no disco e aplica em memória).
+        self._on_save()
+
+    # ------------------------------------------------------------------ #
+    # Abas Apps e Rotinas
+    # ------------------------------------------------------------------ #
+    def _build_apps(self) -> None:
+        v = QVBoxLayout(self._tab_apps)
+        grp = QGroupBox("Caminhos de Aplicativos (JSON)")
+        f = QFormLayout(grp)
+        self._configure_form(f)
+        self.edt_apps = QPlainTextEdit()
+        self.edt_apps.setMaximumHeight(200)
+        self.edt_apps.setPlaceholderText('{\n  "vscode": "/usr/bin/code",\n  "chrome": ""\n}')
+        f.addRow("apps:", self.edt_apps)
+        v.addWidget(grp)
+
+        grp2 = QGroupBox("Workspaces (JSON)")
+        f2 = QFormLayout(grp2)
+        self._configure_form(f2)
+        self.edt_workspaces = QPlainTextEdit()
+        self.edt_workspaces.setMaximumHeight(200)
+        self.edt_workspaces.setPlaceholderText('{\n  "projeto": "/home/usuario/Projetos/meu-app"\n}')
+        f2.addRow("workspaces:", self.edt_workspaces)
+        v.addWidget(grp2)
+        v.addStretch()
+
+    def _build_rotinas(self) -> None:
+        v = QVBoxLayout(self._tab_rotinas)
+        grp = QGroupBox("Rotinas / Macros (JSON)")
+        f = QFormLayout(grp)
+        self._configure_form(f)
+        self.edt_routines = QPlainTextEdit()
+        self.edt_routines.setMaximumHeight(260)
+        self.edt_routines.setPlaceholderText(
+            '{\n  "modo estudo": [\n    {"action": "open_app", "app_name": "vscode"},\n    {"action": "play_spotify", "query": "lofi beats study"}\n  ]\n}'
+        )
+        f.addRow("routines:", self.edt_routines)
+        v.addWidget(grp)
+        v.addStretch()
+
+    # ------------------------------------------------------------------ #
+    # Acoes da aba Geral
+    # ------------------------------------------------------------------ #
+    def _choose_icon(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Escolher ícone",
+            "",
+            "Imagens (*.png *.ico *.svg *.jpg *.jpeg)",
+        )
+        if path:
+            self.edt_icon.setText(path)
+            self._update_icon_preview(path)
+
+    def _reset_icon(self) -> None:
+        self.edt_icon.clear()
+        self._update_icon_preview("")
+
+    def _update_icon_preview(self, path: str) -> None:
+        pix = QPixmap(path) if path else QPixmap()
+        if not pix.isNull():
+            pix = pix.scaled(24, 24, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.lbl_icon_prev.setPixmap(pix)
+
+    def _choose_notes(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Selecionar arquivo de notas",
+            str(Path.home() / "Documents" / "BackseatAI_Notas.md"),
+            "Markdown (*.md)",
+        )
+        if path:
+            self.edt_notes.setText(path)
+
+    def _choose_oww_model(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Selecionar modelo openWakeWord", "", "Modelo ONNX (*.onnx)")
+        if path:
+            self.edt_oww_custom.setText(path)
+
+    # ------------------------------------------------------------------ #
+    # Carregar dados do config.json nos campos
+    # ------------------------------------------------------------------ #
+    def _load_into_ui(self) -> None:
+        self.edt_name.setText(self.config.get("assistant_name", "BackseatAI"))
+        self.edt_icon.setText(self.config.get("custom_icon_path", ""))
+        self._update_icon_preview(self.config.get("custom_icon_path", ""))
+        self.edt_wake.setText(self.config.get("wake_word", "backseat"))
+        self._set_pos(self.config.get("island_position", self.config.get("sidebar_position", "top_center")))
+        self.spin_island_margin.blockSignals(True)
+        self.spin_island_margin.setValue(int(self.config.get("island_top_margin", 14)))
+        self.spin_island_margin.blockSignals(False)
+        saved_voice = self.config.get("tts_voice", "pt-BR-AntonioNeural")
+        saved_profile = self.config.get("tts_profile")
+        if saved_profile not in VOICE_PRESETS:
+            saved_profile = next(
+                (key for key, preset in VOICE_PRESETS.items() if preset["voice"] == saved_voice),
+                "male_natural",
+            )
+        self.combo_voice_profile.setCurrentIndex(max(0, self.combo_voice_profile.findData(saved_profile)))
+        self._sync_voice_profile()
+        self.edt_voice_en.setText(self.config.get("tts_voice_en", "en-US-AndrewNeural"))
+        saved_wake_engine = str(self.config.get("wake_word_engine", "vosk_grammar")).lower()
+        if saved_wake_engine == "vosk":
+            saved_wake_engine = "vosk_grammar"
+        elif saved_wake_engine == "auto":
+            saved_wake_engine = "openwakeword"
+        engine_index = self.combo_wake_engine.findData(saved_wake_engine)
+        self.combo_wake_engine.setCurrentIndex(max(0, engine_index))
+        self.edt_oww_custom.setText(self.config.get("oww_custom_model_path", ""))
+        self.combo_oww_model.setCurrentText(self.config.get("oww_builtin_model", "hey_jarvis"))
+        self.spin_oww_threshold.setValue(float(self.config.get("oww_threshold", 0.50)))
+        self.spin_vad_threshold.setValue(float(self.config.get("vad_threshold", 0.45)))
+        self.spin_vad_silence.setValue(max(1.0, float(self.config.get("vad_silence_seconds", 1.15))))
+        self.spin_mic_sensitivity.setValue(float(self.config.get("mic_sensitivity", 1.0)))
+        saved_device = self.config.get("input_device_index", None)
+        self._saved_device_index = saved_device
+        self.combo_input_device.setCurrentIndex(max(0, self.combo_input_device.findData(saved_device)))
+        self.edt_notes.setText(str(self.config.get("notes_path", "") or ""))
+        self.chk_ontop.setChecked(bool(self.config.get("always_on_top", True)))
+        self.chk_stealth.setChecked(bool(self.config.get("stealth_mode", False)))
+        self.chk_autostart.setChecked(bool(self.config.get("autostart", False)))
+        self.chk_activation_chime.setChecked(bool(self.config.get("activation_chime_enabled", True)))
+        self.chk_noise_reduction.setChecked(bool(self.config.get("enable_noise_reduction", True)))
+        self.chk_follow_up.setChecked(bool(self.config.get("follow_up_enabled", False)))
+        self.spin_chime_volume.setValue(float(self.config.get("activation_chime_volume", 0.20)))
+        self._hotkey_pending = normalize_hotkey_string(
+            self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
+        )
+        self._hotkey_recording_original = self._hotkey_pending
+        self._refresh_hotkey_display()
+
+        self.edt_gemini.setText(self.config.get("gemini_api_key", ""))
+        self.edt_groq.setText(self.config.get("groq_api_key", ""))
+        self.edt_deepgram.setText(self.config.get("deepgram_api_key", ""))
+        provider_index = self.combo_stt_provider.findData(self.config.get("stt_provider", "auto"))
+        self.combo_stt_provider.setCurrentIndex(max(0, provider_index))
+        self.chk_stt_auto_language.setChecked(bool(self.config.get("stt_auto_language", False)))
+        model_index = self.combo_groq_model.findData(self.config.get("groq_whisper_model", "whisper-large-v3"))
+        self.combo_groq_model.setCurrentIndex(max(0, model_index))
+        spotify = self.config.get("spotify", {})
+        self.edt_spotify_id.setText(spotify.get("client_id", ""))
+        self.edt_spotify_secret.setText(spotify.get("client_secret", ""))
+        self.edt_spotify_redirect.setText(spotify.get("redirect_uri", ""))
+
+        self.edt_apps.setPlainText(json.dumps(self.config.get("apps", {}), indent=2, ensure_ascii=False))
+        self.edt_workspaces.setPlainText(json.dumps(self.config.get("workspaces", {}), indent=2, ensure_ascii=False))
+        self.edt_routines.setPlainText(json.dumps(self.config.get("routines", {}), indent=2, ensure_ascii=False))
+
+    # ------------------------------------------------------------------ #
+    # Salvar (com validacao de JSON)
+    # ------------------------------------------------------------------ #
+    def _on_save(self) -> None:
+        # Valida blocos JSON antes de gravar
+        for key, widget in (
+            ("apps", self.edt_apps),
+            ("workspaces", self.edt_workspaces),
+            ("routines", self.edt_routines),
+        ):
+            texto = widget.toPlainText().strip()
+            if texto:
+                try:
+                    json.loads(texto)
+                except json.JSONDecodeError as exc:
+                    from PySide6.QtWidgets import QMessageBox
+                    QMessageBox.critical(self, "JSON inválido", f"O campo '{key}' contém JSON inválido:\n{exc}")
+                    return
+
+        self.config.set("assistant_name", self.edt_name.text().strip() or "BackseatAI")
+        self.config.set("custom_icon_path", self.edt_icon.text().strip())
+        self.config.set("wake_word", self.edt_wake.text().strip() or "jarvis")
+        selected_position = next((pos for pos, button in self.position_buttons.items() if button.isChecked()), "top_center")
+        self.config.set("island_position", selected_position)
+        self.config.set("sidebar_position", selected_position)
+        self.config.set("island_top_margin", self.spin_island_margin.value())
+        self._original_island_position = selected_position
+        self._original_island_margin = self.spin_island_margin.value()
+        self.config.set("tts_profile", self.combo_voice_profile.currentData() or "male_natural")
+        self.config.set("tts_voice", self.edt_voice.text().strip() or "pt-BR-AntonioNeural")
+        self.config.set("tts_voice_en", self.edt_voice_en.text().strip() or "en-US-AndrewNeural")
+        self.config.set("wake_word_engine", self.combo_wake_engine.currentData() or "vosk_grammar")
+        self.config.set("oww_custom_model_path", self.edt_oww_custom.text().strip())
+        self.config.set("oww_builtin_model", self.combo_oww_model.currentText())
+        self.config.set("oww_threshold", self.spin_oww_threshold.value())
+        self.config.set("vad_threshold", self.spin_vad_threshold.value())
+        self.config.set("vad_silence_seconds", self.spin_vad_silence.value())
+        self.config.set("mic_sensitivity", self.spin_mic_sensitivity.value())
+        self.config.set("input_device_index", self.combo_input_device.currentData())
+        self.config.set("notes_path", self.edt_notes.text().strip())
+        self.config.set("always_on_top", self.chk_ontop.isChecked())
+        self.config.set("stealth_mode", self.chk_stealth.isChecked())
+        self.config.set("autostart", self.chk_autostart.isChecked())
+        self.config.set("activation_chime_enabled", self.chk_activation_chime.isChecked())
+        self.config.set("enable_noise_reduction", self.chk_noise_reduction.isChecked())
+        self.config.set("follow_up_enabled", self.chk_follow_up.isChecked())
+        self.config.set("activation_chime_volume", self.spin_chime_volume.value())
+        self.config.set("manual_listen_hotkey", self._hotkey_pending)
+
+        self.config.set("gemini_api_key", self.edt_gemini.text().strip())
+        self.config.set("groq_api_key", self.edt_groq.text().strip())
+        self.config.set("deepgram_api_key", self.edt_deepgram.text().strip())
+        self.config.set("stt_provider", self.combo_stt_provider.currentData() or "auto")
+        self.config.set("stt_auto_language", self.chk_stt_auto_language.isChecked())
+        self.config.set("groq_whisper_model", self.combo_groq_model.currentData() or "whisper-large-v3")
+        self.config.set("spotify", {
+            "client_id": self.edt_spotify_id.text().strip(),
+            "client_secret": self.edt_spotify_secret.text().strip(),
+            "redirect_uri": self.edt_spotify_redirect.text().strip(),
+        })
+        self.config.set("apps", json.loads(self.edt_apps.toPlainText() or "{}"))
+        self.config.set("workspaces", json.loads(self.edt_workspaces.toPlainText() or "{}"))
+        self.config.set("routines", json.loads(self.edt_routines.toPlainText() or "{}"))
+
+        self.setEnabled(False)
+        autostart_enabled = bool(self.chk_autostart.isChecked())
+        config_snapshot = json.loads(json.dumps(self.config._config))
+
+        def persist_settings() -> None:
+            error = ""
+            try:
+                path = Path(self.config.config_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(config_snapshot, indent=2, ensure_ascii=False), encoding="utf-8")
+                self.os.set_autostart(autostart_enabled)
+            except Exception as exc:
+                error = str(exc)
+            self.save_finished.emit(error)
+
+        threading.Thread(target=persist_settings, daemon=True, name="BackseatSettingsSave").start()
+
+    def _finish_save(self, error: str) -> None:
+        self.setEnabled(True)
+        if error:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Falha ao salvar", f"Não foi possível salvar as configurações:\n{error}")
+            return
+        self.accept()
+
+    def reject(self) -> None:
+        if self.edt_hotkey.is_recording():
+            self.edt_hotkey.stop_recording()
+            self._hotkey_pending = self._hotkey_recording_original
+        self.config.set("island_position", self._original_island_position)
+        self.config.set("island_top_margin", self._original_island_margin)
+        self.position_changed.emit()
+        super().reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (API Qt)
+        # Garante que o listener global retome caso a janela seja fechada
+        # enquanto o usuario esta gravando um atalho.
+        if self.edt_hotkey.is_recording():
+            self.edt_hotkey.stop_recording()
+        super().closeEvent(event)
