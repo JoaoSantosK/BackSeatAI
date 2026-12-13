@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import io
 import json
 import os
@@ -10,8 +11,8 @@ import time
 import unittest
 import wave
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -41,8 +42,10 @@ from core.hotkey_utils import (
     parse_hotkey_string,
     qkeyevent_to_pynput_hotkey,
 )
+from core.os_adapter import OSAdapter, SystemAudioError
 from skills.fast_router import FastCommandRouter
 from skills.text_normalizer import normalize_open_application_command
+from skills.tools_registry import ToolsRegistry
 from ui.sidebar import CircularCloseButton, ClosePopup, SidebarWindow
 from ui.settings_dialog import HotkeyCaptureEdit, SettingsDialog
 
@@ -542,6 +545,207 @@ class VoiceAndUITests(unittest.TestCase):
             self.assertEqual(engine._wake._cooldown_until, 0.0)
         finally:
             engine._wake.close()
+
+
+class _FakeEndpointVolumeInterface(ctypes.Structure):
+    """Substituto de ``IAudioEndpointVolume`` compatível com ``ctypes.POINTER``."""
+
+    _fields_: list = []
+    _iid_ = "FAKE-ENDPOINT-VOLUME-IID"
+
+
+class _NewPycawDevice:
+    """Dispositivo do pycaw recente, que expõe ``.EndpointVolume``."""
+
+    def __init__(self, endpoint_volume):
+        self.EndpointVolume = endpoint_volume
+
+
+class _OldPycawDevice:
+    """Dispositivo do pycaw antigo, que só oferece ``.Activate``."""
+
+    def __init__(self, interface):
+        self._interface = interface
+        self.activate_args = None
+
+    def Activate(self, iid, clsctx, reserved):
+        self.activate_args = (iid, clsctx, reserved)
+        return self._interface
+
+
+class _FakeVolumeOS:
+    """Fake de ``OSAdapter`` para testar o ``ToolsRegistry`` sem tocar no SO."""
+
+    def __init__(self, error=None):
+        self.calls = []
+        self.error = error
+
+    def set_system_volume(self, action, level=-1):
+        self.calls.append((action, level))
+        if self.error is not None:
+            raise self.error
+
+
+class SystemAudioWindowsTests(unittest.TestCase):
+    """Cobre ``_volume_windows`` (pycaw/comtypes) com mocks - roda no Linux."""
+
+    def _make_adapter(self):
+        # Evita instanciar o Controller real do pynput em ambiente headless.
+        with patch("core.os_adapter.Controller", MagicMock()):
+            return OSAdapter(FakeConfig())
+
+    @staticmethod
+    def _fake_modules(device, endpoint_class=_FakeEndpointVolumeInterface):
+        comtypes = ModuleType("comtypes")
+        comtypes.CLSCTX_ALL = 23
+        comtypes.CoInitialize = MagicMock()
+        comtypes.CoUninitialize = MagicMock()
+        pycaw = ModuleType("pycaw")
+        pycaw_pycaw = ModuleType("pycaw.pycaw")
+        audio_utilities = MagicMock()
+        audio_utilities.GetSpeakers.return_value = device
+        pycaw_pycaw.AudioUtilities = audio_utilities
+        pycaw_pycaw.IAudioEndpointVolume = endpoint_class
+        modules = {"comtypes": comtypes, "pycaw": pycaw, "pycaw.pycaw": pycaw_pycaw}
+        return modules, comtypes
+
+    def _registry(self, os_adapter):
+        return ToolsRegistry(FakeConfig(), os_adapter, SimpleNamespace(), SimpleNamespace())
+
+    # ---------------------- adapter: caminhos felizes --------------- #
+    def test_windows_volume_set_uses_scalar_and_manages_com(self):
+        adapter = self._make_adapter()
+        endpoint = MagicMock()
+        modules, comtypes = self._fake_modules(_NewPycawDevice(endpoint))
+        with patch.dict(sys.modules, modules):
+            adapter._volume_windows("set", 50)
+        endpoint.SetMasterVolumeLevelScalar.assert_called_once_with(0.5, None)
+        comtypes.CoInitialize.assert_called_once_with()
+        comtypes.CoUninitialize.assert_called_once_with()
+
+    def test_windows_volume_up_and_down_step_by_five_percent(self):
+        adapter = self._make_adapter()
+        for action, expected in (("up", 0.35), ("down", 0.25)):
+            with self.subTest(action=action):
+                endpoint = MagicMock()
+                endpoint.GetMasterVolumeLevelScalar.return_value = 0.30
+                modules, _ = self._fake_modules(_NewPycawDevice(endpoint))
+                with patch.dict(sys.modules, modules):
+                    adapter._volume_windows(action, -1)
+                value = endpoint.SetMasterVolumeLevelScalar.call_args.args[0]
+                self.assertAlmostEqual(value, expected)
+
+    def test_windows_volume_up_clamps_at_one(self):
+        adapter = self._make_adapter()
+        endpoint = MagicMock()
+        endpoint.GetMasterVolumeLevelScalar.return_value = 0.99
+        modules, _ = self._fake_modules(_NewPycawDevice(endpoint))
+        with patch.dict(sys.modules, modules):
+            adapter._volume_windows("up", -1)
+        self.assertAlmostEqual(endpoint.SetMasterVolumeLevelScalar.call_args.args[0], 1.0)
+
+    def test_windows_volume_mute_and_unmute_toggle_setmute(self):
+        adapter = self._make_adapter()
+        for action, expected in (("mute", 1), ("unmute", 0)):
+            with self.subTest(action=action):
+                endpoint = MagicMock()
+                modules, _ = self._fake_modules(_NewPycawDevice(endpoint))
+                with patch.dict(sys.modules, modules):
+                    adapter._volume_windows(action, -1)
+                endpoint.SetMute.assert_called_once_with(expected, None)
+
+    def test_windows_volume_uses_activate_for_old_pycaw(self):
+        adapter = self._make_adapter()
+        endpoint = MagicMock()
+        device = _OldPycawDevice(interface=object())
+        modules, comtypes = self._fake_modules(device)
+        with patch.dict(sys.modules, modules), patch(
+            "ctypes.cast", return_value=endpoint
+        ) as fake_cast:
+            adapter._volume_windows("set", 25)
+        self.assertEqual(device.activate_args[0], _FakeEndpointVolumeInterface._iid_)
+        self.assertEqual(device.activate_args[1], 23)
+        self.assertIsNone(device.activate_args[2])
+        fake_cast.assert_called_once()
+        endpoint.SetMasterVolumeLevelScalar.assert_called_once_with(0.25, None)
+        comtypes.CoUninitialize.assert_called_once_with()
+
+    # ---------------------- adapter: falhas ------------------------- #
+    def test_windows_volume_raises_when_dependencies_missing(self):
+        adapter = self._make_adapter()
+        with patch.object(adapter, "media_action") as media_action, patch.dict(
+            sys.modules, {"comtypes": None, "pycaw": None, "pycaw.pycaw": None}
+        ):
+            with self.assertRaises(SystemAudioError) as ctx:
+                adapter._volume_windows("set", 50)
+        self.assertIn("pycaw", str(ctx.exception))
+        media_action.assert_not_called()
+
+    def test_windows_volume_failure_raises_and_cleans_up_com(self):
+        adapter = self._make_adapter()
+        modules, comtypes = self._fake_modules(MagicMock())
+        modules["pycaw.pycaw"].AudioUtilities.GetSpeakers.side_effect = RuntimeError("boom")
+        with patch.object(adapter, "media_action") as media_action, patch.dict(
+            sys.modules, modules
+        ):
+            with self.assertRaises(SystemAudioError) as ctx:
+                adapter._volume_windows("set", 50)
+        self.assertIn("boom", str(ctx.exception))
+        comtypes.CoInitialize.assert_called_once_with()
+        comtypes.CoUninitialize.assert_called_once_with()
+        media_action.assert_not_called()
+
+    def test_windows_volume_invalid_action_raises(self):
+        adapter = self._make_adapter()
+        endpoint = MagicMock()
+        modules, _ = self._fake_modules(_NewPycawDevice(endpoint))
+        with patch.dict(sys.modules, modules):
+            with self.assertRaises(SystemAudioError):
+                adapter._volume_windows("boost", -1)
+        endpoint.SetMasterVolumeLevelScalar.assert_not_called()
+
+    def test_windows_volume_set_out_of_range_is_rejected(self):
+        adapter = self._make_adapter()
+        endpoint = MagicMock()
+        modules, _ = self._fake_modules(_NewPycawDevice(endpoint))
+        with patch.dict(sys.modules, modules):
+            with self.assertRaises(SystemAudioError):
+                adapter._volume_windows("set", 150)
+        endpoint.SetMasterVolumeLevelScalar.assert_not_called()
+
+    # ---------------------- registry: mensagens/erros -------------- #
+    def test_control_system_audio_returns_success_messages(self):
+        os_adapter = _FakeVolumeOS()
+        registry = self._registry(os_adapter)
+        cases = [
+            ("set", 75, "Volume definido para 75%."),
+            ("up", -1, "Volume aumentado."),
+            ("down", -1, "Volume diminuído."),
+            ("mute", -1, "Áudio do sistema mutado."),
+            ("unmute", -1, "Áudio do sistema ativado."),
+        ]
+        for action, level, expected in cases:
+            with self.subTest(action=action):
+                self.assertEqual(registry.control_system_audio(action, level), expected)
+        self.assertEqual(os_adapter.calls, [(action, level) for action, level, _ in cases])
+
+    def test_control_system_audio_repasses_backend_error(self):
+        os_adapter = _FakeVolumeOS(
+            error=SystemAudioError(
+                "Controle de áudio indisponível: instale 'pycaw' e 'comtypes' no Windows."
+            )
+        )
+        registry = self._registry(os_adapter)
+        result = registry.control_system_audio("set", 50)
+        self.assertIn("pycaw", result)
+        self.assertNotIn("Volume definido", result)
+
+    def test_execute_reports_audio_error_without_fake_success(self):
+        os_adapter = _FakeVolumeOS(error=SystemAudioError("Falha no backend de áudio."))
+        registry = self._registry(os_adapter)
+        result = registry.execute("control_system_audio", action="mute")
+        self.assertIn("Falha no backend de áudio.", result)
+        self.assertNotIn("mutado", result)
 
 
 def _key_event(key, modifiers=Qt.KeyboardModifier.NoModifier, text=""):

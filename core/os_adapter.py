@@ -37,6 +37,15 @@ except Exception:  # pragma: no cover - dependencia opcional
     Image = None  # type: ignore[assignment]
 
 
+class SystemAudioError(RuntimeError):
+    """Falha ao controlar o áudio do sistema (volume/mute).
+
+    Levantada quando o backend nativo (Windows Core Audio via ``pycaw``/
+    ``comtypes``) não está disponível ou retorna erro. Evita "falso sucesso"
+    ao não cair silenciosamente em um fallback que não altera o volume real.
+    """
+
+
 class OSAdapter:
     """Isola todas as chamadas nativas do SO (Linux Ubuntu/Mint e Windows 10/11)."""
 
@@ -70,6 +79,11 @@ class OSAdapter:
     # Volume do sistema
     # ------------------------------------------------------------------ #
     def set_system_volume(self, action: str, level: int = -1) -> None:
+        """Controla o volume/mute do sistema.
+
+        No Windows levanta :class:`SystemAudioError` quando o backend falha,
+        para não reportar sucesso sem que o volume tenha realmente mudado.
+        """
         if sys.platform.startswith("linux"):
             self._volume_linux(action, level)
         elif sys.platform == "win32":
@@ -110,33 +124,66 @@ class OSAdapter:
             self._fallback_media_volume(action)
 
     def _volume_windows(self, action: str, level: int) -> None:
+        """Controla o volume/mute via Windows Core Audio (``pycaw`` + ``comtypes``).
+
+        Inicializa/limpa o COM na thread atual (seguro para threads worker) e
+        usa a interface ``IAudioEndpointVolume`` do dispositivo de saída padrão.
+        Em qualquer falha levanta :class:`SystemAudioError` em vez de recorrer a
+        um fallback silencioso que apenas simula a tecla de volume (pop-up
+        nativo sem alterar o volume real).
+        """
         try:
+            import comtypes  # noqa: PLC0415
             from ctypes import cast, POINTER  # noqa: PLC0415
             from comtypes import CLSCTX_ALL  # noqa: PLC0415
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume  # noqa: PLC0415
+        except ImportError as exc:
+            raise SystemAudioError(
+                "Controle de áudio indisponível: instale 'pycaw' e 'comtypes' no Windows."
+            ) from exc
 
-            devices = AudioUtilities.GetSpeakers()
-            interface = devices.Activate(
-                IAudioEndpointVolume._iid_, CLSCTX_ALL, None
-            )
-            volume = cast(interface, POINTER(IAudioEndpointVolume))
+        # COM precisa ser inicializado na thread que faz a chamada (worker).
+        try:
+            comtypes.CoInitialize()
+        except Exception as exc:
+            raise SystemAudioError(
+                f"Falha ao inicializar o COM do áudio: {exc}"
+            ) from exc
+        try:
+            device = AudioUtilities.GetSpeakers()
+            # pycaw recente expõe ``.EndpointVolume`` diretamente; versões
+            # antigas exigem ``Activate`` + ``ctypes.cast``.
+            endpoint_volume = getattr(device, "EndpointVolume", None)
+            if endpoint_volume is None:
+                interface = device.Activate(
+                    IAudioEndpointVolume._iid_, CLSCTX_ALL, None
+                )
+                endpoint_volume = cast(interface, POINTER(IAudioEndpointVolume))
 
             if action == "mute":
-                volume.SetMute(1, None)
+                endpoint_volume.SetMute(1, None)
             elif action == "unmute":
-                volume.SetMute(0, None)
+                endpoint_volume.SetMute(0, None)
             elif action == "set" and 0 <= level <= 100:
-                volume.SetMasterVolumeLevelScalar(level / 100.0, None)
+                endpoint_volume.SetMasterVolumeLevelScalar(level / 100.0, None)
             elif action == "up":
-                current = volume.GetMasterVolumeLevelScalar()
-                volume.SetMasterVolumeLevelScalar(min(1.0, current + 0.05), None)
+                current = endpoint_volume.GetMasterVolumeLevelScalar()
+                endpoint_volume.SetMasterVolumeLevelScalar(min(1.0, current + 0.05), None)
             elif action == "down":
-                current = volume.GetMasterVolumeLevelScalar()
-                volume.SetMasterVolumeLevelScalar(max(0.0, current - 0.05), None)
+                current = endpoint_volume.GetMasterVolumeLevelScalar()
+                endpoint_volume.SetMasterVolumeLevelScalar(max(0.0, current - 0.05), None)
             else:
-                self._fallback_media_volume(action)
-        except Exception:
-            self._fallback_media_volume(action)
+                raise SystemAudioError(
+                    f"Ação de áudio inválida no Windows: {action} (level={level})."
+                )
+        except SystemAudioError:
+            raise
+        except Exception as exc:
+            raise SystemAudioError(
+                f"Falha ao controlar o áudio do sistema: {exc}"
+            ) from exc
+        finally:
+            comtypes.CoUninitialize()
 
     def _fallback_media_volume(self, action: str) -> None:
         if action in ("up", "set"):

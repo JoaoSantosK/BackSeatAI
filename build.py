@@ -136,6 +136,13 @@ def build_command() -> list[str]:
         cmd += ["--hidden-import", "pynput._xorg"]
     elif sys.platform == "win32":
         cmd += ["--hidden-import", "pynput._win32"]
+        # Controle de volume via Windows Core Audio (pycaw/comtypes). Esses
+        # módulos são importados dinamicamente em runtime dentro de
+        # core.os_adapter._volume_windows, então o PyInstaller não os encontra
+        # sozinho. Só afeta o build no Windows (no Linux nem são instalados).
+        for module in ("pycaw", "pycaw.pycaw", "comtypes", "comtypes.client"):
+            cmd += ["--hidden-import", module]
+        cmd += ["--collect-submodules", "pycaw"]
 
     cmd.append(str(ROOT / "main.py"))
     return cmd

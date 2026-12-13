@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from google.genai import types
 
+from core.os_adapter import SystemAudioError
 from skills.text_normalizer import canonicalize_app_name
 
 
@@ -232,8 +233,15 @@ class ToolsRegistry:
     # 14. Controle de áudio do sistema
     # ------------------------------------------------------------------ #
     def control_system_audio(self, action: str, level: int = -1) -> str:
-        """Controla volume/mudo do sistema: mute, unmute, set, up, down."""
-        self.os.set_system_volume(action, level)
+        """Controla volume/mudo do sistema: mute, unmute, set, up, down.
+
+        Repassa erros reais do backend (ex.: Windows sem ``pycaw``/``comtypes``)
+        em vez de reportar sucesso sem alterar o volume.
+        """
+        try:
+            self.os.set_system_volume(action, level)
+        except SystemAudioError as exc:
+            return str(exc)
         if action == "mute":
             return "Áudio do sistema mutado."
         if action == "unmute":
