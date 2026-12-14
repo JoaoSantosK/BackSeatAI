@@ -7,7 +7,12 @@ import re
 import unicodedata
 from urllib.parse import urlparse
 
-from skills.text_normalizer import OPEN_INTENT_RE, normalize_open_application_command
+from skills.text_normalizer import (
+    OPEN_INTENT_RE,
+    is_known_game,
+    normalize_game_open_command,
+    normalize_open_application_command,
+)
 
 
 _WAKE_WORDS = ("backseat", "ohana", "pensar", "jarvis", "jarves", "alexa", "hey jarvis", "ray jarvis", "hey mycroft")
@@ -146,6 +151,10 @@ class FastCommandRouter:
         if app:
             return True, self.tools.execute("open_application", app_name=app), False
 
+        game_response = self._route_game(command)
+        if game_response is not None:
+            return True, game_response, False
+
         if _LOCK_COMMAND_RE.fullmatch(command):
             return True, self.tools.execute("system_power_action", action="lock"), True
 
@@ -215,3 +224,33 @@ class FastCommandRouter:
             if query:
                 return True, self.tools.execute("web_search", query=query, engine=engine), False
         return False, "", False
+
+    # ------------------------------------------------------------------ #
+    # Jogos / launchers
+    # ------------------------------------------------------------------ #
+    def _route_game(self, command: str) -> str | None:
+        """Roteia ``"abrir <jogo> [na <loja>]"`` para a tool de jogos.
+
+        Só assume o comando quando a loja foi citada, o nome é um jogo conhecido
+        ou há um jogo instalado correspondente -- evitando capturar alvos que o
+        modelo (ex.: um site ou projeto) deveria tratar.
+        """
+        if not OPEN_INTENT_RE.match(command):
+            return None
+        request = normalize_game_open_command(command)
+        if request is None:
+            return None
+        name, store = request
+        if store or is_known_game(name) or self._has_installed_game(name, store):
+            return self.tools.execute("open_game", game_name=name, store=store or "")
+        return None
+
+    def _has_installed_game(self, name: str, store: str | None) -> bool:
+        os_adapter = getattr(self.tools, "os", None)
+        search = getattr(os_adapter, "search_games", None)
+        if not callable(search):
+            return False
+        try:
+            return bool(search(name, store))
+        except Exception:
+            return False

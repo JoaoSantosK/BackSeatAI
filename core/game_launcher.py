@@ -1,0 +1,884 @@
+"""Descoberta automática e abertura de jogos/launchers multiplataforma.
+
+Módulo somente-stdlib que indexa os jogos instalados nos principais launchers e
+os abre por voz, sem depender de caminhos fixos de uma máquina específica:
+
+  - Steam (Windows/Linux)  -> parse de ``libraryfolders.vdf`` + ``appmanifest_*.acf``
+    e abertura via ``steam://rungameid/<appid>``.
+  - Epic Games (Windows)   -> parse dos ``*.item`` em ``ProgramData`` e abertura
+    via ``com.epicgames.launcher://apps/<AppName>?action=launch&silent=true``.
+  - Heroic (Linux)         -> parse do ``installed.json`` (Legendary) e abertura
+    via ``heroic://launch/legendary/<app_name>``.
+  - Lutris (Linux)         -> leitura somente-leitura do ``pga.db`` (SQLite) e
+    abertura via ``lutris:rungameid/<id>``.
+  - Riot Games (Windows)   -> descoberta do ``RiotClientServices.exe`` e abertura
+    de Valorant/LoL pelos argumentos CLI ``--launch-product``.
+  - Launchers avulsos      -> Steam, Epic, EA App, Battle.net, Ubisoft Connect,
+    GOG Galaxy, Xbox, Minecraft, Prism, Discord, OBS, Riot Client.
+
+A lista completa é indexada em memória com TTL (``CACHE_TTL_SECONDS``); **nunca**
+se cacheia por consulta, apenas o índice, para não relançar varreduras de disco a
+cada comando de voz e não atrasar a inicialização do app (nada é varrido até a
+primeira busca real).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import quote
+
+from skills.text_normalizer import expand_game_alias, normalize_words
+
+__all__ = [
+    "GameEntry",
+    "CACHE_TTL_SECONDS",
+    "discover_games",
+    "get_games",
+    "reset_cache",
+    "search_games",
+    "find_best_game",
+    "launch_game",
+    "launch_game_by_name",
+    "parse_vdf",
+    "steam_roots",
+    "find_riot_client",
+]
+
+# TTL do índice em memória (5 minutos).
+CACHE_TTL_SECONDS = 300.0
+# Limiar mínimo de similaridade para considerar um jogo "encontrado".
+MATCH_THRESHOLD = 0.62
+# Margem usada para detectar empate/ambiguidade entre dois jogos parecidos.
+AMBIGUITY_MARGIN = 0.03
+
+# Ferramentas/runtimes da Steam que não devem ser oferecidos como jogos.
+_STEAM_SKIP_NAMES = {
+    "steamworks common redistributables",
+    "steam linux runtime",
+    "steamvr",
+}
+
+
+@dataclass(frozen=True)
+class GameEntry:
+    """Um jogo (ou launcher) descoberto, com a forma de abri-lo."""
+
+    name: str
+    store: str
+    launch_kind: str = "url"          # "url" (esquema/URL) ou "command" (executável)
+    launch_target: str = ""           # URL scheme, comando ou caminho do executável
+    launch_args: tuple[str, ...] = ()
+    app_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "store": self.store,
+            "launch_kind": self.launch_kind,
+            "launch_target": self.launch_target,
+            "launch_args": list(self.launch_args),
+            "app_id": self.app_id,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Parser mínimo de Valve KeyValues (VDF) -- libraryfolders.vdf / appmanifest
+# --------------------------------------------------------------------------- #
+_VDF_TOKEN_RE = re.compile(r'\s*(?:"((?:[^"\\]|\\.)*)"|([{}]))')
+_VDF_COMMENT_RE = re.compile(r"//[^\n]*")
+
+
+def _vdf_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        match = _VDF_TOKEN_RE.match(text, pos)
+        if match is None:
+            # Linha sem token válido; avança para evitar loop infinito.
+            newline = text.find("\n", pos)
+            if newline == -1:
+                break
+            pos = newline + 1
+            continue
+        pos = match.end()
+        if match.group(1) is not None:
+            tokens.append(match.group(1))
+        else:
+            tokens.append(match.group(2))
+    return tokens
+
+
+def parse_vdf(text: str) -> dict[str, Any]:
+    """Parser tolerante de Valve KeyValues suficiente para VDF/ACF.
+
+    Retorna um dicionário aninhado. Blocos viram ``dict``; chaves escalares viram
+    ``str``. Funciona tanto para ``libraryfolders.vdf`` (moderno e legado) quanto
+    para ``appmanifest_*.acf``.
+    """
+    tokens = _vdf_tokens(_VDF_COMMENT_RE.sub("", text or ""))
+    index = 0
+
+    def parse_block() -> dict[str, Any]:
+        nonlocal index
+        block: dict[str, Any] = {}
+        while index < len(tokens):
+            token = tokens[index]
+            index += 1
+            if token == "}":
+                break
+            if token == "{":
+                continue
+            key = token
+            if index >= len(tokens):
+                block[key] = ""
+                break
+            value = tokens[index]
+            if value == "{":
+                index += 1
+                block[key] = parse_block()
+            else:
+                index += 1
+                block[key] = value
+        return block
+
+    return parse_block()
+
+
+def _looks_like_path(value: str) -> bool:
+    if not value:
+        return False
+    if "/" in value or "\\" in value:
+        return True
+    return bool(re.match(r"^[A-Za-z]:", value))
+
+
+# --------------------------------------------------------------------------- #
+# Steam
+# --------------------------------------------------------------------------- #
+def _windows_registry_value(hive_name: str, subkey: str, value_name: str) -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg  # noqa: PLC0415
+    except Exception:
+        return ""
+    hive = {
+        "HKCU": getattr(winreg, "HKEY_CURRENT_USER", None),
+        "HKLM": getattr(winreg, "HKEY_LOCAL_MACHINE", None),
+    }.get(hive_name)
+    if hive is None:
+        return ""
+    try:
+        with winreg.OpenKey(hive, subkey) as key:
+            value, _ = winreg.QueryValueEx(key, value_name)
+        return str(value or "")
+    except OSError:
+        return ""
+
+
+def _dedupe_paths(paths: Iterable[Path]) -> list[Path]:
+    seen: set[str] = set()
+    result: list[Path] = []
+    for path in paths:
+        key = str(path).casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def steam_roots() -> list[Path]:
+    """Raízes de instalação da Steam (Registro no Windows, padrões no Linux)."""
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        for hive, subkey, value_name in (
+            ("HKCU", r"Software\Valve\Steam", "SteamPath"),
+            ("HKLM", r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            ("HKLM", r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ):
+            value = _windows_registry_value(hive, subkey, value_name)
+            if value:
+                roots.append(Path(value))
+        roots.append(Path(r"C:\Program Files (x86)\Steam"))
+        roots.append(Path(r"C:\Program Files\Steam"))
+    else:
+        home = Path.home()
+        roots.extend(
+            [
+                home / ".steam" / "steam",
+                home / ".local" / "share" / "Steam",
+                home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+            ]
+        )
+    return _dedupe_paths(roots)
+
+
+def _steam_library_paths(data: dict[str, Any]) -> list[str]:
+    """Extrai os caminhos de biblioteca de um ``libraryfolders.vdf`` parseado."""
+    container: Any = None
+    for key, value in (data or {}).items():
+        if isinstance(key, str) and key.casefold() == "libraryfolders":
+            container = value
+            break
+    if container is None:
+        container = data
+    paths: list[str] = []
+    if isinstance(container, dict):
+        for key, value in container.items():
+            if isinstance(value, dict):
+                path = value.get("path")
+                if isinstance(path, str) and path.strip():
+                    paths.append(path.strip())
+            elif isinstance(value, str) and _looks_like_path(value):
+                # Formato legado: "1" "/mnt/games/SteamLibrary"
+                paths.append(value.strip())
+    return paths
+
+
+def _skip_steam_name(name: str) -> bool:
+    lowered = name.casefold().strip()
+    if lowered in _STEAM_SKIP_NAMES:
+        return True
+    return lowered.startswith(("proton ", "steam linux runtime", "steamworks common redist"))
+
+
+def _steam_entry_from_appstate(appstate: dict[str, Any]) -> GameEntry | None:
+    app_id = str(appstate.get("appid") or "").strip()
+    name = str(appstate.get("name") or "").strip()
+    if not app_id or not name or _skip_steam_name(name):
+        return None
+    return GameEntry(
+        name=name,
+        store="steam",
+        launch_kind="url",
+        launch_target=f"steam://rungameid/{app_id}",
+        app_id=app_id,
+    )
+
+
+def _steam_entry_from_path(path: Path) -> GameEntry | None:
+    try:
+        data = parse_vdf(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    appstate = data.get("AppState") if isinstance(data, dict) else None
+    if not isinstance(appstate, dict):
+        for value in (data or {}).values():
+            if isinstance(value, dict) and value.get("appid") and value.get("name"):
+                appstate = value
+                break
+    if not isinstance(appstate, dict):
+        return None
+    return _steam_entry_from_appstate(appstate)
+
+
+def discover_steam_games() -> list[GameEntry]:
+    """Indexa os jogos Steam instalados a partir dos ``appmanifest_*.acf``."""
+    games: list[GameEntry] = []
+    seen_ids: set[str] = set()
+    libraries: list[Path] = []
+    for root in steam_roots():
+        libraries.append(root)
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        if vdf.is_file():
+            try:
+                data = parse_vdf(vdf.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                data = {}
+            for path in _steam_library_paths(data):
+                libraries.append(Path(path))
+    for library in _dedupe_paths(libraries):
+        apps_dir = library / "steamapps"
+        if not apps_dir.is_dir():
+            continue
+        try:
+            manifests = sorted(apps_dir.glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for manifest in manifests:
+            entry = _steam_entry_from_path(manifest)
+            if entry and entry.app_id not in seen_ids:
+                seen_ids.add(entry.app_id)
+                games.append(entry)
+    return games
+
+# --------------------------------------------------------------------------- #
+# Epic Games Launcher (Windows)
+# --------------------------------------------------------------------------- #
+def _epic_manifests_dirs() -> list[Path]:
+    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return _dedupe_paths(
+        [
+            Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests",
+            Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"),
+        ]
+    )
+
+
+def _epic_entry_from_data(data: Any) -> GameEntry | None:
+    """Converte o conteúdo de um ``*.item`` em :class:`GameEntry` (ou ``None``)."""
+    if not isinstance(data, dict):
+        return None
+    if data.get("bIsIncompleteInstall"):
+        return None
+    app_name = str(data.get("AppName") or "").strip()
+    display_name = str(data.get("DisplayName") or "").strip()
+    if not app_name or not display_name:
+        return None
+    main_app = str(data.get("MainGameAppName") or "").strip()
+    if main_app and main_app != app_name:
+        # Entrada de DLC/conteúdo extra: não é o jogo base.
+        return None
+    return GameEntry(
+        name=display_name,
+        store="epic",
+        launch_kind="url",
+        launch_target=(
+            f"com.epicgames.launcher://apps/{quote(app_name)}?action=launch&silent=true"
+        ),
+        app_id=app_name,
+    )
+
+
+def discover_epic_games() -> list[GameEntry]:
+    games: list[GameEntry] = []
+    seen: set[str] = set()
+    for directory in _epic_manifests_dirs():
+        if not directory.is_dir():
+            continue
+        try:
+            items = sorted(directory.glob("*.item"))
+        except OSError:
+            continue
+        for item in items:
+            try:
+                data = json.loads(item.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            entry = _epic_entry_from_data(data)
+            if entry and entry.app_id not in seen:
+                seen.add(entry.app_id)
+                games.append(entry)
+    return games
+
+
+# --------------------------------------------------------------------------- #
+# Heroic Games Launcher (Linux)
+# --------------------------------------------------------------------------- #
+def _heroic_installed_paths() -> list[Path]:
+    home = Path.home()
+    return _dedupe_paths(
+        [
+            home / ".config" / "heroic" / "legendaryConfig" / "legendary" / "installed.json",
+            home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "config" / "heroic"
+            / "legendaryConfig" / "legendary" / "installed.json",
+        ]
+    )
+
+
+def _heroic_entries_from_data(data: Any) -> list[GameEntry]:
+    """Converte o ``installed.json`` do Heroic/Legendary em entradas de jogo."""
+    entries: list[GameEntry] = []
+    if not isinstance(data, dict):
+        return entries
+    for app_name, info in data.items():
+        if not isinstance(info, dict):
+            continue
+        if info.get("is_dlc"):
+            continue
+        title = str(info.get("title") or "").strip()
+        resolved = str(info.get("app_name") or app_name).strip()
+        if not title or not resolved:
+            continue
+        entries.append(
+            GameEntry(
+                name=title,
+                store="heroic",
+                launch_kind="url",
+                launch_target=f"heroic://launch/legendary/{resolved}",
+                app_id=resolved,
+            )
+        )
+    return entries
+
+
+def discover_heroic_games() -> list[GameEntry]:
+    games: list[GameEntry] = []
+    seen: set[str] = set()
+    for path in _heroic_installed_paths():
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        for entry in _heroic_entries_from_data(data):
+            if entry.app_id not in seen:
+                seen.add(entry.app_id)
+                games.append(entry)
+    return games
+
+# --------------------------------------------------------------------------- #
+# Lutris (Linux) -- detecção básica via banco SQLite ``pga.db``
+# --------------------------------------------------------------------------- #
+def discover_lutris_games() -> list[GameEntry]:
+    db = Path.home() / ".local" / "share" / "lutris" / "pga.db"
+    games: list[GameEntry] = []
+    if not db.is_file():
+        return games
+    try:
+        import sqlite3  # noqa: PLC0415
+
+        connection = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    except Exception:
+        return games
+    try:
+        rows: list[tuple[Any, ...]] = []
+        for query in (
+            "SELECT id, name FROM games WHERE installed = 1 AND COALESCE(hidden, 0) = 0",
+            "SELECT id, name FROM games WHERE installed = 1",
+            "SELECT id, name FROM games",
+        ):
+            try:
+                rows = connection.execute(query).fetchall()
+                break
+            except Exception:
+                continue
+        for row in rows:
+            game_id, name = row[0], row[1]
+            if not name:
+                continue
+            games.append(
+                GameEntry(
+                    name=str(name),
+                    store="lutris",
+                    launch_kind="url",
+                    launch_target=f"lutris:rungameid/{game_id}",
+                    app_id=str(game_id),
+                )
+            )
+    except Exception:
+        pass
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
+    return games
+
+
+# --------------------------------------------------------------------------- #
+# Riot Games (Windows)
+# --------------------------------------------------------------------------- #
+def _riot_installs_file() -> Path:
+    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return Path(program_data) / "Riot Games" / "RiotClientInstalls.json"
+
+
+def _extract_exe_path(value: str) -> str:
+    match = re.search(r"^(.*?\.exe)", value or "", re.IGNORECASE)
+    if match:
+        return match.group(1).strip().strip('"')
+    return ""
+
+
+def _riot_exe_from_installs(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for key in ("rc_live", "rc_default", "rc_beta"):
+        value = data.get(key)
+        if isinstance(value, str):
+            path = _extract_exe_path(value)
+            if path:
+                return path
+    for value in data.values():
+        if isinstance(value, str):
+            path = _extract_exe_path(value)
+            if path and path.casefold().endswith("riotclientservices.exe"):
+                return path
+    return ""
+
+
+def find_riot_client() -> str:
+    installs = _riot_installs_file()
+    if installs.is_file():
+        try:
+            data = json.loads(installs.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            data = {}
+        exe = _riot_exe_from_installs(data)
+        if exe:
+            return exe
+    fallback = Path(r"C:\Riot Games\Riot Client\RiotClientServices.exe")
+    if fallback.is_file():
+        return str(fallback)
+    return ""
+
+
+def _riot_entries_from_exe(exe: str) -> list[GameEntry]:
+    return [
+        GameEntry(
+            name="Valorant",
+            store="riot",
+            launch_kind="command",
+            launch_target=exe,
+            launch_args=("--launch-product=valorant", "--launch-patchline=live"),
+            app_id="valorant",
+        ),
+        GameEntry(
+            name="League of Legends",
+            store="riot",
+            launch_kind="command",
+            launch_target=exe,
+            launch_args=("--launch-product=league_of_legends", "--launch-patchline=live"),
+            app_id="league_of_legends",
+        ),
+        GameEntry(
+            name="Riot Client",
+            store="riot",
+            launch_kind="command",
+            launch_target=exe,
+            launch_args=(),
+            app_id="riot_client",
+        ),
+    ]
+
+
+def discover_riot_games() -> list[GameEntry]:
+    if sys.platform != "win32":
+        return []
+    exe = find_riot_client()
+    if not exe:
+        return []
+    return _riot_entries_from_exe(exe)
+
+# --------------------------------------------------------------------------- #
+# Launchers avulsos (Steam, Epic, EA, Battle.net, Ubisoft, GOG, Xbox, ...)
+# --------------------------------------------------------------------------- #
+# (nome, store, candidatos de caminho, argumentos)
+_WINDOWS_LAUNCHERS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("Steam", "steam", (r"%ProgramFiles(x86)%\Steam\steam.exe", r"%ProgramFiles%\Steam\steam.exe"), ()),
+    ("Epic Games Launcher", "epic", (
+        r"%ProgramFiles(x86)%\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+        r"%ProgramFiles(x86)%\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe",
+    ), ()),
+    ("EA App", "ea", (
+        r"%ProgramFiles%\Electronic Arts\EA Desktop\EA Desktop\EADesktop.exe",
+        r"%ProgramFiles(x86)%\Origin\Origin.exe",
+    ), ()),
+    ("Battle.net", "battlenet", (
+        r"%ProgramFiles(x86)%\Battle.net\Battle.net Launcher.exe",
+        r"%ProgramFiles(x86)%\Battle.net\Battle.net.exe",
+    ), ()),
+    ("Ubisoft Connect", "ubisoft", (
+        r"%ProgramFiles(x86)%\Ubisoft\Ubisoft Game Launcher\UbisoftConnect.exe",
+        r"%ProgramFiles(x86)%\Ubisoft\Ubisoft Game Launcher\UbisoftGameLauncher.exe",
+    ), ()),
+    ("GOG Galaxy", "gog", (r"%ProgramFiles(x86)%\GOG Galaxy\GalaxyClient.exe",), ()),
+    ("Minecraft Launcher", "minecraft", (
+        r"%ProgramFiles(x86)%\Minecraft Launcher\MinecraftLauncher.exe",
+        r"%ProgramFiles%\Minecraft Launcher\MinecraftLauncher.exe",
+    ), ()),
+    ("Prism Launcher", "prism", (
+        r"%ProgramFiles%\PrismLauncher\prismlauncher.exe",
+        r"%LOCALAPPDATA%\Programs\PrismLauncher\prismlauncher.exe",
+    ), ()),
+    ("OBS Studio", "obs", (r"%ProgramFiles%\obs-studio\bin\64bit\obs64.exe",), ()),
+    ("Discord", "discord", (r"%LOCALAPPDATA%\Discord\Update.exe",), ("--processStart", "Discord.exe")),
+    ("Xbox", "xbox", (r"%LOCALAPPDATA%\Microsoft\WindowsApps\gamelaunchhelper.exe",), ()),
+    ("Riot Client", "riot", (r"C:\Riot Games\Riot Client\RiotClientServices.exe",), ()),
+)
+
+# (nome, store, comandos no PATH, ids flatpak, argumentos)
+_LINUX_LAUNCHERS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    ("Steam", "steam", ("steam",), ("com.valvesoftware.Steam",), ()),
+    ("Heroic Games Launcher", "heroic", ("heroic",), ("com.heroicgameslauncher.hgl",), ()),
+    ("Lutris", "lutris", ("lutris",), ("net.lutris.Lutris",), ()),
+    ("Minecraft Launcher", "minecraft", ("minecraft-launcher",), ("com.mojang.Minecraft",), ()),
+    ("Prism Launcher", "prism", ("prismlauncher", "prism-launcher"), ("org.prismlauncher.PrismLauncher",), ()),
+    ("Discord", "discord", ("discord",), ("com.discordapp.Discord",), ()),
+    ("OBS Studio", "obs", ("obs", "obs-studio"), ("com.obsproject.Studio",), ()),
+)
+
+
+def _first_existing_expanded(candidates: Iterable[str]) -> str:
+    for candidate in candidates:
+        expanded = os.path.expandvars(candidate)
+        if Path(expanded).is_file():
+            return expanded
+    return ""
+
+
+def _flatpak_installed(app_id: str) -> bool:
+    locations = (
+        Path("/var/lib/flatpak/app") / app_id,
+        Path.home() / ".local" / "share" / "flatpak" / "app" / app_id,
+    )
+    return any(location.is_dir() for location in locations)
+
+def discover_launcher_apps() -> list[GameEntry]:
+    """Descobre os launchers avulsos instalados (comando ou URL scheme)."""
+    entries: list[GameEntry] = []
+    if sys.platform == "win32":
+        for name, store, candidates, args in _WINDOWS_LAUNCHERS:
+            found = _first_existing_expanded(candidates)
+            if found:
+                entries.append(
+                    GameEntry(
+                        name=name,
+                        store=store,
+                        launch_kind="command",
+                        launch_target=found,
+                        launch_args=args,
+                        app_id=store,
+                    )
+                )
+    else:
+        flatpak = shutil.which("flatpak")
+        for name, store, commands, flatpak_ids, args in _LINUX_LAUNCHERS:
+            target = ""
+            launch_args = args
+            for command in commands:
+                found = shutil.which(command)
+                if found:
+                    target = found
+                    break
+            if not target and flatpak:
+                for app_id in flatpak_ids:
+                    if _flatpak_installed(app_id):
+                        target, launch_args = flatpak, ("run", app_id)
+                        break
+            if target:
+                entries.append(
+                    GameEntry(
+                        name=name,
+                        store=store,
+                        launch_kind="command",
+                        launch_target=target,
+                        launch_args=launch_args,
+                        app_id=store,
+                    )
+                )
+    return entries
+
+
+def discover_games() -> list[GameEntry]:
+    """Executa todos os descobridores; cada falha isolada não derruba o resto."""
+    games: list[GameEntry] = []
+    for discoverer in (
+        discover_steam_games,
+        discover_epic_games,
+        discover_heroic_games,
+        discover_lutris_games,
+        discover_riot_games,
+        discover_launcher_apps,
+    ):
+        try:
+            games.extend(discoverer())
+        except Exception:
+            continue
+    return games
+
+
+# --------------------------------------------------------------------------- #
+# Índice em memória (TTL de 5 min). Nunca é cacheado por consulta.
+# --------------------------------------------------------------------------- #
+_cache: tuple[float, list[GameEntry]] | None = None
+_cache_lock = threading.Lock()
+
+
+def get_games(force_refresh: bool = False) -> list[GameEntry]:
+    """Retorna a lista de jogos indexada (reaproveitando o cache dentro do TTL)."""
+    global _cache
+    now = time.monotonic()
+    if not force_refresh:
+        with _cache_lock:
+            cached = _cache
+        if cached is not None and now - cached[0] < CACHE_TTL_SECONDS:
+            return cached[1]
+    games = discover_games()
+    with _cache_lock:
+        _cache = (time.monotonic(), games)
+    return games
+
+
+def reset_cache() -> None:
+    """Limpa o índice em memória (usado em testes e após mudanças de instalação)."""
+    global _cache
+    with _cache_lock:
+        _cache = None
+
+# --------------------------------------------------------------------------- #
+# Busca aproximada (fuzzy) e abertura
+# --------------------------------------------------------------------------- #
+def _score(query: str, name: str) -> float:
+    """Similaridade 0..1 entre consulta e nome (já normalizados)."""
+    if not query or not name:
+        return 0.0
+    if query == name:
+        return 1.0
+    if name.startswith(query) or query in name:
+        # Prefere o nome mais próximo do tamanho da consulta entre os que contêm.
+        penalty = max(0, len(name) - len(query)) * 0.002
+        return max(0.0, 0.94 - penalty)
+    return SequenceMatcher(None, query, name).ratio()
+
+
+def _search_entries(
+    query: str,
+    games: Iterable[GameEntry],
+    store: str | None = None,
+    limit: int = 8,
+) -> list[GameEntry]:
+    """Filtra por loja e devolve os jogos acima do limiar, do mais para o menos similar."""
+    normalized = normalize_words(expand_game_alias(query))
+    if not normalized:
+        return []
+    pool = [entry for entry in games if store is None or entry.store == store]
+    scored = [(_score(normalized, normalize_words(entry.name)), entry) for entry in pool]
+    matches = [pair for pair in scored if pair[0] >= MATCH_THRESHOLD]
+    matches.sort(key=lambda pair: pair[0], reverse=True)
+    return [entry for _, entry in matches[:limit]]
+
+
+def search_games(query: str, store: str | None = None, limit: int = 8) -> list[GameEntry]:
+    """Busca jogos instalados por nome, opcionalmente filtrando pela loja."""
+    return _search_entries(query, get_games(), store, limit)
+
+
+def _best_match(
+    query: str,
+    games: Iterable[GameEntry],
+    store: str | None = None,
+) -> tuple[GameEntry | None, list[GameEntry]]:
+    """Retorna (melhor, []) ou (None, alternativas) quando há empate/ambiguidade."""
+    matches = _search_entries(query, games, store)
+    if not matches:
+        return None, []
+    normalized = normalize_words(expand_game_alias(query))
+    scored = [(_score(normalized, normalize_words(entry.name)), entry) for entry in matches]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best_score = scored[0][0]
+    close = [entry for score, entry in scored if best_score - score <= AMBIGUITY_MARGIN]
+    if len(close) > 1:
+        return None, close
+    return scored[0][1], []
+
+
+def find_best_game(
+    query: str,
+    store: str | None = None,
+) -> tuple[GameEntry | None, list[GameEntry]]:
+    """Melhor jogo instalado para a consulta (ou alternativas ambíguas)."""
+    return _best_match(query, get_games(), store)
+
+
+def _open_url(url: str) -> bool:
+    """Abre um esquema/URL no handler padrão do SO."""
+    if not url:
+        return False
+    try:
+        if sys.platform == "win32":
+            os.startfile(url)  # type: ignore[attr-defined]
+        elif sys.platform.startswith("linux"):
+            subprocess.Popen(["xdg-open", url], close_fds=True, start_new_session=True)
+        else:
+            subprocess.Popen(["open", url], close_fds=True, start_new_session=True)
+        return True
+    except Exception:
+        return False
+
+
+def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
+    """Dispara um executável (ou URL scheme) destacado do processo atual."""
+    if not target:
+        return False
+    if "://" in target:
+        return _open_url(target)
+    kwargs: dict[str, Any] = {"close_fds": True}
+    if sys.platform.startswith("linux"):
+        kwargs["start_new_session"] = True
+    elif sys.platform == "win32":
+        kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+    try:
+        subprocess.Popen([target, *args], **kwargs)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def launch_game(entry: GameEntry) -> bool:
+    """Abre um :class:`GameEntry` pela forma correta (URL scheme ou comando)."""
+    if entry.launch_kind == "url":
+        return _open_url(entry.launch_target)
+    return _run_command(entry.launch_target, entry.launch_args)
+
+
+def _run_custom_target(value: str) -> bool:
+    if "://" in value:
+        return _open_url(value)
+    if Path(value).exists() or shutil.which(value):
+        return _run_command(value, ())
+    return False
+
+
+def _find_override(query: str, overrides: dict[str, Any]) -> str:
+    """Caminho/URL customizado em ``config.json`` que sobrescreve a detecção."""
+    normalized = normalize_words(query)
+    if not normalized:
+        return ""
+    for key, value in (overrides or {}).items():
+        text = str(value or "").strip()
+        if text and normalize_words(str(key)) == normalized:
+            return text
+    return ""
+
+
+def launch_game_by_name(
+    query: str,
+    store: str | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Resolve o jogo por nome e o abre. Retorna ``(sucesso, mensagem)``.
+
+    ``overrides`` (vindo de ``config.json``, seção ``apps``/``games``) tem
+    prioridade sobre a detecção automática.
+    """
+    query = (query or "").strip()
+    if not query:
+        return False, "Nenhum jogo informado."
+
+    custom = _find_override(query, overrides or {})
+    if custom:
+        if _run_custom_target(custom):
+            return True, f"Abrindo {query}."
+        return False, f"Não foi possível abrir '{query}'."
+
+    best, alternatives = find_best_game(query, store)
+    if best is not None:
+        if launch_game(best):
+            if best.store:
+                return True, f"Abrindo {best.name} ({best.store})."
+            return True, f"Abrindo {best.name}."
+        return False, f"Encontrei {best.name}, mas não consegui abri-lo."
+
+    if alternatives:
+        names = ", ".join(entry.name for entry in alternatives[:3])
+        return False, f"Encontrei mais de um jogo parecido: {names}. Qual deles você quer abrir?"
+
+    if store:
+        return False, f"Não encontrei o jogo '{query}' na loja {store}."
+    return False, f"Não encontrei o jogo '{query}' instalado."

@@ -118,6 +118,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "spotify": "",
         "discord": "",
     },
+    # Overrides opcionais de jogos/launchers: {"hollow knight silksong": "steam://rungameid/1030300"}
+    # têm prioridade sobre a descoberta automática (Steam/Epic/Heroic/Lutris/Riot...).
+    "games": {},
     "workspaces": {},
     "routines": {
         "modo estudo": [

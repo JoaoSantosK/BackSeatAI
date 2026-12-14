@@ -39,6 +39,7 @@ class ToolsRegistry:
         self._functions["control_stopwatch"] = self.control_stopwatch
         self._functions["control_pomodoro"] = self.control_pomodoro
         self._functions["open_application"] = self.open_application
+        self._functions["open_game"] = self.open_game
         self._functions["open_workspace"] = self.open_workspace
         self._functions["read_clipboard"] = self.read_clipboard
         self._functions["save_quick_note"] = self.save_quick_note
@@ -164,7 +165,25 @@ class ToolsRegistry:
         canonical = canonicalize_app_name(app_name)
         if self.os.launch_app(canonical):
             return f"Aplicativo '{canonical}' iniciado."
+        # Fallback: pode ser um jogo/launcher reconhecido pela descoberta automática.
+        launcher = getattr(self.os, "launch_game", None)
+        if callable(launcher):
+            ok, message = launcher(app_name, None)
+            if ok:
+                return message
         return f"Não foi possível iniciar '{canonical or app_name}'."
+
+    def open_game(self, game_name: str, store: str = "") -> str:
+        """Abre um jogo/launcher instalado pelo nome, opcionalmente filtrando a loja.
+
+        Lojas suportadas: steam, epic, heroic, lutris, riot, ea, battlenet,
+        ubisoft, gog, xbox, prism e minecraft.
+        """
+        launcher = getattr(self.os, "launch_game", None)
+        if not callable(launcher):
+            return f"Não foi possível abrir '{game_name}'."
+        _ok, message = launcher(game_name, store or None)
+        return message
 
     # ------------------------------------------------------------------ #
     # 10. Abrir workspace
@@ -435,6 +454,24 @@ class ToolsRegistry:
                     type=types.Type.OBJECT,
                     properties={"app_name": types.Schema(type=types.Type.STRING, description="nome do aplicativo")},
                     required=["app_name"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="open_game",
+                description=(
+                    "Abre um jogo ou launcher instalado pelo nome (Steam, Epic, Heroic, Lutris, "
+                    "Riot, EA, Battle.net, Ubisoft, GOG, Xbox...). Cite a loja para desambiguar."
+                ),
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "game_name": types.Schema(type=types.Type.STRING, description="nome do jogo"),
+                        "store": types.Schema(
+                            type=types.Type.STRING,
+                            description="loja opcional: steam, epic, heroic, lutris, riot, ea, battlenet, ubisoft, gog, xbox",
+                        ),
+                    },
+                    required=["game_name"],
                 ),
             ),
             types.FunctionDeclaration(

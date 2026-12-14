@@ -77,6 +77,64 @@ for _canonical, _variants in APP_VARIANTS.items():
         _FUZZY_VARIANTS.append((phonetic_key(_variant), _canonical))
 
 
+# Aliases PT-BR para jogos populares (o STT costuma encurtar/errar o nome real).
+GAME_VARIANTS: dict[str, tuple[str, ...]] = {
+    "valorant": ("valorant", "vava", "vavá", "valo", "valoranti", "valorante"),
+    "league of legends": ("league of legends", "lol", "lolzinho", "league"),
+    "minecraft": ("minecraft", "mine", "mine craft", "main craft"),
+    "roblox": ("roblox", "robos", "roblex"),
+    "fortnite": ("fortnite", "fort nait", "fort night"),
+    "counter-strike 2": ("counter strike 2", "counter strike", "cs2", "cs 2"),
+    "grand theft auto v": ("grand theft auto v", "grand theft auto 5", "gta v", "gta 5", "gta"),
+    "hollow knight": ("hollow knight", "holo knight"),
+    "hollow knight: silksong": (
+        "hollow knight silksong", "hollow knight silk song", "silksong", "silk song",
+    ),
+}
+
+# Loja/launcher citado no comando ("abrir X na steam").
+STORE_ALIASES: dict[str, str] = {
+    "steam": "steam",
+    "epic": "epic",
+    "epic games": "epic",
+    "epic games store": "epic",
+    "epic store": "epic",
+    "heroic": "heroic",
+    "heroic games": "heroic",
+    "heroic games launcher": "heroic",
+    "lutris": "lutris",
+    "riot": "riot",
+    "riot games": "riot",
+    "riot client": "riot",
+    "ea": "ea",
+    "ea app": "ea",
+    "ea games": "ea",
+    "origin": "ea",
+    "battle net": "battlenet",
+    "battlenet": "battlenet",
+    "blizzard": "battlenet",
+    "ubisoft": "ubisoft",
+    "ubisoft connect": "ubisoft",
+    "uplay": "ubisoft",
+    "gog": "gog",
+    "gog galaxy": "gog",
+    "xbox": "xbox",
+    "microsoft store": "xbox",
+    "prism": "prism",
+    "prism launcher": "prism",
+    "minecraft launcher": "minecraft",
+}
+
+_GAME_EXACT: dict[str, str] = {}
+for _game_canonical, _game_variants in GAME_VARIANTS.items():
+    for _game_variant in _game_variants:
+        _GAME_EXACT[normalize_words(_game_variant)] = _game_canonical
+
+_STORE_TRAILING_RE = re.compile(
+    r"^(?P<query>.+?)\s+(?:na|no|em|pela|pelo|da|do|de)\s+(?P<store>.+)$"
+)
+
+
 def _clean_open_target(text: str) -> str | None:
     value = normalize_words(text)
     value = _LEADING_POLITENESS_RE.sub("", value)
@@ -145,3 +203,48 @@ def normalize_open_application_command(
     if result in known_targets or normalize_words(result) in discovered_targets:
         return result or None
     return None
+
+
+def expand_game_alias(name: str) -> str:
+    """Se ``name`` for um alias de jogo conhecido, devolve o nome canônico.
+
+    Caso contrário, devolve o próprio texto original (sem alterar a consulta),
+    permitindo que a busca aproximada trabalhe com o nome real do jogo.
+    """
+    return _GAME_EXACT.get(normalize_words(name), name)
+
+
+def is_known_game(name: str) -> bool:
+    """Indica se o texto corresponde a um alias/nome de jogo reconhecido."""
+    return normalize_words(name) in _GAME_EXACT
+
+
+def split_store_query(text: str) -> tuple[str, str | None]:
+    """Separa o nome do jogo da loja citada.
+
+    ``"hollow knight silksong na steam"`` -> ``("hollow knight silksong", "steam")``.
+    Sem loja reconhecida, devolve ``(texto, None)``.
+    """
+    value = normalize_words(text)
+    match = _STORE_TRAILING_RE.match(value)
+    if match:
+        store = STORE_ALIASES.get(match.group("store").strip())
+        if store:
+            return match.group("query").strip(), store
+    return value, None
+
+
+def normalize_game_open_command(text: str) -> tuple[str, str | None] | None:
+    """Detecta ``"abrir <jogo> [na <loja>]"`` e devolve ``(jogo_canônico, loja)``.
+
+    A loja é ``None`` quando o usuário não a citou. Retorna ``None`` apenas se
+    não houver intenção de abrir ou o alvo estiver vazio.
+    """
+    target = _clean_open_target(text)
+    if not target:
+        return None
+    query, store = split_store_query(target)
+    query = query.strip()
+    if not query:
+        return None
+    return expand_game_alias(query), store

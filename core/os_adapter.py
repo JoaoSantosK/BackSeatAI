@@ -465,6 +465,40 @@ class OSAdapter:
             return False
 
     # ------------------------------------------------------------------ #
+    # Jogos / launchers (delegado a core.game_launcher)
+    # ------------------------------------------------------------------ #
+    def _game_overrides(self) -> Dict[str, Any]:
+        """Caminhos/URLs customizados do config que sobrescrevem a detecção."""
+        overrides: Dict[str, Any] = {}
+        for key in ("apps", "games"):
+            section = self.config.get(key, {})
+            if isinstance(section, dict):
+                overrides.update(section)
+        return overrides
+
+    def search_games(self, query: str, store: str | None = None) -> list[dict[str, Any]]:
+        """Busca jogos instalados por nome (opcionalmente filtrando pela loja)."""
+        try:
+            from core.game_launcher import search_games as _search  # noqa: PLC0415
+        except Exception:
+            return []
+        try:
+            return [entry.to_dict() for entry in _search(query, store)]
+        except Exception:
+            return []
+
+    def launch_game(self, game_name: str, store: str | None = None) -> tuple[bool, str]:
+        """Abre um jogo/launcher pelo nome, respeitando overrides do config."""
+        try:
+            from core.game_launcher import launch_game_by_name  # noqa: PLC0415
+        except Exception:
+            return False, f"Não foi possível abrir '{game_name}'."
+        try:
+            return launch_game_by_name(game_name, store, self._game_overrides())
+        except Exception as exc:
+            return False, f"Erro ao abrir '{game_name}': {exc}"
+
+    # ------------------------------------------------------------------ #
     # Workspaces
     # ------------------------------------------------------------------ #
     def open_workspace(self, workspace_name: str, ide: str = "vscode") -> bool:

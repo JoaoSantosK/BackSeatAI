@@ -26,6 +26,7 @@ APP_NAME = "BackseatAI"
 
 # Módulos que o PyInstaller não descobre sozinho (carregados dinamicamente).
 HIDDEN_IMPORTS = [
+    "core.game_launcher",
     "openwakeword",
     "openwakeword.model",
     "onnxruntime",
