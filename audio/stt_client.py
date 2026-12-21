@@ -9,6 +9,23 @@ import wave
 import requests
 
 
+# Faixas Unicode de scripts tipicamente alucinados quando o áudio é curto:
+# Árabe/Persa, Devanagari, Cirílico, Kana, CJK e Hangul. Comparação por
+# codepoint (sem regex) para evitar "bad escape \u".
+_NON_LATIN_RANGES = (
+    (0x0600, 0x06FF),  # Árabe
+    (0x0750, 0x077F),  # Árabe estendido
+    (0x08A0, 0x08FF),  # Árabe estendido-A
+    (0xFB50, 0xFDFF),  # Árabe formas A
+    (0xFE70, 0xFEFF),  # Árabe formas B
+    (0x0900, 0x097F),  # Devanagari
+    (0x0400, 0x04FF),  # Cirílico
+    (0x3040, 0x30FF),  # Hiragana/Katakana
+    (0x4E00, 0x9FFF),  # CJK ideogramas
+    (0xAC00, 0xD7AF),  # Hangul
+)
+
+
 class GroqWhisperSTT:
     """Cliente opcional Groq Whisper com português fixo por padrão."""
 
@@ -36,6 +53,34 @@ class GroqWhisperSTT:
 
     def is_configured(self) -> bool:
         return bool(str(self.config.get("groq_api_key", "")).strip())
+
+    def _build_prompt(self) -> str:
+        """Prompt PT-BR do Whisper, enriquecido com os nomes das rotinas."""
+        base = self.PROMPT
+        try:
+            routines = self.config.get("routines", {}) or {}
+        except Exception:
+            routines = {}
+        if isinstance(routines, dict) and routines:
+            names = [str(name).replace("_", " ").strip() for name in routines.keys()]
+            names = [name for name in names if name]
+            if names:
+                base = f"{base} Rotinas: {', '.join(names)}."
+        return base
+
+    @staticmethod
+    def _has_non_latin_script(text: str) -> bool:
+        """Indica se o texto contém caracteres de scripts não-latinos.
+
+        Protege contra alucinações do Whisper em áudios curtos (ex.: um comando
+        em PT-BR transcrito em árabe). A checagem é feita por codepoint.
+        """
+        for char in str(text or ""):
+            code = ord(char)
+            for start, end in _NON_LATIN_RANGES:
+                if start <= code <= end:
+                    return True
+        return False
 
     @staticmethod
     def normalize_text(text: str) -> str:
@@ -87,7 +132,9 @@ class GroqWhisperSTT:
                         "model": model,
                         "response_format": "json",
                         "temperature": "0",
-                        "prompt": self.PROMPT,
+                        "prompt": self._build_prompt(),
+                        # PT-BR travado por padrão; só é liberado quando o usuário
+                        # ativa explicitamente "Detectar idioma automaticamente".
                         **({} if self.config.get("stt_auto_language", False) else {"language": "pt"}),
                     },
                     timeout=15,
@@ -97,6 +144,11 @@ class GroqWhisperSTT:
                 normalized = text.casefold()
                 if not text or any(term in normalized for term in self._HALLUCINATIONS):
                     print(f"[Groq Whisper] Transcrição vazia/descartada: {text!r}", flush=True)
+                    return self._transcribe_vosk(wav_bytes) if fallback_offline else None
+                if self._has_non_latin_script(text):
+                    # Áudio curto em PT-BR alucinado em outro idioma/alfabeto:
+                    # descarta para não poluir o chat nem acionar o Gemini.
+                    print(f"[STT] Alucinação não-latina descartada: {text!r}", flush=True)
                     return self._transcribe_vosk(wav_bytes) if fallback_offline else None
                 cleaned = self.clean_transcript(text)
                 print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"', flush=True)

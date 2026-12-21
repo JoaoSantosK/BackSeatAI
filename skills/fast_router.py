@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import math
 import operator
 import re
@@ -43,6 +44,49 @@ _BINARY_OPERATORS = {
     ast.Pow: operator.pow,
 }
 _UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+# Prefixos conversacionais em PT-BR (já sem acentos), removidos em camadas
+# antes de comparar o comando com o nome de uma rotina. Inclui cortesias,
+# pedidos indiretos e verbos de ação ("ativi", "inicia", "liga", "roda"...).
+_ROUTINE_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"eu quero que voce|quero que voce|voce pode|vc pode|voc pode|"
+    r"eu quero|quero|pode|por favor|favor|"
+    r"ative|ativa|ativar|ativ|"
+    r"inicie|inicia|iniciar|"
+    r"ligue|liga|ligar|"
+    r"rode|roda|rodar|"
+    r"execute|executa|executar|"
+    r"cola|coloca|colocar|"
+    r"entro|entre|entra|entrar|"
+    r"abri|abre|abra|abrir|"
+    r"nos|nas|no|na|os|as|o|a|um|uma|meu|minha"
+    r")\b[\s,]*"
+)
+
+
+def _normalize_phrase(text: str) -> str:
+    """Normaliza frases para comparação: sem acentos, ``_`` viram espaço.
+
+    Mantém apenas letras/dígitos/espaços para que ``"modo_estudo"`` e
+    ``"Modo Estudo"`` comparem como iguais.
+    """
+    value = unicodedata.normalize("NFKD", str(text or "").casefold())
+    value = "".join(ch for ch in value if unicodedata.category(ch) != "Mn")
+    value = value.replace("_", " ")
+    value = re.sub(r"[^a-z0-9\s]", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _strip_conversational_prefixes(text: str) -> str:
+    """Remove, em camadas, verbos/cortesias iniciais de um comando PT-BR."""
+    cleaned = text
+    previous = None
+    while cleaned and cleaned != previous:
+        previous = cleaned
+        cleaned = _ROUTINE_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
 
 
 def _safe_calculate(expression: str) -> int | float | None:
@@ -223,7 +267,69 @@ class FastCommandRouter:
             engine = search_match.group(2) or "google"
             if query:
                 return True, self.tools.execute("web_search", query=query, engine=engine), False
+
+        routine_name = self._detect_routine(command)
+        if routine_name is not None:
+            return True, self.tools.execute("run_routine", routine_name=routine_name), False
         return False, "", False
+
+    # ------------------------------------------------------------------ #
+    # Rotinas cadastradas em config["routines"]
+    # ------------------------------------------------------------------ #
+    def _detect_routine(self, command: str) -> str | None:
+        """Detecta um pedido de rotina em linguagem natural PT-BR.
+
+        Compara o comando normalizado e sem prefixos conversacionais
+        ("eu quero que você", "pode", "ativa", "roda"...) contra o nome
+        normalizado de cada rotina cadastrada em ``config["routines"]``.
+
+        Retorna a chave exata presente no ``config`` (ex.: ``"modo estudo"``)
+        ou ``None`` quando não houver match inequívoco.
+        """
+        if self.config is None:
+            return None
+        routines = self.config.get("routines", {}) or {}
+        if not isinstance(routines, dict) or not routines:
+            return None
+
+        cleaned = _strip_conversational_prefixes(_normalize_phrase(self.normalize(command)))
+        if not cleaned:
+            return None
+
+        # Chaves normalizadas (ex.: "modo_estudo" -> "modo estudo").
+        normalized_keys: list[tuple[str, str]] = []
+        for key in routines:
+            norm_key = _normalize_phrase(key)
+            if norm_key:
+                normalized_keys.append((key, norm_key))
+        if not normalized_keys:
+            return None
+
+        # 1) Match exato.
+        for key, norm_key in normalized_keys:
+            if cleaned == norm_key:
+                return key
+
+        # 2) Sufixo claro: comando termina com o nome da rotina.
+        for key, norm_key in normalized_keys:
+            if cleaned.endswith(" " + norm_key):
+                return key
+
+        # 3) Fuzzy seguro e não ambíguo (>= 0.85 com margem clara do 2º).
+        best_key = None
+        best_ratio = 0.0
+        second_ratio = 0.0
+        for key, norm_key in normalized_keys:
+            ratio = difflib.SequenceMatcher(None, cleaned, norm_key).ratio()
+            if ratio > best_ratio:
+                second_ratio = best_ratio
+                best_ratio = ratio
+                best_key = key
+            elif ratio > second_ratio:
+                second_ratio = ratio
+        if best_ratio >= 0.85 and (best_ratio - second_ratio) >= 0.05:
+            return best_key
+        return None
 
     # ------------------------------------------------------------------ #
     # Jogos / launchers

@@ -83,8 +83,12 @@ class ToolsRegistry:
     # ------------------------------------------------------------------ #
     # 2. Spotify
     # ------------------------------------------------------------------ #
-    def play_spotify(self, query: str, search_type: str = "track") -> str:
-        """Busca e toca música/artista/playlist/álbum no Spotify."""
+    def play_spotify(self, query: str, search_type: str = "") -> str:
+        """Busca e toca música/artista/playlist/álbum no Spotify.
+
+        ``search_type`` vazio ("") = detecção automática: prioriza playlist
+        quando a query cita "playlist" (ex.: "supremacy playlist").
+        """
         return self.spotify.play(query, search_type)
 
     # ------------------------------------------------------------------ #
@@ -342,7 +346,9 @@ class ToolsRegistry:
             elif action == "open_workspace":
                 results.append(self.open_workspace(step.get("workspace_name", ""), step.get("ide", "vscode")))
             elif action == "play_spotify":
-                results.append(self.play_spotify(step.get("query", ""), step.get("search_type", "track")))
+                # Sem ``search_type`` explícito no JSON, deixa o SpotifySkill
+                # detectar automaticamente (ex.: "supremacy playlist" -> playlist).
+                results.append(self.play_spotify(step.get("query", ""), step.get("search_type") or ""))
             elif action == "start_pomodoro":
                 results.append(self.control_pomodoro(
                     "start",

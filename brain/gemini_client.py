@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 import traceback
@@ -8,6 +9,33 @@ from typing import Any, List, Optional
 
 from google import genai
 from google.genai import types
+
+# Mensagens finais exibidas ao usuario por categoria de erro real do Gemini.
+# Antes todas as falhas caiam no texto generico de "servidor sobrecarregado",
+# mascarando chave invalida, cota e erros de parametro/schema.
+_ERROR_MESSAGES = {
+    "invalid_key": (
+        "Não consegui autenticar no Gemini: a chave da API está inválida ou sem "
+        "permissão. Verifique a chave em Configurações > APIs."
+    ),
+    "bad_request": (
+        "O Gemini rejeitou a requisição por um parâmetro/schema inválido "
+        "(erro 400). Confira o log do terminal para ver o detalhe exato."
+    ),
+    "rate_limited": (
+        "O limite/cota temporária da API do Gemini foi atingido. "
+        "Aguarde alguns instantes e tente novamente."
+    ),
+    "model_unavailable": (
+        "O modelo Gemini configurado não está disponível no momento. "
+        "Selecione outro modelo em Configurações > APIs."
+    ),
+    "server_overload": (
+        "Desculpe, o servidor do Gemini está sobrecarregado ou indisponível no momento. "
+        "Tente novamente em instantes."
+    ),
+}
+_DEFAULT_ERROR_TYPE = "server_overload"
 
 DIRECT_RETURN_TOOLS = {
     "open_application", "open_workspace", "system_power_action", "control_media",
@@ -28,6 +56,8 @@ class GeminiBrain:
         self._client: Optional[genai.Client] = None
         self._history: List[types.Content] = []
         self._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+        # Ultima falha de geracao: {"type": <categoria>, "detail": <resumo>}.
+        self._last_error: dict = {"type": None, "detail": ""}
         self._model = self.config.get("gemini_model", "gemini-3.5-flash-lite")
         self._fallback_models: List[str] = self.config.get("gemini_fallback_models", [])
         self._create_client()
@@ -91,6 +121,84 @@ class GeminiBrain:
             self._create_client()
 
     # ------------------------------------------------------------------ #
+    # Classificacao de erros / observabilidade
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _classify_error(exc: Exception) -> str:
+        """Traduz a exceção do SDK em uma categoria acionável.
+
+        Retorna um de: ``invalid_key``, ``bad_request``, ``rate_limited``,
+        ``model_unavailable``, ``server_overload`` ou ``unknown``.
+
+        A checagem de chave/permissão vem **antes** do ``400`` genérico para
+        que ``API_KEY_INVALID`` (que também traz código 400) não seja
+        classificado como erro de parâmetro.
+        """
+        message = str(exc).lower()
+        code = str(getattr(exc, "code", "") or "").lower()
+        status = getattr(exc, "status", None)
+        status = str(getattr(status, "value", status) or "").lower()
+        blob = f"{message} {code} {status}"
+
+        if (
+            "api_key_invalid" in blob
+            or "api key not valid" in blob
+            or "invalid api key" in blob
+            or "unauthenticated" in blob
+            or "permission_denied" in blob
+            or "permission denied" in blob
+            or "401" in blob
+            or "403" in blob
+        ):
+            return "invalid_key"
+        if "400" in blob or "invalid_argument" in blob or "invalid argument" in blob:
+            return "bad_request"
+        if "429" in blob or "resource_exhausted" in blob or "quota" in blob:
+            return "rate_limited"
+        if (
+            "503" in blob
+            or "500" in blob
+            or "unavailable" in blob
+            or "overloaded" in blob
+            or "deadline" in blob
+        ):
+            return "server_overload"
+        if "404" in blob or "model not found" in blob or "not_found" in blob:
+            return "model_unavailable"
+        return "unknown"
+
+    def _key_origin(self) -> str:
+        """Descreve de onde veio a chave em uso, sem expor o segredo."""
+        config = getattr(self, "config", None)
+        config_key = ""
+        if config is not None:
+            try:
+                config_key = str(config.get("gemini_api_key", "") or "").strip()
+            except Exception:
+                config_key = ""
+        env_key = str(os.environ.get("GEMINI_API_KEY", "") or "").strip()
+        if config_key and env_key and config_key == env_key:
+            return "config.json=env"
+        origins = []
+        if config_key:
+            origins.append("config.json")
+        if env_key:
+            origins.append("env")
+        return "+".join(origins) if origins else "nenhuma"
+
+    @staticmethod
+    def _error_message(error_type: Optional[str]) -> str:
+        """Mensagem final ao usuario coerente com a categoria do erro real."""
+        return _ERROR_MESSAGES.get(error_type or _DEFAULT_ERROR_TYPE, _ERROR_MESSAGES[_DEFAULT_ERROR_TYPE])
+
+    def _record_error(self, error_type: str, exc: Exception) -> None:
+        """Guarda a ultima falha (categoria + resumo) para a resposta final."""
+        self._last_error = {
+            "type": error_type,
+            "detail": f"{type(exc).__name__}: {exc}"[:300],
+        }
+
+    # ------------------------------------------------------------------ #
     # Instrucao de sistema
     # ------------------------------------------------------------------ #
     def _build_system_instruction(self) -> str:
@@ -151,20 +259,16 @@ class GeminiBrain:
     def _generate_with_retry(self, contents: List[types.Content], config: types.GenerateContentConfig, max_retries: int = 3):
         if self._client is None:
             return None
-        models_to_try = [self._model] + self._fallback_models
+        models_to_try = [self._model] + list(self._fallback_models or [])
         delays = [1.5, 3.0, 3.0]
         last_exc = None
         call_metrics = getattr(self, "_last_metrics", None)
         if call_metrics is None:
             call_metrics = self._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
 
-        def invalid_argument(error: Exception) -> bool:
-            message = str(error).lower()
-            code = str(getattr(error, "code", "")).lower()
-            return "invalid_argument" in message or "invalid argument" in message or "400" in message or code in {"400", "invalid_argument"}
-
         for model_name in models_to_try:
-            for attempt in range(max_retries):
+            attempt = 0
+            while attempt < max_retries:
                 attempt_start = time.perf_counter()
                 try:
                     response = self._client.models.generate_content(
@@ -175,6 +279,7 @@ class GeminiBrain:
                     elapsed_ms = (time.perf_counter() - attempt_start) * 1000.0
                     call_metrics["llm_ms"] += elapsed_ms
                     call_metrics["attempts"] += 1
+                    self._last_error = {"type": None, "detail": ""}
                     print(f"[Gemini] modelo={model_name} tentativa={attempt + 1} tempo={elapsed_ms:.1f}ms sucesso", flush=True)
                     return response
                 except Exception as exc:
@@ -182,10 +287,22 @@ class GeminiBrain:
                     call_metrics["llm_ms"] += elapsed_ms
                     call_metrics["attempts"] += 1
                     last_exc = exc
-                    msg = str(exc).lower()
-                    print(f"[Gemini] modelo={model_name} tentativa={attempt + 1} tempo={elapsed_ms:.1f}ms erro={exc!r}", flush=True)
-                    if "thinking" in msg and "thinking_config" in config.model_dump(exclude_none=True):
-                        fallback_config = config.model_dump(exclude_none=True)
+                    error_type = self._classify_error(exc)
+                    self._record_error(error_type, exc)
+                    print(
+                        f"[Gemini] modelo={model_name} tentativa={attempt + 1} tempo={elapsed_ms:.1f}ms "
+                        f"tipo_erro={error_type} origem_chave={self._key_origin()} erro={exc!r}",
+                        flush=True,
+                    )
+
+                    # Reenvio sem thinking_config quando o modelo rejeita esse campo.
+                    config_dump: dict[str, Any] = {}
+                    try:
+                        config_dump = config.model_dump(exclude_none=True)
+                    except (AttributeError, TypeError, ValueError):
+                        config_dump = {}
+                    if "thinking" in str(exc).lower() and "thinking_config" in config_dump:
+                        fallback_config = dict(config_dump)
                         fallback_config.pop("thinking_config", None)
                         fallback_start = time.perf_counter()
                         try:
@@ -197,6 +314,7 @@ class GeminiBrain:
                             fallback_ms = (time.perf_counter() - fallback_start) * 1000.0
                             call_metrics["llm_ms"] += fallback_ms
                             call_metrics["attempts"] += 1
+                            self._last_error = {"type": None, "detail": ""}
                             print(f"[Gemini] fallback sem thinking_config modelo={model_name} tempo={fallback_ms:.1f}ms sucesso", flush=True)
                             return response
                         except Exception as fallback_exc:
@@ -204,27 +322,36 @@ class GeminiBrain:
                             call_metrics["llm_ms"] += fallback_ms
                             call_metrics["attempts"] += 1
                             last_exc = fallback_exc
-                            msg = str(fallback_exc).lower()
-                            print(f"[Gemini] fallback sem thinking_config modelo={model_name} tempo={fallback_ms:.1f}ms erro={fallback_exc!r}", flush=True)
-                            if invalid_argument(fallback_exc):
-                                print("[Gemini] retry/fallback cancelado por INVALID_ARGUMENT.", flush=True)
-                                return None
-                    if invalid_argument(exc):
-                        print(f"[Gemini] retry cancelado: erro de parâmetro inválido ({exc!r})", flush=True)
+                            error_type = self._classify_error(fallback_exc)
+                            self._record_error(error_type, fallback_exc)
+                            print(
+                                f"[Gemini] fallback sem thinking_config modelo={model_name} tempo={fallback_ms:.1f}ms "
+                                f"tipo_erro={error_type} erro={fallback_exc!r}",
+                                flush=True,
+                            )
+
+                    # Chave/credencial ou parâmetro inválidos nao melhoram com retry.
+                    if error_type in ("invalid_key", "bad_request"):
+                        print(f"[Gemini] retry cancelado: tipo_erro={error_type} ({exc!r})", flush=True)
                         return None
-                    retryable = (
-                        "503" in msg or "unavailable" in msg or
-                        "429" in msg or "500" in msg or
-                        "model not found" in msg or "404" in msg
-                    )
-                    if not retryable or attempt == max_retries - 1:
+                    # Modelo inexistente/indisponivel: pula direto para o fallback.
+                    if error_type == "model_unavailable":
+                        print(f"[Gemini] modelo indisponível ({model_name}); tentando próximo modelo.", flush=True)
                         break
-                    print(f"[Gemini] retry em {delays[attempt] if attempt < len(delays) else 3.0:.1f}s; erro exato={exc!r}", flush=True)
-                    time.sleep(delays[attempt] if attempt < len(delays) else 3.0)
+                    # Erros transitórios: retry com backoff no mesmo modelo.
+                    if error_type in ("rate_limited", "server_overload"):
+                        attempt += 1
+                        if attempt >= max_retries:
+                            break
+                        delay = delays[min(attempt - 1, len(delays) - 1)]
+                        print(f"[Gemini] retry em {delay:.1f}s; tipo_erro={error_type} erro exato={exc!r}", flush=True)
+                        time.sleep(delay)
+                        continue
+                    # Erro desconhecido: nao insiste no mesmo modelo, tenta o próximo.
+                    break
 
         if last_exc:
             print(f"[BackseatAI] Gemini: erro após tentativas: {last_exc}", flush=True)
-            traceback.print_exc()
         return None
 
     # ------------------------------------------------------------------ #
@@ -244,6 +371,7 @@ class GeminiBrain:
 
         if user_text or is_audio:
             self._last_metrics = {"llm_ms": 0.0, "attempts": 0, "tool_exec_ms": 0.0}
+            self._last_error = {"type": None, "detail": ""}
 
         try:
             # Monta o conteúdo do usuário
@@ -302,7 +430,9 @@ class GeminiBrain:
                             return self._ask_loop(user_text=fallback_text.strip(), is_audio=False)
                         finally:
                             self._reuse_last_user_turn = False
-                    return "Desculpe, o servidor do Gemini está sobrecarregado ou indisponível no momento. Tente novamente em instantes."
+                    return self._error_message(
+                        (getattr(self, "_last_error", None) or {}).get("type")
+                    )
 
                 # Adiciona a resposta do candidato ao historico (preservando thought_signature)
                 if response.candidates and len(response.candidates) > 0:

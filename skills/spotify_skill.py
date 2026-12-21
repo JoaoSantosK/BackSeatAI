@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import webbrowser
 from typing import Optional
 
@@ -43,7 +44,22 @@ class SpotifySkill:
     # ------------------------------------------------------------------ #
     # Reproducao
     # ------------------------------------------------------------------ #
-    def play(self, query: str, search_type: str = "track") -> str:
+    def play(self, query: str, search_type: str = "") -> str:
+        query = str(query or "").strip()
+        # search_type vazio ("") = automático: prioriza playlist quando a query
+        # cita "playlist" (ex.: "supremacy playlist"). Um search_type explícito
+        # vindo do JSON da rotina ou do Gemini é sempre respeitado.
+        requested = str(search_type or "").strip().lower()
+        if requested not in {"track", "artist", "album", "playlist"}:
+            requested = ""
+        if not requested:
+            requested = "playlist" if "playlist" in query.lower() else "track"
+        if requested == "playlist":
+            stripped = re.sub(r"\bplaylists?\b", "", query, flags=re.IGNORECASE).strip()
+            if stripped:
+                query = stripped
+        search_type = requested
+
         if self._sp is not None:
             try:
                 result = self._sp.search(q=query, type=search_type, limit=1)
