@@ -1,0 +1,101 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versão a ser usada no instalador (ex.: 1.0.0)"
+        required: false
+        default: "1.0.0"
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build BackSeatAI-Setup.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+
+      - name: Fetch offline models
+        run: python scripts/fetch_models.py
+
+      - name: Build with PyInstaller
+        run: python build.py --require-models
+
+      - name: Verify PyInstaller output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\BackseatAI\BackseatAI.exe")) {
+            throw "dist\BackseatAI\BackseatAI.exe não encontrado."
+          }
+          if (-not (Test-Path "dist\BackseatAI\_internal\models") -and -not (Test-Path "dist\BackseatAI\models")) {
+            throw "Modelos não embarcados no build (esperado dist\BackseatAI\_internal\models)."
+          }
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          $version = "1.0.0"
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $version = "${{ github.ref }}".Substring("refs/tags/v".Length)
+          } elseif ("${{ github.event.inputs.version }}" -ne "") {
+            $version = "${{ github.event.inputs.version }}"
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Ensure Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $found = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($found) { $iscc = $found.Source } else { throw "ISCC.exe não encontrado." }
+          }
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "packaging\windows\BackSeatAI.iss"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backseatai-windows-installer
+          path: dist/installer/BackSeatAI-Setup.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/installer/BackSeatAI-Setup.exe
+          generate_release_notes: true

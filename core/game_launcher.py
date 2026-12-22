@@ -810,6 +810,10 @@ def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
     if sys.platform.startswith("linux"):
         kwargs["start_new_session"] = True
     elif sys.platform == "win32":
+        # Launchers/jogos são apps GUI: usamos DETACHED_PROCESS (para sobreviver ao
+        # fechamento do app) e NÃO adicionamos CREATE_NO_WINDOW — as duas flags são
+        # mutuamente exclusivas na Win32 API. Não há chamadas utilitárias de console
+        # neste módulo, então não há "flash" de janela a suprimir aqui.
         kwargs["creationflags"] = (
             subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         )

@@ -37,6 +37,12 @@ except Exception:  # pragma: no cover - dependencia opcional
     Image = None  # type: ignore[assignment]
 
 
+# Flag nativa do Windows que suprime a janela de console em chamadas utilitárias
+# (evita "flash" de janela preta no modo --windowed). Vale 0 fora do Windows para
+# que ``subprocess`` continue aceitando o kwarg ``creationflags``.
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 class SystemAudioError(RuntimeError):
     """Falha ao controlar o áudio do sistema (volume/mute).
 
@@ -539,6 +545,8 @@ class OSAdapter:
                 subprocess.run(["shutdown", flag, f"+{delay}"], check=False)
 
     def _power_windows(self, action: str, delay: int) -> None:
+        # ``rundll32.exe`` é subsistema GUI (não abre console), então não precisa
+        # de CREATE_NO_WINDOW. Já ``shutdown.exe`` é console e piscaria a janela.
         if action == "lock":
             subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], close_fds=True)
         elif action == "suspend":
@@ -549,7 +557,7 @@ class OSAdapter:
         elif action in ("shutdown", "restart", "cancel_shutdown"):
             flag = "/s" if action == "shutdown" else "/r" if action == "restart" else "/a"
             t = f"/t {delay * 60}" if action != "cancel_shutdown" else ""
-            subprocess.run(["shutdown", flag, t], check=False)
+            subprocess.run(["shutdown", flag, t], check=False, creationflags=CREATE_NO_WINDOW)
 
     # ------------------------------------------------------------------ #
     # Captura de tela e area de transferencia
@@ -598,7 +606,11 @@ class OSAdapter:
                     + path.replace('"', '`"')
                     + '"); [System.Windows.Forms.Clipboard]::SetImage($img)'
                 )
-                subprocess.run(["powershell", "-Command", ps_cmd], check=False)
+                subprocess.run(
+                    ["powershell", "-Command", ps_cmd],
+                    check=False,
+                    creationflags=CREATE_NO_WINDOW,
+                )
             except Exception:
                 pass
 

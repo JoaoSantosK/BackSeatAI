@@ -590,6 +590,17 @@ class BackseatController(QObject):
         threading.Thread(target=cleanup, daemon=True, name="BackseatShutdown").start()
 
 def main() -> None:
+    from core import win_runtime
+
+    # Windows: define a identidade do app (Menu Iniciar / barra de tarefas)
+    # ANTES de criar o QApplication.
+    win_runtime.set_app_user_model_id()
+    # Build ``--windowed``: sem console, ``stdout``/``stderr`` vêm None; redireciona
+    # para um log persistente (evita ``print`` em stream fechado).
+    log_stream = win_runtime.redirect_standard_streams()
+    # Exceções não tratadas: log + aviso nativo (apenas quando congelado).
+    win_runtime.install_excepthook(log_stream)
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
