@@ -572,12 +572,13 @@ class UpdateManagerTests(unittest.TestCase):
 
     def test_download_finished_emits_path(self):
         received = []
+        expected = Path("/tmp/fake-setup.exe")
         self.mgr.download_finished.connect(lambda p: received.append(p))
         with patch.object(
-            u, "download_and_verify_installer", return_value=Path("/tmp/fake-setup.exe")
+            u, "download_and_verify_installer", return_value=expected
         ):
             self.mgr._download_worker(_make_release("2.0.0"))
-        self.assertEqual(received, ["/tmp/fake-setup.exe"])
+        self.assertEqual(received, [str(expected)])
 
     def test_download_failed_emits_message(self):
         received = []
