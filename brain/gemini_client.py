@@ -377,6 +377,22 @@ class GeminiBrain:
             # Monta o conteúdo do usuário
             if is_audio and wav_bytes:
                 wake_word = self.config.get("wake_word", "backseat")
+                auto_language = bool(self.config.get("stt_auto_language", False))
+                # O caminho multimodal envia o áudio direto ao Gemini (sem passar
+                # pelo STTRouter). Para não vazar árabe/persa na resposta/log da UI
+                # quando a detecção automática está desligada (padrão PT-BR),
+                # instruímos o modelo explicitamente.
+                language_guard = (
+                    "O áudio está em Português do Brasil: nunca escreva nem "
+                    "transcreva em árabe, persa ou qualquer outro alfabeto "
+                    "não-latino; se ouvir algo ininteligível, responda em PT-BR "
+                    "pedindo para repetir."
+                    if not auto_language
+                    else (
+                        "Responda no idioma do usuário; se o áudio for em PT-BR ou "
+                        "inglês, não use nenhum script não-latino."
+                    )
+                )
                 user_parts = [
                     types.Part.from_text(
                         text=(
@@ -386,6 +402,7 @@ class GeminiBrain:
                             "em PT-BR. Os aplicativos suportados incluem Google Chrome, VS Code, IntelliJ, PyCharm, "
                             "DBeaver, pgAdmin, Spotify, Discord e Firefox. Transcreva e interprete termos técnicos "
                             "em inglês mesmo quando pronunciados com sotaque brasileiro. "
+                            f"{language_guard} "
                             f"Ignore a palavra de ativação '{wake_word}' no começo do áudio "
                             "e execute as ferramentas necessárias."
                         )

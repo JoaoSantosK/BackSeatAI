@@ -52,6 +52,7 @@ __all__ = [
     "parse_vdf",
     "steam_roots",
     "find_riot_client",
+    "discover_launchers",
 ]
 
 # TTL do índice em memória (5 minutos).
@@ -316,13 +317,66 @@ def discover_steam_games() -> list[GameEntry]:
 # --------------------------------------------------------------------------- #
 # Epic Games Launcher (Windows)
 # --------------------------------------------------------------------------- #
+# AppName internos da Epic que não são o nome exibido / da pasta de instalação.
+_EPIC_APPNAME_ALIASES: dict[str, str] = {
+    "sugar": "Rocket League",
+    "fortnite": "Fortnite",
+}
+
+
+def _epic_registry_manifest_dirs() -> list[Path]:
+    """Diretórios de manifestos vindos do Registro do Windows (``AppDataPath``)."""
+    if sys.platform != "win32":
+        return []
+    dirs: list[Path] = []
+    for subkey in (
+        r"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher",
+        r"SOFTWARE\Epic Games\EpicGamesLauncher",
+    ):
+        app_data_path = _windows_registry_value("HKLM", subkey, "AppDataPath")
+        if app_data_path:
+            base = Path(app_data_path)
+            dirs.append(base / "Manifests")
+            dirs.append(base)
+    return dirs
+
+
 def _epic_manifests_dirs() -> list[Path]:
+    """Diretórios de ``*.item`` da Epic, deduplicados, via ProgramData + Registro."""
     program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    return _dedupe_paths(
-        [
-            Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests",
-            Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"),
-        ]
+    candidates = [
+        Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests",
+        Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"),
+    ]
+    candidates.extend(_epic_registry_manifest_dirs())
+    return _dedupe_paths(candidates)
+
+
+def _epic_launcher_installed_path() -> Path:
+    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return Path(program_data) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+
+
+def _read_text_utf8sig(path: Path) -> str:
+    """Lê um arquivo tolerando o BOM UTF-8 do Windows (``utf-8-sig``)."""
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _epic_launch_target(app_name: str, namespace: str, item_id: str) -> str:
+    """Monta a URI oficial da Epic (completa quando há namespace/item; senão simples)."""
+    if namespace and item_id:
+        return (
+            "com.epicgames.launcher://apps/"
+            f"{quote(namespace, safe='')}%3A{quote(item_id, safe='')}%3A"
+            f"{quote(app_name, safe='')}?action=launch&silent=true"
+        )
+    return (
+        f"com.epicgames.launcher://apps/{quote(app_name, safe='')}"
+        "?action=launch&silent=true"
     )
 
 
@@ -330,25 +384,63 @@ def _epic_entry_from_data(data: Any) -> GameEntry | None:
     """Converte o conteúdo de um ``*.item`` em :class:`GameEntry` (ou ``None``)."""
     if not isinstance(data, dict):
         return None
-    if data.get("bIsIncompleteInstall"):
-        return None
     app_name = str(data.get("AppName") or "").strip()
     display_name = str(data.get("DisplayName") or "").strip()
     if not app_name or not display_name:
         return None
     main_app = str(data.get("MainGameAppName") or "").strip()
     if main_app and main_app != app_name:
-        # Entrada de DLC/conteúdo extra: não é o jogo base.
+        # Entrada de DLC/conteúdo extra: não é o jogo base. Quando
+        # ``MainGameAppName`` está ausente/vazio, a entrada é tratada como jogo.
         return None
+    if data.get("bIsIncompleteInstall"):
+        launch_executable = str(data.get("LaunchExecutable") or "").strip()
+        install_location = str(data.get("InstallLocation") or "").strip()
+        installed_on_disk = bool(install_location) and Path(install_location).is_dir()
+        # Instalação apenas com patch pendente na fila continua descoberível.
+        if not launch_executable and not installed_on_disk:
+            return None
+    namespace = str(data.get("CatalogNamespace") or data.get("NamespaceId") or "").strip()
+    item_id = str(data.get("CatalogItemId") or data.get("ItemId") or "").strip()
     return GameEntry(
         name=display_name,
         store="epic",
         launch_kind="url",
-        launch_target=(
-            f"com.epicgames.launcher://apps/{quote(app_name)}?action=launch&silent=true"
-        ),
+        launch_target=_epic_launch_target(app_name, namespace, item_id),
         app_id=app_name,
     )
+
+
+def _epic_entries_from_launcher_installed(data: Any) -> list[GameEntry]:
+    """Converte ``LauncherInstalled.dat`` (``InstallationList``) em entradas de jogo."""
+    entries: list[GameEntry] = []
+    if not isinstance(data, dict):
+        return entries
+    installs = data.get("InstallationList")
+    if not isinstance(installs, list):
+        return entries
+    for info in installs:
+        if not isinstance(info, dict):
+            continue
+        app_name = str(info.get("AppName") or "").strip()
+        if not app_name:
+            continue
+        install_location = str(info.get("InstallLocation") or "").strip()
+        display_name = _EPIC_APPNAME_ALIASES.get(app_name.casefold())
+        if not display_name:
+            display_name = Path(install_location).name if install_location else app_name
+        namespace = str(info.get("CatalogNamespace") or info.get("NamespaceId") or "").strip()
+        item_id = str(info.get("CatalogItemId") or info.get("ItemId") or "").strip()
+        entries.append(
+            GameEntry(
+                name=display_name or app_name,
+                store="epic",
+                launch_kind="url",
+                launch_target=_epic_launch_target(app_name, namespace, item_id),
+                app_id=app_name,
+            )
+        )
+    return entries
 
 
 def discover_epic_games() -> list[GameEntry]:
@@ -363,11 +455,28 @@ def discover_epic_games() -> list[GameEntry]:
             continue
         for item in items:
             try:
-                data = json.loads(item.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, ValueError):
+                data = json.loads(_read_text_utf8sig(item))
+            except OSError:
+                continue
+            except ValueError as exc:
+                # Só manifestos realmente corrompidos geram ruído de diagnóstico.
+                print(f"[GameLauncher] Manifesto Epic inválido ({item.name}): {exc}", flush=True)
                 continue
             entry = _epic_entry_from_data(data)
             if entry and entry.app_id not in seen:
+                seen.add(entry.app_id)
+                games.append(entry)
+    # Complemento: jogos instalados que não apareceram nos ``*.item`` (ex.: Rocket
+    # League como "Sugar"), lidos de ``LauncherInstalled.dat``.
+    installed_dat = _epic_launcher_installed_path()
+    if installed_dat.is_file():
+        try:
+            data = json.loads(_read_text_utf8sig(installed_dat))
+        except (OSError, ValueError) as exc:
+            print(f"[GameLauncher] LauncherInstalled.dat inválido: {exc}", flush=True)
+            data = {}
+        for entry in _epic_entries_from_launcher_installed(data):
+            if entry.app_id not in seen:
                 seen.add(entry.app_id)
                 games.append(entry)
     return games
@@ -486,11 +595,36 @@ def _riot_installs_file() -> Path:
     return Path(program_data) / "Riot Games" / "RiotClientInstalls.json"
 
 
+def _normalize_exe_path(path: str) -> str:
+    """Normaliza um caminho de executável (barras ``/`` -> ``\\`` no Windows)."""
+    cleaned = (path or "").strip().strip('"')
+    if cleaned and sys.platform == "win32":
+        cleaned = cleaned.replace("/", "\\")
+    return cleaned
+
+
 def _extract_exe_path(value: str) -> str:
-    match = re.search(r"^(.*?\.exe)", value or "", re.IGNORECASE)
+    match = re.search(r"^(.*?\.exe)\b", value or "", re.IGNORECASE)
     if match:
-        return match.group(1).strip().strip('"')
+        return _normalize_exe_path(match.group(1))
     return ""
+
+
+def _iter_riot_install_strings(data: Any) -> list[str]:
+    """Coleta todos os caminhos de string em ``RiotClientInstalls.json``.
+
+    Inclui os valores de ``associated_client`` (um dicionário ``diretório -> exe``
+    presente em instalações que registram League/Valorant de forma explícita).
+    """
+    values: list[str] = []
+    if not isinstance(data, dict):
+        return values
+    for value in data.values():
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, dict):
+            values.extend(str(item) for item in value.values() if isinstance(item, str))
+    return values
 
 
 def _riot_exe_from_installs(data: Any) -> str:
@@ -502,27 +636,51 @@ def _riot_exe_from_installs(data: Any) -> str:
             path = _extract_exe_path(value)
             if path:
                 return path
-    for value in data.values():
-        if isinstance(value, str):
-            path = _extract_exe_path(value)
-            if path and path.casefold().endswith("riotclientservices.exe"):
-                return path
+    for value in _iter_riot_install_strings(data):
+        path = _extract_exe_path(value)
+        if path and path.casefold().endswith("riotclientservices.exe"):
+            return path
     return ""
 
 
-def find_riot_client() -> str:
+def _riot_installed_products(data: Any) -> set[str]:
+    """Confirma jogos instalados via ``associated_client`` / caminhos conhecidos."""
+    products: set[str] = set()
+    if not isinstance(data, dict):
+        return products
+    for value in _iter_riot_install_strings(data):
+        lowered = value.casefold()
+        if "leagueclient.exe" in lowered or "league of legends" in lowered:
+            products.add("league_of_legends")
+        if "valorant" in lowered:
+            products.add("valorant")
+    return products
+
+
+def _riot_installs_data() -> dict[str, Any]:
     installs = _riot_installs_file()
-    if installs.is_file():
-        try:
-            data = json.loads(installs.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
-            data = {}
-        exe = _riot_exe_from_installs(data)
-        if exe:
-            return exe
-    fallback = Path(r"C:\Riot Games\Riot Client\RiotClientServices.exe")
-    if fallback.is_file():
-        return str(fallback)
+    if not installs.is_file():
+        return {}
+    try:
+        value = json.loads(installs.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def find_riot_client() -> str:
+    """Caminho do ``RiotClientServices.exe`` (ou ``""`` quando não instalado).
+
+    Nunca retorna um caminho inexistente: o fallback clássico só é aceito após
+    ``os.path.isfile`` confirmar, evitando falsos positivos.
+    """
+    data = _riot_installs_data()
+    exe = _riot_exe_from_installs(data)
+    if exe and os.path.isfile(exe):
+        return exe
+    fallback = _normalize_exe_path(r"C:\Riot Games\Riot Client\RiotClientServices.exe")
+    if fallback and os.path.isfile(fallback):
+        return fallback
     return ""
 
 
@@ -561,6 +719,12 @@ def discover_riot_games() -> list[GameEntry]:
     exe = find_riot_client()
     if not exe:
         return []
+    installed = _riot_installed_products(_riot_installs_data())
+    if installed:
+        print(
+            f"[GameLauncher] Riot: produtos instalados confirmados: {sorted(installed)}",
+            flush=True,
+        )
     return _riot_entries_from_exe(exe)
 
 # --------------------------------------------------------------------------- #
@@ -632,6 +796,22 @@ def discover_launcher_apps() -> list[GameEntry]:
     entries: list[GameEntry] = []
     if sys.platform == "win32":
         for name, store, candidates, args in _WINDOWS_LAUNCHERS:
+            if store == "riot":
+                # O Riot Client usa o caminho realmente registrado (Registro +
+                # fallback validado), e não um candidato fixo.
+                riot_exe = find_riot_client()
+                if riot_exe:
+                    entries.append(
+                        GameEntry(
+                            name="Riot Client",
+                            store="riot",
+                            launch_kind="command",
+                            launch_target=riot_exe,
+                            launch_args=(),
+                            app_id="riot",
+                        )
+                    )
+                continue
             found = _first_existing_expanded(candidates)
             if found:
                 entries.append(
@@ -671,6 +851,15 @@ def discover_launcher_apps() -> list[GameEntry]:
                     )
                 )
     return entries
+
+
+def discover_launchers() -> list[GameEntry]:
+    """Launchers avulsos instalados (inclui o Riot Client quando presente).
+
+    Alias público de :func:`discover_launcher_apps`, usado por ``open_application``
+    e ``open_game`` para expor o Riot Client sem ``--launch-product``.
+    """
+    return discover_launcher_apps()
 
 
 def discover_games() -> list[GameEntry]:
@@ -806,6 +995,9 @@ def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
         return False
     if "://" in target:
         return _open_url(target)
+    argv = [target, *args]
+    # Log do comando exato disparado (sem segredos) para diagnóstico no log.
+    print(f"[GameLauncher] Executando: {' '.join(argv)}", flush=True)
     kwargs: dict[str, Any] = {"close_fds": True}
     if sys.platform.startswith("linux"):
         kwargs["start_new_session"] = True
@@ -818,9 +1010,10 @@ def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
             subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
         )
     try:
-        subprocess.Popen([target, *args], **kwargs)
+        subprocess.Popen(argv, **kwargs)
         return True
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        print(f"[GameLauncher] Falha ao executar {argv[0]!r}: {exc}", flush=True)
         return False
 
 

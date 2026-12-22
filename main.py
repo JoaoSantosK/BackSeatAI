@@ -377,6 +377,14 @@ class BackseatController(QObject):
                         tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
                 elif transcript is None:
                     route_start = time.perf_counter()
+                    # AUDITORIA (use_multimodal_audio): aqui o áudio é enviado
+                    # diretamente ao Gemini (bypass do STTRouter), então a guarda
+                    # de script não-latino precisa viver no prompt de áudio. O
+                    # GeminiBrain.ask_audio monta esse prompt e, quando
+                    # stt_auto_language=False (PT-BR travado), instrui o modelo a
+                    # responder/transcrever estritamente em PT-BR, nunca em árabe/
+                    # persa. A transcrição não é exibida neste caminho — apenas a
+                    # resposta do assistente aparece no log da UI.
                     if (self.config.get("stt_provider", "auto") in {"auto", "deepgram", "groq", "gemini_audio"}
                             or self.config.get("use_multimodal_audio", True)) and str(self.config.get("gemini_api_key", "")).strip():
                         llm_start = time.perf_counter()
