@@ -6,10 +6,12 @@ processos/jogos reais.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ from audio.stt_client import (
     DeepgramSTT,
     GroqWhisperSTT,
     STTRouter,
+    _safe_print,
     has_non_latin_script,
 )
 from core import game_launcher as gl
@@ -449,6 +452,146 @@ class GroqLanguageTests(unittest.TestCase):
         self.assertEqual(result, "abrir steam")
 
 
+
+# ---------------------------------------------------------------------------- #
+# 3b. STT — regressão de encoding cp1252 (reproduz o Windows CI no Linux)
+# ---------------------------------------------------------------------------- #
+class Cp1252LogEncodingTests(unittest.TestCase):
+    """O ``sys.stdout`` do Windows usa ``cp1252``; imprimir ``repr`` de uma
+    transcrição Árabe/Persa dispara
+    ``UnicodeEncodeError: 'charmap' codec can't encode characters`` e derrubava o
+    descarte de transcrição. Estes testes forçam um ``stdout`` estrito em
+    ``cp1252`` (100% no Linux) e exigem que o descarte continue funcionando e
+    retornando o valor correto (fallback Vosk ou ``None``) sem jamais estourar
+    ``UnicodeEncodeError``.
+    """
+
+    _ARABIC = "سلام عربي"
+    _PERSIAN = "خوش آمدید"
+
+    @staticmethod
+    def _cp1252_stdout():
+        """``stdout`` estrito em ``cp1252``, como no runner Windows do Actions."""
+        return io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+
+    @staticmethod
+    def _groq_response(text):
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"text": text}
+
+        return Response()
+
+    @staticmethod
+    def _deepgram_response(text):
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"results": {"channels": [{"alternatives": [{"transcript": text}]}]}}
+
+        return Response()
+
+    def test_cp1252_stdout_really_rejects_arabic(self):
+        """Sanidade do harness: cp1252 estrito precisa rejeitar o Árabe; caso
+        contrário o teste não reproduziria o bug observado no Windows."""
+        stream = self._cp1252_stdout()
+        with self.assertRaises(UnicodeEncodeError):
+            with redirect_stdout(stream):
+                print(self._ARABIC, flush=True)
+
+    def test_safe_print_helper_survives_cp1252(self):
+        """``_safe_print`` não pode lançar nem com ``repr`` (que preserva os
+        codepoints Árabes), degradando a mensagem com ``errors="replace"``."""
+        stream = self._cp1252_stdout()
+        with redirect_stdout(stream):
+            _safe_print(f"[STT] descarte repr: {self._ARABIC!r}")
+            _safe_print(f"[STT] descarte ascii: {self._ARABIC!a}")
+            stream.flush()
+        self.assertFalse(stream.closed)
+
+    def test_groq_discard_without_retry_survives_cp1252_stdout(self):
+        stt = GroqWhisperSTT(_SttConfig({"groq_api_key": "k"}))
+        stt._transcribe_vosk = lambda wav: "abrir steam"
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._groq_response(self._ARABIC)):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav", fallback_offline=True)
+                stream.flush()
+        self.assertEqual(result, "abrir steam")
+
+    def test_groq_persistent_retry_discard_survives_cp1252_stdout(self):
+        stt = GroqWhisperSTT(_SttConfig({"groq_api_key": "k", "stt_auto_language": True}))
+        stt._transcribe_vosk = lambda wav: "abrir steam"
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._groq_response(self._ARABIC)):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav", fallback_offline=True)
+                stream.flush()
+        self.assertEqual(result, "abrir steam")
+
+    def test_groq_persistent_discard_without_offline_returns_none_under_cp1252(self):
+        stt = GroqWhisperSTT(_SttConfig({"groq_api_key": "k", "stt_auto_language": True}))
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._groq_response(self._PERSIAN)):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav", fallback_offline=False)
+                stream.flush()
+        self.assertIsNone(result)
+
+    def test_deepgram_discard_survives_cp1252_stdout(self):
+        stt = DeepgramSTT(_SttConfig({"deepgram_api_key": "k"}))
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._deepgram_response(self._ARABIC)):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav")
+                stream.flush()
+        self.assertIsNone(result)
+
+    def test_deepgram_persistent_retry_discard_survives_cp1252_stdout(self):
+        stt = DeepgramSTT(_SttConfig({"deepgram_api_key": "k", "stt_auto_language": True}))
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._deepgram_response(self._PERSIAN)):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav")
+                stream.flush()
+        self.assertIsNone(result)
+
+    def test_router_real_provider_discard_survives_cp1252_stdout(self):
+        """Router com provider real (Deepgram) descartando o Árabe interno."""
+        router = STTRouter(_SttConfig({"deepgram_api_key": "k", "stt_provider": "deepgram"}))
+        stream = self._cp1252_stdout()
+        with patch.object(
+            router.deepgram._session, "post", return_value=self._deepgram_response(self._ARABIC)
+        ):
+            with redirect_stdout(stream):
+                result = router.transcribe(b"wav")
+                stream.flush()
+        self.assertIsNone(result)
+
+    def test_router_vosk_fallback_survives_cp1252_stdout(self):
+        router = STTRouter(_SttConfig({"groq_api_key": "k", "stt_provider": "groq"}))
+        router.groq.transcribe = lambda wav, fallback_offline=True: self._ARABIC
+        router.groq._transcribe_vosk = lambda wav: "abrir steam"
+        stream = self._cp1252_stdout()
+        with redirect_stdout(stream):
+            result = router.transcribe(b"wav")
+            stream.flush()
+        self.assertEqual(result, "abrir steam")
+
+    def test_latin_text_with_unsupported_glyph_survives_cp1252_stdout(self):
+        """Glifo fora do cp1252 (emoji) no log 'Bruto' também não pode quebrar."""
+        stt = GroqWhisperSTT(_SttConfig({"groq_api_key": "k"}))
+        stream = self._cp1252_stdout()
+        with patch.object(stt._session, "post", return_value=self._groq_response("abrir steam ☕")):
+            with redirect_stdout(stream):
+                result = stt.transcribe(b"wav", fallback_offline=False)
+                stream.flush()
+        self.assertEqual(result, "abrir steam ☕")
 
 # ---------------------------------------------------------------------------- #
 # 4. TTS — split de frases, decode em memória, cache LRU e pipelining
