@@ -23,6 +23,7 @@ primeira busca real).
 """
 from __future__ import annotations
 
+import configparser
 import json
 import os
 import re
@@ -31,11 +32,12 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from skills.text_normalizer import expand_game_alias, normalize_words
 
@@ -69,6 +71,40 @@ _STEAM_SKIP_NAMES = {
     "steamvr",
 }
 
+# Marcas registradas que a Epic costuma embutir no ``DisplayName`` dos jogos.
+_TRADEMARK_RE = re.compile(r"[®™©℠]", re.UNICODE)
+
+
+def _safe_log(message: str) -> None:
+    """``print`` à prova de ``UnicodeEncodeError`` (ex.: Windows ``cp1252``).
+
+    Mesmo padrão do ``audio/stt_client.py``: tenta o ``print`` normal e, quando o
+    stream atual não representa algum codepoint (nomes de jogo com acentos ou
+    símbolos no console ``cp1252``), degrada a mensagem para a codificação do
+    stream com ``errors="replace"`` — nunca propaga erro de encoding.
+    """
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            safe = str(message).encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except (LookupError, UnicodeDecodeError):
+            safe = str(message).encode("ascii", errors="backslashreplace").decode("ascii")
+        try:
+            print(safe, flush=True)
+        except UnicodeEncodeError:
+            print(str(message).encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
+
+
+def _normalize_game_name(text: str) -> str:
+    """Normaliza nomes de jogos para busca (sem marca registrada/acento/pontuação)."""
+    value = _TRADEMARK_RE.sub(" ", str(text or "").casefold())
+    value = unicodedata.normalize("NFKD", value)
+    value = "".join(ch for ch in value if unicodedata.category(ch) != "Mn")
+    value = re.sub(r"[^\w\s]", " ", value, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", value).strip()
+
 
 @dataclass(frozen=True)
 class GameEntry:
@@ -80,6 +116,7 @@ class GameEntry:
     launch_target: str = ""           # URL scheme, comando ou caminho do executável
     launch_args: tuple[str, ...] = ()
     app_id: str = ""
+    aliases: tuple[str, ...] = ()     # nomes alternativos para a busca (ex.: codinomes)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +126,7 @@ class GameEntry:
             "launch_target": self.launch_target,
             "launch_args": list(self.launch_args),
             "app_id": self.app_id,
+            "aliases": list(self.aliases),
         }
 
 
@@ -315,13 +353,22 @@ def discover_steam_games() -> list[GameEntry]:
     return games
 
 # --------------------------------------------------------------------------- #
-# Epic Games Launcher (Windows)
+# Epic Games Launcher (Windows) -- descoberta multi-fonte
 # --------------------------------------------------------------------------- #
-# AppName internos da Epic que não são o nome exibido / da pasta de instalação.
+# Nome interno (``AppName``) da Epic -> nome exibido legível. A Epic usa
+# codinomes opacos para muitos jogos, então este mapa cobre os mais comuns.
 _EPIC_APPNAME_ALIASES: dict[str, str] = {
     "sugar": "Rocket League",
     "fortnite": "Fortnite",
+    "heather": "Fall Guys",
+    "catnip": "Borderlands 3",
+    "egret": "Among Us",
+    "ginger": "Dead by Daylight",
+    "peacock": "Genshin Impact",
+    "9d2d0eb64d5c44529cece33fe2a46482": "Grand Theft Auto V",
 }
+
+_EPIC_URI_MARKER = "com.epicgames.launcher://apps/"
 
 
 def _epic_registry_manifest_dirs() -> list[Path]:
@@ -329,13 +376,17 @@ def _epic_registry_manifest_dirs() -> list[Path]:
     if sys.platform != "win32":
         return []
     dirs: list[Path] = []
-    for subkey in (
-        r"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher",
-        r"SOFTWARE\Epic Games\EpicGamesLauncher",
-    ):
-        app_data_path = _windows_registry_value("HKLM", subkey, "AppDataPath")
-        if app_data_path:
+    for hive_name in ("HKLM", "HKCU"):
+        for subkey in (
+            r"SOFTWARE\WOW6432Node\Epic Games\EpicGamesLauncher",
+            r"SOFTWARE\Epic Games\EpicGamesLauncher",
+        ):
+            app_data_path = _windows_registry_value(hive_name, subkey, "AppDataPath")
+            if not app_data_path:
+                continue
             base = Path(app_data_path)
+            # ``AppDataPath`` normalmente termina em ``...\Data``; adicionamos
+            # também a própria pasta caso já termine em ``Manifests``.
             dirs.append(base / "Manifests")
             dirs.append(base)
     return dirs
@@ -357,6 +408,32 @@ def _epic_launcher_installed_path() -> Path:
     return Path(program_data) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
 
 
+def _epic_shortcut_dirs() -> list[Path]:
+    """Pastas comuns do Windows (Desktop / Menu Iniciar) com atalhos ``.url``."""
+    dirs: list[Path] = []
+    home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
+    if home:
+        dirs.append(Path(home) / "Desktop")
+        dirs.append(Path(home) / "OneDrive" / "Desktop")
+    one_drive = (
+        os.environ.get("OneDrive")
+        or os.environ.get("OneDriveConsumer")
+        or os.environ.get("OneDriveCommercial")
+        or ""
+    )
+    if one_drive:
+        dirs.append(Path(one_drive) / "Desktop")
+    public = os.environ.get("PUBLIC")
+    if public:
+        dirs.append(Path(public) / "Desktop")
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        dirs.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    dirs.append(Path(program_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    return _dedupe_paths(dirs)
+
+
 def _read_text_utf8sig(path: Path) -> str:
     """Lê um arquivo tolerando o BOM UTF-8 do Windows (``utf-8-sig``)."""
     raw = path.read_bytes()
@@ -366,32 +443,136 @@ def _read_text_utf8sig(path: Path) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
-def _epic_launch_target(app_name: str, namespace: str, item_id: str) -> str:
+def _read_url_shortcut(path: Path) -> str:
+    """Extrai a ``URL=`` de um atalho ``.url`` (INI), com fallback linha a linha."""
+    try:
+        text = _read_text_utf8sig(path)
+    except OSError:
+        return ""
+    try:
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.read_string(text)
+        for section in parser.sections():
+            if parser.has_option(section, "URL"):
+                return parser.get(section, "URL").strip()
+    except configparser.Error:
+        pass
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.casefold().startswith("url="):
+            return stripped[4:].strip()
+    return ""
+
+
+def _epic_app_name_from_uri(uri: str) -> str:
+    """Extrai o ``AppName`` de uma URI ``com.epicgames.launcher://apps/...``."""
+    index = (uri or "").casefold().find(_EPIC_URI_MARKER)
+    if index == -1:
+        return ""
+    rest = uri[index + len(_EPIC_URI_MARKER):]
+    rest = rest.split("?", 1)[0].split("#", 1)[0]
+    parts = [part for part in unquote(rest).split(":") if part]
+    if not parts:
+        return ""
+    # ``namespace:item:app`` -> app; ``app`` -> app.
+    return parts[-1].strip() if len(parts) >= 3 else parts[0].strip()
+
+
+def _epic_launch_target(app_name: str, namespace: str = "", item_id: str = "") -> str:
     """Monta a URI oficial da Epic (completa quando há namespace/item; senão simples)."""
-    if namespace and item_id:
+    app_name = str(app_name or "").strip()
+    namespace = str(namespace or "").strip()
+    item_id = str(item_id or "").strip()
+    if namespace and item_id and app_name:
         return (
-            "com.epicgames.launcher://apps/"
-            f"{quote(namespace, safe='')}%3A{quote(item_id, safe='')}%3A"
-            f"{quote(app_name, safe='')}?action=launch&silent=true"
+            f"{_EPIC_URI_MARKER}"
+            f"{quote(namespace, safe='')}%3A{quote(item_id, safe='')}%3A{quote(app_name, safe='')}"
+            "?action=launch&silent=true"
         )
-    return (
-        f"com.epicgames.launcher://apps/{quote(app_name, safe='')}"
-        "?action=launch&silent=true"
-    )
+    return f"{_EPIC_URI_MARKER}{quote(app_name, safe='')}?action=launch&silent=true"
+
+
+def _epic_name_from_install_location(install_location: str) -> str:
+    """Humaniza a pasta final de ``InstallLocation`` (ex.: ``Fall_Guys``, ``AlanWake2``)."""
+    if not install_location:
+        return ""
+    try:
+        folder = PureWindowsPath(install_location).name
+    except Exception:
+        folder = ""
+    folder = folder.strip()
+    if not folder:
+        return ""
+    value = folder.replace("_", " ").replace("-", " ")
+    value = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", value)  # CamelCase -> palavras
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _epic_display_name(app_name: str, install_location: str = "") -> str:
+    """Nome legível para entradas sem ``DisplayName`` (alias -> pasta -> AppName)."""
+    alias = _EPIC_APPNAME_ALIASES.get(str(app_name or "").casefold())
+    if alias:
+        return alias
+    human = _epic_name_from_install_location(install_location)
+    if human:
+        return human
+    return str(app_name or "").strip()
+
+
+def _epic_name_candidates(app_name: str, display_name: str, install_location: str) -> tuple[str, ...]:
+    """Todos os nomes alternativos úteis para a busca de um mesmo jogo Epic."""
+    candidates: list[str] = []
+    if display_name:
+        candidates.append(display_name)
+    alias = _EPIC_APPNAME_ALIASES.get(str(app_name or "").casefold())
+    if alias:
+        candidates.append(alias)
+    human = _epic_name_from_install_location(install_location)
+    if human:
+        candidates.append(human)
+    if app_name:
+        candidates.append(app_name)
+    return tuple(candidates)
+
+
+def _epic_name_aliases(candidates: Iterable[str], primary: str) -> tuple[str, ...]:
+    """Remove o nome primário e duplicatas normalizadas da lista de candidatos."""
+    primary_key = _normalize_game_name(primary)
+    result: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        key = _normalize_game_name(text)
+        if not text or not key or key == primary_key or key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return tuple(result)
+
+
+def _epic_is_game(data: dict[str, Any]) -> bool:
+    """Filtra entradas de engine/plugin/addon sem categoria de jogo."""
+    categories = data.get("AppCategories")
+    if categories is None:
+        return True
+    if isinstance(categories, str):
+        items = [categories]
+    elif isinstance(categories, (list, tuple)):
+        items = [str(item) for item in categories]
+    else:
+        return True
+    lowered = {item.strip().casefold() for item in items if item.strip()}
+    if not lowered:
+        return True
+    if lowered & {"games", "game", "applications", "application"}:
+        return True
+    # Apenas engines/plugins/addons -> não é um jogo jogável.
+    return not lowered <= {"engines", "engine", "plugins", "plugin", "addons", "addon"}
 
 
 def _epic_entry_from_data(data: Any) -> GameEntry | None:
     """Converte o conteúdo de um ``*.item`` em :class:`GameEntry` (ou ``None``)."""
     if not isinstance(data, dict):
-        return None
-    app_name = str(data.get("AppName") or "").strip()
-    display_name = str(data.get("DisplayName") or "").strip()
-    if not app_name or not display_name:
-        return None
-    main_app = str(data.get("MainGameAppName") or "").strip()
-    if main_app and main_app != app_name:
-        # Entrada de DLC/conteúdo extra: não é o jogo base. Quando
-        # ``MainGameAppName`` está ausente/vazio, a entrada é tratada como jogo.
         return None
     if data.get("bIsIncompleteInstall"):
         launch_executable = str(data.get("LaunchExecutable") or "").strip()
@@ -400,85 +581,226 @@ def _epic_entry_from_data(data: Any) -> GameEntry | None:
         # Instalação apenas com patch pendente na fila continua descoberível.
         if not launch_executable and not installed_on_disk:
             return None
+    app_name = str(data.get("AppName") or "").strip()
+    display_name = str(data.get("DisplayName") or "").strip()
+    main_app = str(data.get("MainGameAppName") or "").strip()
+    if main_app and main_app != app_name:
+        # DLC/conteúdo extra do jogo base. ``MainGameAppName`` ausente/vazio é jogo.
+        return None
+    if not _epic_is_game(data):
+        return None
+    effective_app_name = app_name or main_app
+    if not effective_app_name:
+        return None
+    install_location = str(data.get("InstallLocation") or "").strip()
+    name = display_name or _epic_display_name(effective_app_name, install_location)
+    if not name:
+        return None
     namespace = str(data.get("CatalogNamespace") or data.get("NamespaceId") or "").strip()
     item_id = str(data.get("CatalogItemId") or data.get("ItemId") or "").strip()
+    aliases = _epic_name_aliases(
+        _epic_name_candidates(effective_app_name, display_name, install_location), name
+    )
     return GameEntry(
-        name=display_name,
+        name=name,
         store="epic",
         launch_kind="url",
-        launch_target=_epic_launch_target(app_name, namespace, item_id),
-        app_id=app_name,
+        launch_target=_epic_launch_target(effective_app_name, namespace, item_id),
+        app_id=effective_app_name,
+        aliases=aliases,
     )
 
 
 def _epic_entries_from_launcher_installed(data: Any) -> list[GameEntry]:
-    """Converte ``LauncherInstalled.dat`` (``InstallationList``) em entradas de jogo."""
+    """Converte ``LauncherInstalled.dat`` em jogos (schema real ``InstallationList``)."""
     entries: list[GameEntry] = []
     if not isinstance(data, dict):
         return entries
-    installs = data.get("InstallationList")
-    if not isinstance(installs, list):
-        return entries
-    for info in installs:
-        if not isinstance(info, dict):
+    records: list[dict[str, Any]] = []
+    installation_list = data.get("InstallationList")
+    if isinstance(installation_list, list):
+        records.extend(item for item in installation_list if isinstance(item, dict))
+    else:
+        # Defensivo: formato dict plano ``{"<chave>": {...}}``.
+        for key, value in data.items():
+            if isinstance(value, dict):
+                record = dict(value)
+                record.setdefault("AppName", key)
+                records.append(record)
+    seen: set[str] = set()
+    for record in records:
+        app_name = str(record.get("AppName") or "").strip()
+        install_location = str(record.get("InstallLocation") or "").strip()
+        if not app_name and not install_location:
             continue
-        app_name = str(info.get("AppName") or "").strip()
-        if not app_name:
+        name = _epic_display_name(app_name, install_location)
+        if not name:
             continue
-        install_location = str(info.get("InstallLocation") or "").strip()
-        display_name = _EPIC_APPNAME_ALIASES.get(app_name.casefold())
-        if not display_name:
-            display_name = Path(install_location).name if install_location else app_name
-        namespace = str(info.get("CatalogNamespace") or info.get("NamespaceId") or "").strip()
-        item_id = str(info.get("CatalogItemId") or info.get("ItemId") or "").strip()
+        dedup_key = (app_name or name).casefold()
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        namespace = str(record.get("CatalogNamespace") or record.get("NamespaceId") or "").strip()
+        item_id = str(record.get("CatalogItemId") or record.get("ItemId") or "").strip()
+        aliases = _epic_name_aliases(_epic_name_candidates(app_name, "", install_location), name)
         entries.append(
             GameEntry(
-                name=display_name or app_name,
+                name=name,
                 store="epic",
                 launch_kind="url",
-                launch_target=_epic_launch_target(app_name, namespace, item_id),
-                app_id=app_name,
+                launch_target=_epic_launch_target(app_name or name, namespace, item_id),
+                app_id=app_name or name,
+                aliases=aliases,
             )
         )
     return entries
 
 
-def discover_epic_games() -> list[GameEntry]:
-    games: list[GameEntry] = []
-    seen: set[str] = set()
+def _epic_entries_from_items() -> list[GameEntry]:
+    """Fonte 1: manifestos ``*.item`` (ProgramData + Registro)."""
+    entries: list[GameEntry] = []
     for directory in _epic_manifests_dirs():
         if not directory.is_dir():
             continue
         try:
             items = sorted(directory.glob("*.item"))
-        except OSError:
+        except OSError as exc:
+            _safe_log(f"[GameLauncher] Epic: falha ao listar '{directory}': {exc}")
             continue
         for item in items:
             try:
-                data = json.loads(_read_text_utf8sig(item))
-            except OSError:
+                text = _read_text_utf8sig(item)
+            except OSError as exc:
+                _safe_log(f"[GameLauncher] Epic: {item.name} ignorado (leitura): {exc}")
                 continue
+            try:
+                data = json.loads(text)
             except ValueError as exc:
-                # Só manifestos realmente corrompidos geram ruído de diagnóstico.
-                print(f"[GameLauncher] Manifesto Epic inválido ({item.name}): {exc}", flush=True)
+                # Manifesto corrompido não derruba a descoberta dos demais.
+                _safe_log(f"[GameLauncher] Epic: {item.name} ignorado (JSON inválido): {exc}")
                 continue
             entry = _epic_entry_from_data(data)
-            if entry and entry.app_id not in seen:
-                seen.add(entry.app_id)
-                games.append(entry)
-    # Complemento: jogos instalados que não apareceram nos ``*.item`` (ex.: Rocket
-    # League como "Sugar"), lidos de ``LauncherInstalled.dat``.
-    installed_dat = _epic_launcher_installed_path()
-    if installed_dat.is_file():
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
+def _epic_entries_from_installed_dat() -> list[GameEntry]:
+    """Fonte 2: ``LauncherInstalled.dat`` (jogos sem ``DisplayName``)."""
+    path = _epic_launcher_installed_path()
+    if not path.is_file():
+        return []
+    try:
+        text = _read_text_utf8sig(path)
+    except OSError as exc:
+        _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat ilegível: {exc}")
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat JSON inválido: {exc}")
+        return []
+    return _epic_entries_from_launcher_installed(data)
+
+
+def _epic_entries_from_shortcuts() -> list[GameEntry]:
+    """Fonte 3: atalhos ``.url`` (Desktop / Menu Iniciar) com URI da Epic."""
+    entries: list[GameEntry] = []
+    seen: set[str] = set()
+    for directory in _epic_shortcut_dirs():
+        if not directory.is_dir():
+            continue
         try:
-            data = json.loads(_read_text_utf8sig(installed_dat))
-        except (OSError, ValueError) as exc:
-            print(f"[GameLauncher] LauncherInstalled.dat inválido: {exc}", flush=True)
-            data = {}
-        for entry in _epic_entries_from_launcher_installed(data):
-            if entry.app_id not in seen:
-                seen.add(entry.app_id)
-                games.append(entry)
+            shortcuts = sorted(directory.rglob("*.url"))
+        except OSError:
+            continue
+        for shortcut in shortcuts:
+            uri = _read_url_shortcut(shortcut)
+            if not uri or _EPIC_URI_MARKER not in uri.casefold():
+                continue
+            app_name = _epic_app_name_from_uri(uri)
+            name = shortcut.stem.strip()
+            if not name and not app_name:
+                continue
+            dedup_key = (app_name or name).casefold()
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            aliases = _epic_name_aliases((app_name,), name or app_name)
+            entries.append(
+                GameEntry(
+                    name=name or app_name,
+                    store="epic",
+                    launch_kind="url",
+                    launch_target=uri,
+                    app_id=app_name or name,
+                    aliases=aliases,
+                )
+            )
+    return entries
+
+
+def _epic_dedup_key(entry: GameEntry) -> str:
+    """Chave de deduplicação de um jogo Epic (AppName normalizado; senão nome)."""
+    return _normalize_game_name(entry.app_id) or _normalize_game_name(entry.name)
+
+
+def _merge_epic_entries(existing: GameEntry, new: GameEntry) -> GameEntry:
+    """Mescla duas entradas do mesmo jogo preservando nomes e a URI mais completa."""
+    name = existing.name or new.name
+    aliases = _epic_name_aliases(
+        (*existing.aliases, existing.name, *new.aliases, new.name), name
+    )
+    target = existing.launch_target
+    if ("%3A" not in target) and ("%3A" in new.launch_target):
+        target = new.launch_target
+    elif not target:
+        target = new.launch_target
+    return GameEntry(
+        name=name,
+        store="epic",
+        launch_kind="url",
+        launch_target=target,
+        app_id=existing.app_id or new.app_id,
+        aliases=aliases,
+    )
+
+
+def discover_epic_games() -> list[GameEntry]:
+    """Indexa jogos da Epic combinando ``.item``, ``LauncherInstalled.dat`` e ``.url``.
+
+    Cada fonte é isolada: uma falha (arquivo corrompido, disco ausente) não
+    interrompe as demais. As entradas são deduplicadas pelo ``AppName`` e os
+    nomes alternativos são preservados para a busca. Prefere-se a URI completa
+    (``namespace%3Aitem%3Aapp``) quando disponível.
+    """
+    item_entries = _epic_entries_from_items()
+    url_entries = _epic_entries_from_shortcuts()
+    dat_entries = _epic_entries_from_installed_dat()
+
+    games: list[GameEntry] = []
+    index: dict[str, int] = {}
+
+    def _add(entry: GameEntry) -> None:
+        key = _epic_dedup_key(entry)
+        if key in index:
+            position = index[key]
+            games[position] = _merge_epic_entries(games[position], entry)
+        else:
+            index[key] = len(games)
+            games.append(entry)
+
+    for entry in item_entries:
+        _add(entry)
+    for entry in url_entries:
+        _add(entry)
+    for entry in dat_entries:
+        _add(entry)
+
+    _safe_log(
+        f"[GameLauncher] Epic: {len(games)} jogos indexados "
+        f"(item={len(item_entries)}, dat={len(dat_entries)}, url={len(url_entries)})"
+    )
     return games
 
 
@@ -721,10 +1043,7 @@ def discover_riot_games() -> list[GameEntry]:
         return []
     installed = _riot_installed_products(_riot_installs_data())
     if installed:
-        print(
-            f"[GameLauncher] Riot: produtos instalados confirmados: {sorted(installed)}",
-            flush=True,
-        )
+        _safe_log(f"[GameLauncher] Riot: produtos instalados confirmados: {sorted(installed)}")
     return _riot_entries_from_exe(exe)
 
 # --------------------------------------------------------------------------- #
@@ -921,7 +1240,27 @@ def _score(query: str, name: str) -> float:
         # Prefere o nome mais próximo do tamanho da consulta entre os que contêm.
         penalty = max(0, len(name) - len(query)) * 0.002
         return max(0.0, 0.94 - penalty)
-    return SequenceMatcher(None, query, name).ratio()
+    base = SequenceMatcher(None, query, name).ratio()
+    # Comparação compacta (sem espaços): "rocket league" ~ "rocketleague",
+    # "gta v" ~ "gtav". Cobre codinomes e pastas de instalação sem separadores.
+    compact_query = query.replace(" ", "")
+    compact_name = name.replace(" ", "")
+    if compact_query and compact_name:
+        if compact_query == compact_name:
+            base = max(base, 0.95)
+        elif compact_name.startswith(compact_query) or compact_query in compact_name:
+            base = max(base, 0.90)
+        else:
+            base = max(base, SequenceMatcher(None, compact_query, compact_name).ratio())
+    return base
+
+
+def _entry_score(query: str, entry: GameEntry) -> float:
+    """Melhor similaridade entre a consulta e o nome/aliases de um jogo."""
+    best = _score(query, _normalize_game_name(entry.name))
+    for alias in entry.aliases:
+        best = max(best, _score(query, _normalize_game_name(alias)))
+    return best
 
 
 def _search_entries(
@@ -931,11 +1270,11 @@ def _search_entries(
     limit: int = 8,
 ) -> list[GameEntry]:
     """Filtra por loja e devolve os jogos acima do limiar, do mais para o menos similar."""
-    normalized = normalize_words(expand_game_alias(query))
+    normalized = _normalize_game_name(expand_game_alias(query))
     if not normalized:
         return []
     pool = [entry for entry in games if store is None or entry.store == store]
-    scored = [(_score(normalized, normalize_words(entry.name)), entry) for entry in pool]
+    scored = [(_entry_score(normalized, entry), entry) for entry in pool]
     matches = [pair for pair in scored if pair[0] >= MATCH_THRESHOLD]
     matches.sort(key=lambda pair: pair[0], reverse=True)
     return [entry for _, entry in matches[:limit]]
@@ -955,8 +1294,8 @@ def _best_match(
     matches = _search_entries(query, games, store)
     if not matches:
         return None, []
-    normalized = normalize_words(expand_game_alias(query))
-    scored = [(_score(normalized, normalize_words(entry.name)), entry) for entry in matches]
+    normalized = _normalize_game_name(expand_game_alias(query))
+    scored = [(_entry_score(normalized, entry), entry) for entry in matches]
     scored.sort(key=lambda pair: pair[0], reverse=True)
     best_score = scored[0][0]
     close = [entry for score, entry in scored if best_score - score <= AMBIGUITY_MARGIN]
@@ -997,7 +1336,7 @@ def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
         return _open_url(target)
     argv = [target, *args]
     # Log do comando exato disparado (sem segredos) para diagnóstico no log.
-    print(f"[GameLauncher] Executando: {' '.join(argv)}", flush=True)
+    _safe_log(f"[GameLauncher] Executando: {' '.join(argv)}")
     kwargs: dict[str, Any] = {"close_fds": True}
     if sys.platform.startswith("linux"):
         kwargs["start_new_session"] = True
@@ -1013,13 +1352,16 @@ def _run_command(target: str, args: tuple[str, ...] = ()) -> bool:
         subprocess.Popen(argv, **kwargs)
         return True
     except (OSError, ValueError) as exc:
-        print(f"[GameLauncher] Falha ao executar {argv[0]!r}: {exc}", flush=True)
+        _safe_log(f"[GameLauncher] Falha ao executar {argv[0]!r}: {exc}")
         return False
 
 
 def launch_game(entry: GameEntry) -> bool:
     """Abre um :class:`GameEntry` pela forma correta (URL scheme ou comando)."""
     if entry.launch_kind == "url":
+        if _EPIC_URI_MARKER in entry.launch_target:
+            # Só a URI completa (com ``&silent=true``) abre direto sem diálogo.
+            _safe_log(f"[GameLauncher] Executando Epic URI: {entry.launch_target}")
         return _open_url(entry.launch_target)
     return _run_command(entry.launch_target, entry.launch_args)
 
@@ -1065,6 +1407,10 @@ def launch_game_by_name(
         return False, f"Não foi possível abrir '{query}'."
 
     best, alternatives = find_best_game(query, store)
+    if best is None and not alternatives:
+        # 1 tentativa automática de re-scan antes de reportar "não encontrado"
+        # (instalação nova ou índice em cache desatualizado).
+        best, alternatives = _best_match(query, get_games(force_refresh=True), store)
     if best is not None:
         if launch_game(best):
             if best.store:
