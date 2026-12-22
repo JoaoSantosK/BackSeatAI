@@ -59,6 +59,7 @@ class TrayManager(QObject):
     quit_requested = Signal()
     stealth_toggled = Signal(bool)
     mute_requested = Signal()
+    update_requested = Signal()
 
     def __init__(self, config_manager, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -70,6 +71,7 @@ class TrayManager(QObject):
         self.act_stealth = None  # type: ignore[assignment]
         self.act_settings = None  # type: ignore[assignment]
         self.act_quit = None  # type: ignore[assignment]
+        self.act_update = None  # type: ignore[assignment]
         self._create_tray()
 
     def _create_tray(self) -> None:
@@ -94,6 +96,11 @@ class TrayManager(QObject):
         self.act_settings.triggered.connect(
             lambda checked=False: self.settings_requested.emit()
         )
+        self.act_update = self.menu.addAction("Verificar atualizações")
+        self.act_update.triggered.connect(
+            lambda checked=False: self.update_requested.emit()
+        )
+        self.menu.addSeparator()
         self.act_quit = self.menu.addAction(f"Sair do {name}")
         self.act_quit.triggered.connect(self.quit_requested.emit)
 
@@ -121,6 +128,15 @@ class TrayManager(QObject):
         if self.act_mute is not None:
             self.act_mute.setText("Desmutar microfone" if muted else "Mutar microfone")
             self.act_mute.setIconText("🔇" if muted else "🎙")
+
+    def set_update_available(self, version: Optional[str]) -> None:
+        """Renomeia a ação de atualização quando há uma versão pendente."""
+        if self.act_update is None:
+            return
+        if version:
+            self.act_update.setText(f"Atualizar para v{version}")
+        else:
+            self.act_update.setText("Verificar atualizações")
 
     # ------------------------------------------------------------------ #
     # Aplicacao de configuracoes em tempo real

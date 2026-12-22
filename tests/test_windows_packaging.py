@@ -322,6 +322,10 @@ class PackagingArtifactsTests(unittest.TestCase):
         self.assertNotIn("72D9F0B4E612}}", content)
         self.assertNotIn("{pf32}", content)
         self.assertNotIn("HKLM", content)
+        # Reabertura automática após atualização silenciosa (auto-updater).
+        self.assertIn("skipifnotsilent", content)
+        self.assertIn("skipifsilent", content)
+        self.assertIn("CloseApplicationsFilter", content)
 
     def test_workflow(self):
         content = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(encoding="utf-8")
@@ -335,6 +339,9 @@ class PackagingArtifactsTests(unittest.TestCase):
             "upload-artifact",
             "action-gh-release",
             "startsWith(github.ref, 'refs/tags/v')",
+            "PYTHONUTF8",
+            "scripts/sync_version.py",
+            "SHA256SUMS.txt",
         ):
             self.assertIn(token, content)
 

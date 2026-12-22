@@ -75,6 +75,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "always_on_top": True,
     "stealth_mode": False,
     "autostart": False,
+    "auto_check_updates": True,
+    "skipped_update_version": None,
     "manual_listen_hotkey": "<ctrl>+<space>",
     "follow_up_enabled": False,
     "follow_up_seconds": 6,

@@ -69,13 +69,22 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = "1.0.0"
+          $version = ""
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
             $version = "${{ github.ref }}".Substring("refs/tags/v".Length)
           } elseif ("${{ github.event.inputs.version }}" -ne "") {
             $version = "${{ github.event.inputs.version }}"
           }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = (python scripts/sync_version.py --print).Trim()
+          }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Sync version into sources
+        # Embuta a versão resolvida em core/version.py e version_info.txt ANTES do
+        # PyInstaller/Inno Setup: uma tag v1.0.1 criada direto no GitHub sempre
+        # produz BackSeatAI-Setup.exe com 1.0.1, impossibilitando loop de update.
+        run: python scripts/sync_version.py --version "${{ steps.version.outputs.version }}"
 
       - name: Ensure Inno Setup is available
         shell: pwsh
@@ -95,16 +104,28 @@ jobs:
           }
           & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "packaging\windows\BackSeatAI.iss"
 
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $installer = "dist/installer/BackSeatAI-Setup.exe"
+          if (-not (Test-Path $installer)) { throw "$installer não encontrado." }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "dist/installer/SHA256SUMS.txt" -Value "$hash  BackSeatAI-Setup.exe" -Encoding ascii
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: backseatai-windows-installer
-          path: dist/installer/BackSeatAI-Setup.exe
+          path: |
+            dist/installer/BackSeatAI-Setup.exe
+            dist/installer/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/installer/BackSeatAI-Setup.exe
+          files: |
+            dist/installer/BackSeatAI-Setup.exe
+            dist/installer/SHA256SUMS.txt
           generate_release_notes: true

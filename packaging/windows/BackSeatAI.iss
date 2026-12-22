@@ -30,6 +30,9 @@ Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+; Fecha apenas processos do app (o instalador nunca deve tocar em outros .exe/.dll
+; do sistema). O filtro restringe o encerramento automático aos binários do app.
+CloseApplicationsFilter=*.exe,*.dll
 
 [Languages]
 Name: "portuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -50,4 +53,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "BackSeatAI"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
+; Instalação interativa: oferece abrir o app na tela final (pulado em modo silencioso).
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,BackSeatAI}"; Flags: nowait postinstall skipifsilent
+; Atualização silenciosa (auto-updater): reabre o app SOMENTE no modo silencioso,
+; garantindo que o BackSeatAI volte automaticamente após ``/SILENT``.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
