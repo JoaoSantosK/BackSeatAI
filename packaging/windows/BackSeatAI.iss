@@ -12,7 +12,7 @@
 
 [Setup]
 ; O GUID entre chaves; o "{{" escapa a chave de abertura no Inno Setup.
-AppId={{9F4C2E7B-6D1A-4E8B-A3C5-72D9F0B4E612}}
+AppId={{9F4C2E7B-6D1A-4E8B-A3C5-72D9F0B4E612}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}

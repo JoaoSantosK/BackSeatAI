@@ -308,7 +308,7 @@ class PackagingArtifactsTests(unittest.TestCase):
             "PrivilegesRequired=lowest",
             "DefaultDirName={localappdata}\\Programs\\BackSeatAI",
             "OutputBaseFilename=BackSeatAI-Setup",
-            "AppId={{9F4C2E7B",
+            "AppId={{9F4C2E7B-6D1A-4E8B-A3C5-72D9F0B4E612}",
             "AppUserModelID",
             "[Icons]",
             "[Registry]",
@@ -317,6 +317,9 @@ class PackagingArtifactsTests(unittest.TestCase):
             "autostart",
         ):
             self.assertIn(token, content)
+        # Só a chave de abertura é duplicada no Inno Setup; o ``}}`` final geraria
+        # uma chave extra no AppId literal.
+        self.assertNotIn("72D9F0B4E612}}", content)
         self.assertNotIn("{pf32}", content)
         self.assertNotIn("HKLM", content)
 
@@ -325,6 +328,7 @@ class PackagingArtifactsTests(unittest.TestCase):
         for token in (
             "windows-latest",
             "python-version",
+            "pull_request",
             "fetch_models.py",
             "--require-models",
             "ISCC.exe",
