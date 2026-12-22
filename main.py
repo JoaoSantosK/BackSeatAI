@@ -24,6 +24,12 @@ from skills.fast_router import FastCommandRouter
 from ui.sidebar import SidebarWindow
 from ui.tray import TrayManager
 from ui.settings_dialog import SettingsDialog
+from ui.update_dialog import UpdateDialog
+from core.updater import (
+    UpdateManager,
+    cleanup_old_installers,
+    launch_silent_installer,
+)
 
 
 # Cooldown curto (ms) após o término do TTS antes de reabrir o microfone no
@@ -97,6 +103,14 @@ class BackseatController(QObject):
         self._last_command_text = ""
         self._last_command_typed = False
         self._shutdown_started = False
+        self._update_dialog = None  # referencia forte para o UpdateDialog
+
+        # --- Auto-update (limpeza de temporarios + motor de atualizacao) ---
+        threading.Thread(
+            target=cleanup_old_installers, daemon=True, name="BackseatUpdateCleanup"
+        ).start()
+        self.updater = UpdateManager(self.config, parent=self)
+        self._connect_update_signals()
 
         # Timer de follow-up
         self._follow_up_timer = QTimer()
@@ -120,6 +134,9 @@ class BackseatController(QObject):
         self.sidebar.set_muted(self.audio.is_muted)
         self.tray.set_muted(self.audio.is_muted)
 
+        # Checagem automática assíncrona no boot (não bloqueia a inicialização).
+        QTimer.singleShot(5000, lambda: self.updater.check_for_updates(manual=False))
+
     # ------------------------------------------------------------------ #
     # Sinais
     # ------------------------------------------------------------------ #
@@ -140,6 +157,7 @@ class BackseatController(QObject):
         self.tray.quit_requested.connect(self.shutdown)
         self.tray.stealth_toggled.connect(self._on_stealth_tray)
         self.tray.mute_requested.connect(self.audio.toggle_mute)
+        self.tray.update_requested.connect(self._request_update_check)
 
         # Sinais da sidebar — interatividade completa
         self.sidebar.settings_clicked.connect(self._on_sidebar_settings)
@@ -225,6 +243,10 @@ class BackseatController(QObject):
             # Pausa/retoma o listener global enquanto o usuario grava o atalho.
             dlg.hotkey_recording_started.connect(self._pause_hotkeys)
             dlg.hotkey_recording_finished.connect(self._resume_hotkeys)
+            # Botao "Verificar atualizacoes agora" na aba Geral.
+            dlg.check_updates_requested.connect(
+                lambda: self._request_update_check(manual=True)
+            )
             # Conecta accepted para aplicar as alteracoes apos salvar
             dlg.accepted.connect(self.apply_settings)
             self._settings_dialog = dlg  # referencia forte para nao ser coletado pelo GC
@@ -565,12 +587,148 @@ class BackseatController(QObject):
         )
 
     # ------------------------------------------------------------------ #
+    # Auto-update
+    # ------------------------------------------------------------------ #
+    def _connect_update_signals(self) -> None:
+        self.updater.update_available.connect(self._on_update_available)
+        self.updater.up_to_date.connect(self._on_up_to_date)
+        self.updater.check_failed.connect(self._on_check_failed)
+
+    def _request_update_check(self, manual: bool = True) -> None:
+        self.updater.check_for_updates(manual=manual)
+
+    def _log(self, message: str) -> None:
+        print(f"[BackseatAI] {message}", flush=True)
+
+    def _on_update_available(self, release, manual: bool) -> None:
+        try:
+            self.tray.set_update_available(release.version)
+        except Exception:
+            pass
+        if manual:
+            self._set_settings_update_status(f"Nova versão disponível: v{release.version}")
+        self._log(f"Atualização disponível: v{release.version}")
+        self._open_update_dialog(release)
+
+    def _on_up_to_date(self, current_version: str, manual: bool) -> None:
+        # Check automatico: silencioso (apenas log). Manual: feedback na UI.
+        self._log(f"Versão atual (v{current_version}) é a mais recente.")
+        if manual:
+            self._set_settings_update_status(
+                f"Você já está na versão mais recente (v{current_version})."
+            )
+            self.notify_tray.emit(
+                "BackseatAI", f"Você já está na versão mais recente (v{current_version})."
+            )
+
+    def _on_check_failed(self, message: str, manual: bool) -> None:
+        # Check automatico: apenas log (sem popup de erro / spam na bandeja).
+        self._log(f"Verificação de atualizações: {message}")
+        if manual:
+            self._set_settings_update_status(message)
+            self.notify_tray.emit("BackseatAI", f"Atualizações: {message}")
+
+    def _set_settings_update_status(self, text: str) -> None:
+        dlg = self._settings_dialog
+        if dlg is not None and hasattr(dlg, "set_update_status"):
+            try:
+                dlg.set_update_status(text)
+            except Exception:
+                pass
+
+    def _open_update_dialog(self, release) -> None:
+        # Se o dialogo ja estiver aberto, apenas o traz para frente.
+        if self._update_dialog is not None:
+            try:
+                self._update_dialog.show()
+                self._update_dialog.raise_()
+                self._update_dialog.activateWindow()
+                return
+            except Exception:
+                self._update_dialog = None
+
+        dlg = UpdateDialog(release, self.updater.current_version, parent=None)
+        dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
+        dlg.download_requested.connect(lambda: self.updater.download(release))
+        dlg.cancel_requested.connect(self.updater.cancel_download)
+        dlg.skip_requested.connect(lambda: self._skip_update(release.version))
+        dlg.apply_requested.connect(self._apply_downloaded_update)
+        self.updater.download_progress.connect(dlg.set_download_progress)
+        self.updater.download_finished.connect(dlg.on_download_finished)
+        self.updater.download_failed.connect(dlg.on_download_failed)
+        self._update_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _skip_update(self, version: str) -> None:
+        self.config.set("skipped_update_version", version)
+        threading.Thread(
+            target=self.config.save, daemon=True, name="BackseatConfigSave"
+        ).start()
+        self._log(f"Atualização v{version} ignorada pelo usuário.")
+
+    def _apply_downloaded_update(self, installer_path: str) -> None:
+        """Encerra recursos sincronamente, lanca o instalador e encerra o app.
+
+        Libera microfone/threads/DLLs antes da substituição e sai limpo enquanto
+        o Inno Setup (processo desacoplado) inicia a atualização silenciosa.
+        """
+        self._log(f"Aplicando atualização a partir de {installer_path}")
+        self._shutdown_started = True
+        try:
+            self._follow_up_timer.stop()
+        except Exception:
+            pass
+        try:
+            if self._hotkeys is not None:
+                self._hotkeys.stop()
+        except Exception:
+            pass
+        try:
+            if self._hotkey_thread is not None and self._hotkey_thread.is_alive():
+                self._hotkey_thread.join(timeout=1.0)
+        except Exception:
+            pass
+        try:
+            self.timers.shutdown()
+        except Exception:
+            pass
+        try:
+            self.audio.stop()
+        except Exception:
+            pass
+        try:
+            if self.tray._tray is not None:
+                self.tray._tray.hide()
+        except Exception:
+            pass
+        try:
+            self.sidebar.close()
+        except Exception:
+            pass
+
+        try:
+            launch_silent_installer(installer_path)
+        except Exception as exc:
+            self._log(f"Falha ao lançar o instalador: {exc}")
+            return
+
+        self.app.quit()
+
+    # ------------------------------------------------------------------ #
     # Encerramento ordenado
     # ------------------------------------------------------------------ #
     def shutdown(self) -> None:
         if self._shutdown_started:
             return
         self._shutdown_started = True
+        # Cancela download ativo do updater, se houver.
+        try:
+            if getattr(self.updater, "is_downloading", False):
+                self.updater.cancel_download()
+        except Exception:
+            pass
         self._follow_up_timer.stop()
         if self.tray._tray is not None:
             self.tray._tray.hide()

@@ -45,6 +45,7 @@ from core.hotkey_utils import (
 )
 from ui.tray import load_assistant_icon
 from audio.audio_engine import VOICE_PRESETS
+from core.version import __version__ as APP_VERSION
 
 
 class HotkeyCaptureEdit(QLineEdit):
@@ -115,6 +116,7 @@ class SettingsDialog(QDialog):
     test_voice_requested = Signal(str)
     hotkey_recording_started = Signal()
     hotkey_recording_finished = Signal()
+    check_updates_requested = Signal()
 
     def __init__(self, config_manager, os_adapter, parent=None):
         super().__init__(parent)
@@ -355,6 +357,27 @@ class SettingsDialog(QDialog):
         f2.addRow(self.lbl_hotkey_warning)
 
         v.addWidget(grp2)
+
+        # --- Atualizações ---
+        grp_upd = QGroupBox("Atualizações")
+        f_upd = QFormLayout(grp_upd)
+        self._configure_form(f_upd)
+        self.lbl_version = QLabel(f"Versão atual: v{APP_VERSION}")
+        f_upd.addRow(self.lbl_version)
+        self.chk_auto_update = QCheckBox("Verificar atualizações automaticamente ao iniciar")
+        f_upd.addRow(self.chk_auto_update)
+        self.btn_check_updates = QPushButton("Verificar atualizações agora")
+        self.btn_check_updates.setCursor(Qt.PointingHandCursor)
+        self.btn_check_updates.clicked.connect(
+            lambda checked=False: self.check_updates_requested.emit()
+        )
+        f_upd.addRow(self.btn_check_updates)
+        self.lbl_update_status = QLabel("")
+        self.lbl_update_status.setWordWrap(True)
+        self.lbl_update_status.setStyleSheet("color:#A1A1AA; font-size:11px;")
+        f_upd.addRow(self.lbl_update_status)
+        v.addWidget(grp_upd)
+
         v.addStretch()
 
         self.btn_change_hotkey.clicked.connect(self._on_change_hotkey)
@@ -711,6 +734,7 @@ class SettingsDialog(QDialog):
         self.chk_noise_reduction.setChecked(bool(self.config.get("enable_noise_reduction", True)))
         self.chk_follow_up.setChecked(bool(self.config.get("follow_up_enabled", False)))
         self.spin_chime_volume.setValue(float(self.config.get("activation_chime_volume", 0.20)))
+        self.chk_auto_update.setChecked(bool(self.config.get("auto_check_updates", True)))
         self._hotkey_pending = normalize_hotkey_string(
             self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
         )
@@ -781,6 +805,7 @@ class SettingsDialog(QDialog):
         self.config.set("enable_noise_reduction", self.chk_noise_reduction.isChecked())
         self.config.set("follow_up_enabled", self.chk_follow_up.isChecked())
         self.config.set("activation_chime_volume", self.spin_chime_volume.value())
+        self.config.set("auto_check_updates", self.chk_auto_update.isChecked())
         self.config.set("manual_listen_hotkey", self._hotkey_pending)
 
         self.config.set("gemini_api_key", self.edt_gemini.text().strip())
@@ -822,6 +847,10 @@ class SettingsDialog(QDialog):
             QMessageBox.critical(self, "Falha ao salvar", f"Não foi possível salvar as configurações:\n{error}")
             return
         self.accept()
+
+    def set_update_status(self, text: str) -> None:
+        """Atualiza o label de status de atualização na aba Geral."""
+        self.lbl_update_status.setText(text or "")
 
     def reject(self) -> None:
         if self.edt_hotkey.is_recording():
