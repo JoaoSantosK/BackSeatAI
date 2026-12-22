@@ -3,10 +3,38 @@ from __future__ import annotations
 import io
 import json
 import re
+import sys
 import unicodedata
 import wave
 
 import requests
+
+
+def _safe_print(message: str) -> None:
+    """``print`` à prova de ``UnicodeEncodeError`` (ex.: Windows ``cp1252``).
+
+    No Windows o ``sys.stdout`` costuma usar ``cp1252``; ao imprimir a
+    transcrição retornada pelo STT (``repr``/``str`` de texto Árabe/Persa) o
+    ``print`` dispara
+    ``UnicodeEncodeError: 'charmap' codec can't encode characters`` e derruba o
+    fluxo de áudio. Este helper tenta o ``print`` normal e, quando o stream
+    atual não consegue representar algum codepoint, degrada a mensagem para a
+    codificação do stream com ``errors="replace"`` — nunca propagando erro de
+    encoding. Para textos de transcrição prefira ``f"{text!a}"`` (``ascii``),
+    que preserva os codepoints legíveis em ASCII puro.
+    """
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            safe = str(message).encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except (LookupError, UnicodeDecodeError):
+            safe = str(message).encode("ascii", errors="backslashreplace").decode("ascii")
+        try:
+            print(safe, flush=True)
+        except UnicodeEncodeError:
+            print(str(message).encode("ascii", errors="backslashreplace").decode("ascii"), flush=True)
 
 
 # Faixas Unicode de scripts tipicamente alucinados quando o áudio é curto:
@@ -165,35 +193,35 @@ class GroqWhisperSTT:
             try:
                 text = self._post_transcription(model, wav_bytes, default_language)
             except requests.RequestException as exc:
-                print(f"[Groq Whisper] Erro HTTP/rede ({model}): {exc}", flush=True)
+                _safe_print(f"[Groq Whisper] Erro HTTP/rede ({model}): {exc}")
                 continue
             except (ValueError, KeyError, TypeError) as exc:
-                print(f"[Groq Whisper] Resposta inválida ({model}): {exc}", flush=True)
+                _safe_print(f"[Groq Whisper] Resposta inválida ({model}): {exc}")
                 continue
             normalized = text.casefold()
             if not text or any(term in normalized for term in self._HALLUCINATIONS):
-                print(f"[Groq Whisper] Transcrição vazia/descartada: {text!r}", flush=True)
+                _safe_print(f"[Groq Whisper] Transcrição vazia/descartada: {text!a}")
                 return self._transcribe_vosk(wav_bytes) if fallback_offline else None
             if has_non_latin_script(text):
                 if auto_language:
                     # 1 retry rápido forçando PT antes de desistir do provedor.
-                    print("[STT] Groq retornou script não-latino; repetindo com language='pt'...", flush=True)
+                    _safe_print("[STT] Groq retornou script não-latino; repetindo com language='pt'...")
                     try:
                         retry = self._post_transcription(model, wav_bytes, "pt")
                     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-                        print(f"[STT] Retry PT do Groq falhou: {exc}", flush=True)
+                        _safe_print(f"[STT] Retry PT do Groq falhou: {exc}")
                         retry = ""
                     if retry and not has_non_latin_script(retry):
                         text = retry
                     else:
                         # Persistindo não-latino: cai no Vosk offline PT-BR.
-                        print(f"[STT] Alucinação não-latina persistente descartada: {text!r}", flush=True)
+                        _safe_print(f"[STT] Alucinação não-latina persistente descartada: {text!a}")
                         return self._transcribe_vosk(wav_bytes) if fallback_offline else None
                 else:
-                    print(f"[STT] Alucinação não-latina descartada: {text!r}", flush=True)
+                    _safe_print(f"[STT] Alucinação não-latina descartada: {text!a}")
                     return self._transcribe_vosk(wav_bytes) if fallback_offline else None
             cleaned = self.clean_transcript(text)
-            print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"', flush=True)
+            _safe_print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"')
             return cleaned
         return self._transcribe_vosk(wav_bytes) if fallback_offline else None
 
@@ -214,12 +242,12 @@ class GroqWhisperSTT:
             cleaned = self.clean_transcript(text)
             if not text:
                 return None
-            print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"', flush=True)
+            _safe_print(f'[STT] Bruto: "{text}" -> Normalizado: "{cleaned}"')
             if not cleaned:
-                print("[BackseatAI] Apenas wake word detectada, ignorando.", flush=True)
+                _safe_print("[BackseatAI] Apenas wake word detectada, ignorando.")
             return cleaned
         except Exception as exc:
-            print(f"[Vosk STT] Fallback offline indisponível: {exc}", flush=True)
+            _safe_print(f"[Vosk STT] Fallback offline indisponível: {exc}")
             return None
 
 
@@ -279,24 +307,24 @@ class DeepgramSTT:
         try:
             text = self._request(wav_bytes, api_key, language)
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-            print(f"[Deepgram Nova-3] Falha na transcrição: {exc}", flush=True)
+            _safe_print(f"[Deepgram Nova-3] Falha na transcrição: {exc}")
             return None
         if text and has_non_latin_script(text):
             if auto_language:
                 # 1 retry rápido forçando PT-BR antes de desistir do provedor.
-                print("[STT] Deepgram retornou script não-latino; repetindo com language='pt-BR'...", flush=True)
+                _safe_print("[STT] Deepgram retornou script não-latino; repetindo com language='pt-BR'...")
                 try:
                     retry = self._request(wav_bytes, api_key, "pt-BR")
                 except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-                    print(f"[STT] Retry PT-BR do Deepgram falhou: {exc}", flush=True)
+                    _safe_print(f"[STT] Retry PT-BR do Deepgram falhou: {exc}")
                     retry = ""
                 if retry and not has_non_latin_script(retry):
                     text = retry
                 else:
-                    print(f"[STT] Deepgram: alucinação não-latina persistente descartada: {text!r}", flush=True)
+                    _safe_print(f"[STT] Deepgram: alucinação não-latina persistente descartada: {text!a}")
                     return None
             else:
-                print(f"[STT] Deepgram: script não-latino descartado: {text!r}", flush=True)
+                _safe_print(f"[STT] Deepgram: script não-latino descartado: {text!a}")
                 return None
         return self._cleaner.clean_transcript(text) if text else None
 
@@ -334,7 +362,7 @@ class STTRouter:
             try:
                 text = client.transcribe(wav_bytes, fallback_offline=False) if name == "groq" else client.transcribe(wav_bytes)
             except Exception as exc:
-                print(f"[STT] {name} falhou; tentando próximo provedor: {exc}", flush=True)
+                _safe_print(f"[STT] {name} falhou; tentando próximo provedor: {exc}")
                 continue
             if not text or not text.strip():
                 continue
@@ -343,7 +371,7 @@ class STTRouter:
             # (árabe/persa etc.), mesmo que a checagem do provedor tenha falhado.
             if has_non_latin_script(text):
                 leaked_non_latin = True
-                print(f"[STT] {name} retornou script não-latino; descartando transcrição.", flush=True)
+                _safe_print(f"[STT] {name} retornou script não-latino; descartando transcrição.")
                 continue
             return text
         # Fallback offline (Vosk PT-BR, que só produz texto latino) apenas quando
