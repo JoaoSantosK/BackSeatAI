@@ -24,6 +24,11 @@ jobs:
   build-windows:
     name: Build BackSeatAI-Setup.exe
     runs-on: windows-latest
+    # Força o modo UTF-8 do Python em todos os steps: evita que logs com
+    # caracteres não-cp1252 (ex.: transcrições Árabe/Persa) virem "\ufffd" no
+    # console do Actions. O teste de regressão cp1252 é independente disto.
+    env:
+      PYTHONUTF8: "1"
 
     steps:
       - name: Checkout
