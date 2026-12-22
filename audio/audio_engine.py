@@ -10,6 +10,7 @@ import threading
 import tempfile
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,43 @@ from audio.wake_word_engine import WakeWordDetector
 
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512
+# --- Ajustes de latência do TTS ------------------------------------------------ #
+TTS_CACHE_MAX_ENTRIES = 64      # Cache LRU de áudio para respostas curtas.
+TTS_CACHE_MAX_TEXT = 90         # Só cacheia textos curtos (<= 90 chars).
+TTS_SHORT_TEXT_LIMIT = 120      # Textos curtos viram 1 único bloco de síntese.
+TTS_MIN_SENTENCE_CHARS = 25     # Frases menores são agrupadas (evita excesso de requests).
+_TTS_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _split_tts_sentences(text: str) -> list[str]:
+    """Divide um texto em frases naturais para sintetizar/tocar em pipeline.
+
+    - Textos curtos (``<= TTS_SHORT_TEXT_LIMIT`` chars) permanecem intactos.
+    - Textos longos são quebrados em pontuação final (``. ! ?``) ou quebras de linha.
+    - Trechos curtíssimos (< ``TTS_MIN_SENTENCE_CHARS``) são agrupados ao vizinho,
+      evitando requisições pequenas em excesso ao edge-tts.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= TTS_SHORT_TEXT_LIMIT:
+        return [text]
+    parts = [part.strip() for part in _TTS_SENTENCE_SPLIT_RE.split(text)]
+    parts = [part for part in parts if part]
+    if not parts:
+        return [text]
+    merged: list[str] = []
+    for part in parts:
+        if merged and (
+            len(part) < TTS_MIN_SENTENCE_CHARS or len(merged[-1]) < TTS_MIN_SENTENCE_CHARS
+        ):
+            merged[-1] = f"{merged[-1]} {part}".strip()
+        else:
+            merged.append(part)
+    return merged or [text]
+
+
+
 
 VOICE_PRESETS = {
     "female_natural": {
@@ -139,6 +177,10 @@ class AudioEngine(QObject):
         self._ambient_noise_sample = np.empty(0, dtype=np.int16)
         self._noise_floor = 0.008
         self._last_audio_encode_ms = 0.0
+        # Cache LRU (thread-safe) de áudio sintetizado para textos curtos e
+        # determinísticos (ex.: "Abrindo Steam"), evitando re-síntese via edge-tts.
+        self._tts_cache: collections.OrderedDict = collections.OrderedDict()
+        self._tts_cache_lock = threading.Lock()
 
     @property
     def state(self) -> str:
@@ -252,6 +294,8 @@ class AudioEngine(QObject):
         new_device = self.config.get("input_device_index", None)
         device_changed = new_device != self._input_device_index
         self._input_device_index = new_device
+        # A voz/configuração pode ter mudado: descarta o cache de TTS.
+        self._clear_tts_cache()
         self._wake_reload_requested.set()
         self._vad_threshold = float(self.config.get("vad_threshold", 0.30))
         self._vad_silence_seconds = max(1.0, float(self.config.get("vad_silence_seconds", 1.15)))
@@ -686,6 +730,91 @@ class AudioEngine(QObject):
         pt = sum(lower.count(f" {word} ") for word in (" de ", " que ", " para ", " você ", " está ", " com ", " uma ", " não ", " hoje "))
         return en >= 2 and en > pt
 
+    @staticmethod
+    def _tts_cache_key(text: str, voice: str, rate: str, pitch: str) -> tuple[str, str, str, str]:
+        normalized = re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+        return (normalized, voice, rate, pitch)
+
+    def _tts_cache_get(self, key):
+        with self._tts_cache_lock:
+            value = self._tts_cache.get(key)
+            if value is not None:
+                self._tts_cache.move_to_end(key)
+            return value
+
+    def _tts_cache_put(self, key, value) -> None:
+        with self._tts_cache_lock:
+            self._tts_cache[key] = value
+            self._tts_cache.move_to_end(key)
+            while len(self._tts_cache) > TTS_CACHE_MAX_ENTRIES:
+                self._tts_cache.popitem(last=False)
+
+    def _clear_tts_cache(self) -> None:
+        with self._tts_cache_lock:
+            self._tts_cache.clear()
+
+    def _synthesize_sentence(
+        self,
+        text: str,
+        voice: str,
+        rate: str,
+        pitch: str,
+        fallback: str,
+        generation: int,
+    ) -> tuple[np.ndarray, int] | None:
+        """Sintetiza (ou recupera do cache) uma frase: ``(samples, sample_rate)``.
+
+        Retorna ``None`` quando a geração foi cancelada. Levanta exceção em falhas
+        reais de síntese/decodificação, para o ``_tts_thread`` logar o erro.
+        """
+        cache_key = self._tts_cache_key(text, voice, rate, pitch)
+        cacheable = len(cache_key[0]) <= TTS_CACHE_MAX_TEXT
+        if cacheable:
+            cached = self._tts_cache_get(cache_key)
+            if cached is not None:
+                print(f"[TTS] cache_hit=True texto={text!r}", flush=True)
+                return cached
+
+        async def synthesize(selected_voice: str) -> bytes:
+            output = bytearray()
+            communicator = edge_tts.Communicate(text, voice=selected_voice, rate=rate, pitch=pitch)
+            synthesis_start = time.perf_counter()
+            first_audio_ms = None
+            async for chunk in communicator.stream():
+                if not self._is_current_tts(generation):
+                    return b""
+                if chunk.get("type") == "audio":
+                    if first_audio_ms is None:
+                        first_audio_ms = (time.perf_counter() - synthesis_start) * 1000.0
+                        print(f"[TTS] primeira_amostra={first_audio_ms:.1f}ms voz={selected_voice}", flush=True)
+                    output.extend(chunk["data"])
+            if not output:
+                raise RuntimeError(f"edge-tts não retornou áudio para {selected_voice}")
+            synthesis_ms = (time.perf_counter() - synthesis_start) * 1000.0
+            print(f"[TTS] sintese={synthesis_ms:.1f}ms primeira_amostra={first_audio_ms:.1f}ms cache_hit=False texto={text!r}", flush=True)
+            print(f"[Perf] TTS sintese={synthesis_ms:.1f}ms | 1º áudio={first_audio_ms:.1f}ms", flush=True)
+            return bytes(output)
+
+        try:
+            mp3 = asyncio.run(synthesize(voice))
+        except Exception as primary_error:
+            if not self._is_current_tts(generation):
+                return None
+            if not fallback or fallback == voice:
+                raise
+            print(f"[Audio] Voz {voice} falhou; tentando fallback {fallback}: {primary_error}", flush=True)
+            mp3 = asyncio.run(synthesize(fallback))
+        if not self._is_current_tts(generation):
+            return None
+        decoded = self._decode_tts_bytes(mp3)
+        if decoded is None:
+            raise RuntimeError("Falha ao decodificar o áudio do TTS.")
+        samples, sample_rate = decoded
+        if cacheable:
+            self._tts_cache_put(cache_key, (samples, sample_rate))
+        return samples, sample_rate
+
+
     def _tts_thread(
         self,
         text: str,
@@ -693,9 +822,9 @@ class AudioEngine(QObject):
         generation: int | None = None,
         profile_id: str | None = None,
     ) -> None:
-        temp_path = None
         generation = self._tts_generation if generation is None else generation
         cancelled = False
+        executor: ThreadPoolExecutor | None = None
         try:
             if self._is_english(text) and profile_id is None:
                 voice = self.config.get("tts_voice_en", "en-US-AndrewNeural")
@@ -708,76 +837,63 @@ class AudioEngine(QObject):
                 if profile_id is None:
                     voice = self.config.get("tts_voice", voice)
 
-            async def synthesize(selected_voice: str) -> bytes:
-                output = bytearray()
-                communicator = edge_tts.Communicate(text, voice=selected_voice, rate=rate, pitch=pitch)
-                synthesis_start = time.perf_counter()
-                first_audio_ms = None
-                async for chunk in communicator.stream():
-                    if not self._is_current_tts(generation):
-                        return b""
-                    if chunk.get("type") == "audio":
-                        if first_audio_ms is None:
-                            first_audio_ms = (time.perf_counter() - synthesis_start) * 1000.0
-                            print(f"[TTS] primeira_amostra={first_audio_ms:.1f}ms voz={selected_voice}", flush=True)
-                        output.extend(chunk["data"])
-                if not output:
-                    raise RuntimeError(f"edge-tts não retornou áudio para {selected_voice}")
-                synthesis_ms = (time.perf_counter() - synthesis_start) * 1000.0
-                print(f"[TTS] sintese={synthesis_ms:.1f}ms primeira_amostra={first_audio_ms:.1f}ms voz={selected_voice}", flush=True)
-                print(f"[Perf] TTS sintese={synthesis_ms:.1f}ms | 1º áudio={first_audio_ms:.1f}ms", flush=True)
-                return bytes(output)
-
-            try:
-                mp3 = asyncio.run(synthesize(voice))
-            except Exception as primary_error:
+            sentences = _split_tts_sentences(text)
+            if not sentences:
+                cancelled = True
+                return
+            # Pipelining: sintetiza a frase seguinte enquanto a atual é reproduzida.
+            # ``max_workers=1`` preserva a ordem e evita sintetizar tudo de uma vez.
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="BackseatTTSPrefetch")
+            pending = None
+            for index, sentence in enumerate(sentences):
                 if not self._is_current_tts(generation):
                     cancelled = True
                     return
-                if not fallback or fallback == voice:
-                    raise
-                print(f"[Audio] Voz {voice} falhou; tentando fallback {fallback}: {primary_error}", flush=True)
-                mp3 = asyncio.run(synthesize(fallback))
-            if not self._is_current_tts(generation):
-                cancelled = True
-                return
-            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_file:
-                temp_file.write(mp3)
-                temp_path = temp_file.name
-            samples, rate = self._decode_tts_file(temp_path)
-            if not self._is_current_tts(generation):
-                cancelled = True
-                return
-            with self._tts_lock:
-                if generation != self._tts_generation:
+                if pending is not None:
+                    future = pending
+                    pending = None
+                else:
+                    future = executor.submit(
+                        self._synthesize_sentence, sentence, voice, rate, pitch, fallback, generation
+                    )
+                if index + 1 < len(sentences):
+                    pending = executor.submit(
+                        self._synthesize_sentence, sentences[index + 1],
+                        voice, rate, pitch, fallback, generation,
+                    )
+                result = future.result()
+                if result is None or not self._is_current_tts(generation):
                     cancelled = True
                     return
-                sd.play(samples, rate, blocking=False)
-            while self._is_current_tts(generation):
-                try:
-                    stream = sd.get_stream()
-                    if stream is None or not stream.active:
+                samples, sample_rate = result
+                with self._tts_lock:
+                    if generation != self._tts_generation:
+                        cancelled = True
+                        return
+                    sd.play(samples, sample_rate, blocking=False)
+                while self._is_current_tts(generation):
+                    try:
+                        stream = sd.get_stream()
+                        if stream is None or not stream.active:
+                            break
+                    except Exception:
+                        # sounddevice pode invalidar o stream ao terminar a reprodução.
                         break
-                except Exception:
-                    # sounddevice pode invalidar o stream ao terminar a reprodução.
-                    break
-                time.sleep(0.05)
-            if not self._is_current_tts(generation):
-                try:
-                    sd.stop()
-                except Exception:
-                    pass
-                cancelled = True
+                    time.sleep(0.02)
+                if not self._is_current_tts(generation):
+                    try:
+                        sd.stop()
+                    except Exception:
+                        pass
+                    cancelled = True
+                    return
         except Exception as exc:
             if self._is_current_tts(generation):
                 print(f"[Audio] Erro TTS: {exc}", flush=True)
                 self.status_message.emit(f"Erro TTS: {exc}")
         finally:
-            if temp_path:
-                try:
-                    Path(temp_path).unlink(missing_ok=True)
-                except OSError as exc:
-                    print(f"[Audio] Não foi possível remover temporário TTS: {exc}", flush=True)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             with self._tts_lock:
                 is_current = generation == self._tts_generation
                 if is_current:
@@ -808,6 +924,48 @@ class AudioEngine(QObject):
                 print(f"[Audio] Não foi possível cancelar o TTS: {exc}", flush=True)
         if self._state == "speaking":
             self._set_state("idle")
+
+    @staticmethod
+    def _decode_tts_bytes(mp3_bytes: bytes) -> tuple[np.ndarray, int] | None:
+        """Decodifica MP3 100% em memória (evita I/O e o scan do Defender em temp).
+
+        Usa ``miniaudio.decode`` sobre os bytes; só recorre a um arquivo temporário
+        se o decode em memória lançar uma exceção inesperada. Retorna ``None`` se
+        ambas as formas falharem.
+        """
+        try:
+            decoded = miniaudio.decode(
+                bytes(mp3_bytes), output_format=miniaudio.SampleFormat.SIGNED16
+            )
+        except Exception as exc:
+            print(
+                f"[Audio] miniaudio.decode em memória falhou ({exc}); usando fallback em disco.",
+                flush=True,
+            )
+            return AudioEngine._decode_tts_file_fallback(mp3_bytes)
+        samples = np.frombuffer(decoded.samples, dtype=np.int16)
+        if decoded.nchannels > 1:
+            samples = samples.reshape(-1, decoded.nchannels)
+        return samples, decoded.sample_rate
+
+    @staticmethod
+    def _decode_tts_file_fallback(mp3_bytes: bytes) -> tuple[np.ndarray, int] | None:
+        """Fallback raro: grava um temp file e decodifica via ``decode_file``."""
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_file:
+                temp_file.write(mp3_bytes)
+                temp_path = temp_file.name
+            return AudioEngine._decode_tts_file(temp_path)
+        except Exception as exc:
+            print(f"[Audio] Decodificação TTS (fallback em disco) falhou: {exc}", flush=True)
+            return None
+        finally:
+            if temp_path:
+                try:
+                    Path(temp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @staticmethod
     def _decode_tts_file(mp3_path: str) -> tuple[np.ndarray, int]:

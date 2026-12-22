@@ -65,6 +65,12 @@ APP_VARIANTS: dict[str, tuple[str, ...]] = {
     ),
     "discord": ("discord", "discorde", "discor"),
     "firefox": ("firefox", "fire fox", "fairefox", "raposa de fogo"),
+    # O Riot Client é aberto como aplicativo (sem --launch-product) e também por
+    # open_game/discover_launchers(); o STT costuma encurtar/errar o nome.
+    "riot client": (
+        "riot client", "cliente riot", "cliente da riot", "riot",
+        "launcher da riot", "riot games launcher", "cliente da riot games",
+    ),
 }
 
 _EXACT_VARIANTS: dict[str, str] = {}
@@ -83,7 +89,15 @@ GAME_VARIANTS: dict[str, tuple[str, ...]] = {
     "league of legends": ("league of legends", "lol", "lolzinho", "league"),
     "minecraft": ("minecraft", "mine", "mine craft", "main craft"),
     "roblox": ("roblox", "robos", "roblex"),
-    "fortnite": ("fortnite", "fort nait", "fort night"),
+    "fortnite": ("fortnite", "fort nait", "fort night", "fortinet", "fortenait"),
+    "rocket league": (
+        "rocket league", "rocket ligue", "roquet league", "rocket", "rl",
+        "rocketlegue", "roquet ligue",
+    ),
+    "riot client": (
+        "riot client", "cliente riot", "cliente da riot", "riot",
+        "launcher da riot", "riot games launcher",
+    ),
     "counter-strike 2": ("counter strike 2", "counter strike", "cs2", "cs 2"),
     "grand theft auto v": ("grand theft auto v", "grand theft auto 5", "gta v", "gta 5", "gta"),
     "hollow knight": ("hollow knight", "holo knight"),

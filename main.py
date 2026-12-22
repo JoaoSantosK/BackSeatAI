@@ -377,6 +377,14 @@ class BackseatController(QObject):
                         tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
                 elif transcript is None:
                     route_start = time.perf_counter()
+                    # AUDITORIA (use_multimodal_audio): aqui o áudio é enviado
+                    # diretamente ao Gemini (bypass do STTRouter), então a guarda
+                    # de script não-latino precisa viver no prompt de áudio. O
+                    # GeminiBrain.ask_audio monta esse prompt e, quando
+                    # stt_auto_language=False (PT-BR travado), instrui o modelo a
+                    # responder/transcrever estritamente em PT-BR, nunca em árabe/
+                    # persa. A transcrição não é exibida neste caminho — apenas a
+                    # resposta do assistente aparece no log da UI.
                     if (self.config.get("stt_provider", "auto") in {"auto", "deepgram", "groq", "gemini_audio"}
                             or self.config.get("use_multimodal_audio", True)) and str(self.config.get("gemini_api_key", "")).strip():
                         llm_start = time.perf_counter()
@@ -590,6 +598,17 @@ class BackseatController(QObject):
         threading.Thread(target=cleanup, daemon=True, name="BackseatShutdown").start()
 
 def main() -> None:
+    from core import win_runtime
+
+    # Windows: define a identidade do app (Menu Iniciar / barra de tarefas)
+    # ANTES de criar o QApplication.
+    win_runtime.set_app_user_model_id()
+    # Build ``--windowed``: sem console, ``stdout``/``stderr`` vêm None; redireciona
+    # para um log persistente (evita ``print`` em stream fechado).
+    log_stream = win_runtime.redirect_standard_streams()
+    # Exceções não tratadas: log + aviso nativo (apenas quando congelado).
+    win_runtime.install_excepthook(log_stream)
+
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 

@@ -5,11 +5,13 @@ Prioriza inicialização rápida e baixo consumo: gera uma pasta ``dist/Backseat
 com o binário + dependências em vez de um único arquivo.
 
 Uso:
-    python build.py                 # gera dist/BackseatAI/
+    python build.py                     # gera dist/BackseatAI/
+    python build.py --require-models    # falha se os modelos offline estiverem ausentes
     python build.py --install-desktop   # também cria atalho no menu (Linux)
 
 Requisitos na .venv: ``pyinstaller`` e ``Pillow`` (para o ícone .ico).
 """
+
 from __future__ import annotations
 
 import os
@@ -23,6 +25,23 @@ MODELS_DIR = ROOT / "models"
 DEFAULT_PNG = ASSETS_DIR / "backseat-icon.png"
 ICON_ICO = ASSETS_DIR / "icon.ico"
 APP_NAME = "BackseatAI"
+
+# Metadados Windows opcionais (--version-file do PyInstaller).
+VERSION_FILE = ROOT / "packaging" / "windows" / "version_info.txt"
+
+# Modelos offline obrigatórios quando o build usa ``--require-models``.
+# Caminhos relativos à raiz do projeto; falha claro se algum estiver ausente.
+REQUIRED_MODEL_FILES = (
+    "models/openwakeword/melspectrogram.onnx",
+    "models/openwakeword/embedding_model.onnx",
+    "models/openwakeword/hey_jarvis_v0.1.onnx",
+    "models/openwakeword/alexa_v0.1.onnx",
+    "models/openwakeword/hey_mycroft_v0.1.onnx",
+    "models/openwakeword/hey_rhasspy_v0.1.onnx",
+    "models/vosk-model-small-pt-0.3/final.mdl",
+    "models/vosk-model-small-pt-0.3/mfcc.conf",
+)
+
 
 # Módulos que o PyInstaller não descobre sozinho (carregados dinamicamente).
 HIDDEN_IMPORTS = [
@@ -58,9 +77,16 @@ COLLECT_ALL = [
 
 
 def ensure_ico() -> None:
-    """Gera ``assets/icon.ico`` a partir do PNG, se ainda não existir."""
+    """Gera (ou regenera) ``assets/icon.ico`` a partir do PNG oficial.
+
+    Regenera quando o ``.ico`` não existe ou quando o PNG é mais recente
+    (``mtime``), mantendo as resoluções 16..256 px.
+    """
     if ICON_ICO.is_file():
-        return
+        if not DEFAULT_PNG.is_file():
+            return
+        if ICON_ICO.stat().st_mtime >= DEFAULT_PNG.stat().st_mtime:
+            return
     try:
         from PIL import Image  # noqa: PLC0415
 
@@ -72,6 +98,16 @@ def ensure_ico() -> None:
         print(f"[build] assets/icon.ico gerado a partir de {DEFAULT_PNG.name}")
     except Exception as exc:  # pragma: no cover - best effort
         print(f"[build] Aviso: não foi possível gerar icon.ico ({exc}).")
+
+
+def missing_required_models(root: Path = ROOT) -> list[str]:
+    """Lista os modelos offline obrigatórios ausentes/vazios (caminhos relativos)."""
+    missing: list[str] = []
+    for relative in REQUIRED_MODEL_FILES:
+        path = root / relative
+        if not path.is_file() or path.stat().st_size <= 0:
+            missing.append(relative)
+    return missing
 
 
 def native_data_dirs() -> list[tuple[Path, str]]:
@@ -92,7 +128,14 @@ def native_data_dirs() -> list[tuple[Path, str]]:
     return extras
 
 
-def build_command() -> list[str]:
+def build_command(target_platform: str | None = None, require_models: bool = False) -> list[str]:
+    """Monta o comando do PyInstaller.
+
+    ``target_platform`` permite testar o ramo Windows no Linux; quando ``None``
+    usa ``sys.platform``. ``require_models`` é aceito por compatibilidade com o
+    fluxo do CI (a validação em si é feita em :func:`run_build`).
+    """
+    platform = target_platform or sys.platform
     cmd = [
         sys.executable,
         "-m",
@@ -101,6 +144,7 @@ def build_command() -> list[str]:
         "--clean",
         "--windowed",
         "--onedir",
+        "--noupx",
         "--name",
         APP_NAME,
     ]
@@ -124,6 +168,10 @@ def build_command() -> list[str]:
     if icon.is_file():
         cmd += ["--icon", str(icon)]
 
+    # Metadados de versão do Windows (Company/FileDescription/ProductVersion...).
+    if platform == "win32" and VERSION_FILE.is_file():
+        cmd += ["--version-file", str(VERSION_FILE)]
+
     # Collect de dados/binários nativos.
     for package in COLLECT_ALL:
         cmd += ["--collect-all", package]
@@ -133,9 +181,9 @@ def build_command() -> list[str]:
         cmd += ["--hidden-import", module]
 
     # Backend do pynput por plataforma.
-    if sys.platform.startswith("linux"):
+    if platform.startswith("linux"):
         cmd += ["--hidden-import", "pynput._xorg"]
-    elif sys.platform == "win32":
+    elif platform == "win32":
         cmd += ["--hidden-import", "pynput._win32"]
         # Controle de volume via Windows Core Audio (pycaw/comtypes). Esses
         # módulos são importados dinamicamente em runtime dentro de
@@ -149,12 +197,21 @@ def build_command() -> list[str]:
     return cmd
 
 
-def run_build() -> None:
+def run_build(target_platform: str | None = None, require_models: bool = False) -> None:
+    platform = target_platform or sys.platform
+    if require_models:
+        missing = missing_required_models()
+        if missing:
+            print("[build] ERRO: modelos offline obrigatórios ausentes.", file=sys.stderr)
+            for relative in missing:
+                print(f"[build]   - {relative}", file=sys.stderr)
+            print("[build] Rode: python scripts/fetch_models.py", file=sys.stderr)
+            sys.exit(1)
     ensure_ico()
-    cmd = build_command()
+    cmd = build_command(target_platform=target_platform, require_models=require_models)
     print(">>> PyInstaller:", " ".join(cmd))
     subprocess.run(cmd, check=True, cwd=str(ROOT))
-    exe = ROOT / "dist" / APP_NAME / (f"{APP_NAME}.exe" if sys.platform == "win32" else APP_NAME)
+    exe = ROOT / "dist" / APP_NAME / (f"{APP_NAME}.exe" if platform == "win32" else APP_NAME)
     print(f">>> Build concluído: {exe}")
 
 
@@ -189,10 +246,11 @@ def install_desktop() -> None:
 
 def main() -> None:
     install = "--install-desktop" in sys.argv
+    require_models = "--require-models" in sys.argv
     if install and "--skip-build" not in sys.argv:
-        run_build()
+        run_build(require_models=require_models)
     elif not install:
-        run_build()
+        run_build(require_models=require_models)
     if install:
         install_desktop()
 
