@@ -394,12 +394,32 @@ def download_and_verify_installer(
 # --------------------------------------------------------------------------- #
 # Execução do instalador (Windows)
 # --------------------------------------------------------------------------- #
-def launch_silent_installer(installer_path) -> bool:
+def installer_log_path() -> Optional[Path]:
+    """Caminho do log do Inno Setup para diagnóstico (best-effort).
+
+    Aponta para ``<config_dir>/logs/installer-update.log`` (no Windows
+    congelado: ``%APPDATA%\\BackseatAI\\logs\\installer-update.log``). Devolve
+    ``None`` quando o diretório não pode ser criado — nesse caso o ``/LOG=`` é
+    omitido para nunca impedir a atualização.
+    """
+    try:
+        from core.config_manager import get_config_dir  # noqa: PLC0415
+
+        directory = Path(get_config_dir()) / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / "installer-update.log"
+    except Exception:  # noqa: BLE001 - o log é opcional, nunca bloqueia o update
+        return None
+
+
+def launch_silent_installer(installer_path, log_path=None) -> bool:
     """Executa o instalador Inno Setup em modo silencioso (somente Windows).
 
     Nunca copia o instalador para ``{appdir}`` nem passa ``/DMyAppVersion`` em
     runtime: o processo é desacoplado para o app encerrar limpo enquanto o
-    instalador inicia.
+    instalador inicia. Quando um caminho de log está disponível (por padrão
+    :func:`installer_log_path`), passa ``/LOG=<caminho>`` para diagnóstico real
+    de qualquer falha do Inno Setup.
     """
     if sys.platform != "win32":
         raise RuntimeError(
@@ -411,11 +431,18 @@ def launch_silent_installer(installer_path) -> bool:
     creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
-    subprocess.Popen(
-        [str(path), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
-        creationflags=creationflags,
-        close_fds=True,
-    )
+    args = [
+        str(path),
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+    ]
+    if log_path is None:
+        log_path = installer_log_path()
+    if log_path:
+        args.append(f"/LOG={log_path}")
+    subprocess.Popen(args, creationflags=creationflags, close_fds=True)
     return True
 
 
