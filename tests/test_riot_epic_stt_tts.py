@@ -195,8 +195,8 @@ class EpicDiscoveryTests(unittest.TestCase):
                 bom=True,
             )
             with patch.object(gl, "_epic_manifests_dirs", return_value=[manifests]), patch.object(
-                gl, "_epic_launcher_installed_path", return_value=Path(tmp) / "absent.dat"
-            ):
+                gl, "_epic_launcher_installed_paths", return_value=[Path(tmp) / "absent.dat"]
+            ), patch.object(gl, "_epic_shortcut_dirs", return_value=[]):
                 games = gl.discover_epic_games()
         self.assertEqual([g.name for g in games], ["Fortnite"])
         self.assertIn("fn%3Aabc%3AFortnite", games[0].launch_target)
@@ -260,8 +260,8 @@ class EpicDiscoveryTests(unittest.TestCase):
             ).encode("utf-8")
             dat.write_bytes(b"\xef\xbb\xbf" + payload)
             with patch.object(gl, "_epic_manifests_dirs", return_value=[]), patch.object(
-                gl, "_epic_launcher_installed_path", return_value=dat
-            ):
+                gl, "_epic_launcher_installed_paths", return_value=[dat]
+            ), patch.object(gl, "_epic_shortcut_dirs", return_value=[]):
                 games = gl.discover_epic_games()
         names = {g.name for g in games}
         self.assertIn("Rocket League", names)
