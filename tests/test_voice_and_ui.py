@@ -1033,6 +1033,87 @@ class HotkeyConfigTests(unittest.TestCase):
         self.assertTrue(first.stopped)
         self.assertIsNot(first, controller._hotkeys)
         self.assertEqual(list(controller._hotkeys.mapping.keys()), ["<alt>+<f8>"])
+    def test_schedule_force_exit_noop_when_not_frozen(self):
+        controller = SimpleNamespace(_log=lambda message: None)
+        with patch.object(main_module.sys, "frozen", False, create=True), \
+                patch.object(main_module.threading, "Timer") as timer:
+            BackseatController._schedule_force_exit(controller)
+        timer.assert_not_called()
+
+    def test_schedule_force_exit_arms_daemon_timer_when_frozen(self):
+        controller = SimpleNamespace(_log=lambda message: None)
+        recorded = {}
+
+        def _fake_timer(interval, function, args=None, kwargs=None):
+            recorded["interval"] = interval
+            recorded["function"] = function
+            recorded["args"] = args
+            return SimpleNamespace(
+                daemon=False,
+                start=lambda: recorded.__setitem__("started", True),
+            )
+
+        with patch.object(main_module.sys, "frozen", True, create=True), \
+                patch.object(main_module.threading, "Timer", _fake_timer):
+            BackseatController._schedule_force_exit(controller, delay_seconds=1.5)
+        self.assertEqual(recorded["interval"], 1.5)
+        self.assertEqual(recorded["function"], main_module.os._exit)
+        self.assertEqual(recorded["args"], (0,))
+        self.assertTrue(recorded.get("started"))
+
+    def test_apply_update_launches_installer_then_force_exit(self):
+        events = []
+        controller = SimpleNamespace(
+            _shutdown_started=False,
+            _log=lambda message: None,
+            _follow_up_timer=SimpleNamespace(stop=lambda: None),
+            _hotkeys=None,
+            _hotkey_thread=None,
+            timers=SimpleNamespace(shutdown=lambda: None),
+            audio=SimpleNamespace(stop=lambda: None),
+            tray=SimpleNamespace(_tray=None),
+            sidebar=SimpleNamespace(close=lambda: None),
+            app=SimpleNamespace(quit=lambda: events.append("app.quit")),
+            _schedule_force_exit=lambda: events.append("force_exit"),
+        )
+        with patch.object(
+            main_module, "launch_silent_installer",
+            side_effect=lambda path: events.append("launch"),
+        ):
+            BackseatController._apply_downloaded_update(
+                controller, "/tmp/BackSeatAI-Setup.exe"
+            )
+        # Instalador é disparado ANTES do fallback de encerramento e do quit;
+        # nunca há taskkill antes do launch (o processo precisa estar vivo).
+        self.assertEqual(events, ["launch", "force_exit", "app.quit"])
+        self.assertTrue(controller._shutdown_started)
+
+    def test_apply_update_returns_without_quit_when_launch_fails(self):
+        events = []
+        controller = SimpleNamespace(
+            _shutdown_started=False,
+            _log=lambda message: None,
+            _follow_up_timer=SimpleNamespace(stop=lambda: None),
+            _hotkeys=None,
+            _hotkey_thread=None,
+            timers=SimpleNamespace(shutdown=lambda: None),
+            audio=SimpleNamespace(stop=lambda: None),
+            tray=SimpleNamespace(_tray=None),
+            sidebar=SimpleNamespace(close=lambda: None),
+            app=SimpleNamespace(quit=lambda: events.append("app.quit")),
+            _schedule_force_exit=lambda: events.append("force_exit"),
+        )
+        with patch.object(
+            main_module, "launch_silent_installer",
+            side_effect=OSError("boom"),
+        ):
+            BackseatController._apply_downloaded_update(
+                controller, "/tmp/BackSeatAI-Setup.exe"
+            )
+        # Em falha do launch não agenda encerramento forçado nem sai do app.
+        self.assertEqual(events, [])
+
+
 
 
 class ApiKeyCleanupTests(unittest.TestCase):

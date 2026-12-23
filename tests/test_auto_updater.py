@@ -406,7 +406,10 @@ class LaunchInstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             installer = Path(tmp) / "BackSeatAI-Setup.exe"
             installer.write_bytes(b"x")
+            log_file = Path(tmp) / "logs" / "installer-update.log"
             with patch.object(u.sys, "platform", "win32"), patch.object(
+                u, "installer_log_path", return_value=log_file
+            ), patch.object(
                 u.subprocess, "Popen"
             ) as popen, patch.object(
                 u.subprocess, "DETACHED_PROCESS", 0x8, create=True
@@ -425,10 +428,42 @@ class LaunchInstallerTests(unittest.TestCase):
                     "/SUPPRESSMSGBOXES",
                     "/NORESTART",
                     "/CLOSEAPPLICATIONS",
+                    f"/LOG={log_file}",
                 ],
             )
             self.assertEqual(kwargs["creationflags"], 0x8 | 0x200)
             self.assertTrue(kwargs["close_fds"])
+
+    def test_windows_explicit_log_path_argument(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = Path(tmp) / "BackSeatAI-Setup.exe"
+            installer.write_bytes(b"x")
+            explicit = Path(tmp) / "custom-installer.log"
+            with patch.object(u.sys, "platform", "win32"), patch.object(
+                u.subprocess, "Popen"
+            ) as popen:
+                u.launch_silent_installer(installer, log_path=explicit)
+            args, _ = popen.call_args
+            self.assertIn(f"/LOG={explicit}", args[0])
+
+    def test_windows_omits_log_when_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = Path(tmp) / "BackSeatAI-Setup.exe"
+            installer.write_bytes(b"x")
+            with patch.object(u.sys, "platform", "win32"), patch.object(
+                u, "installer_log_path", return_value=None
+            ), patch.object(u.subprocess, "Popen") as popen:
+                u.launch_silent_installer(installer)
+            args, _ = popen.call_args
+            self.assertFalse(any(str(a).startswith("/LOG") for a in args[0]))
+
+    def test_installer_log_path_under_config_logs_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("core.config_manager.get_config_dir", return_value=tmp):
+                path = u.installer_log_path()
+            self.assertIsNotNone(path)
+            self.assertEqual(path, Path(tmp) / "logs" / "installer-update.log")
+            self.assertTrue(path.parent.is_dir())
 
 
 class SyncVersionTests(unittest.TestCase):

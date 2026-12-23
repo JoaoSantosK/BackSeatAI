@@ -29,9 +29,12 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
-CloseApplications=yes
-; Fecha apenas processos do app (o instalador nunca deve tocar em outros .exe/.dll
-; do sistema). O filtro restringe o encerramento automático aos binários do app.
+; force: em modo silencioso (auto-updater /SILENT) o Setup encerra à força os
+; processos que seguram arquivos ANTES de copiá-los, sem pedir confirmação.
+CloseApplications=force
+; Mantém o filtro amplo de propósito: além do BackseatAI.exe, as DLLs nativas em
+; _internal\* (onnxruntime, vosk, etc.) também precisam ser liberadas. Restringir
+; para "BackSeatAI*.dll" quebraria a substituição dessas dependências.
 CloseApplicationsFilter=*.exe,*.dll
 
 [Languages]
@@ -43,7 +46,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "Iniciar BackSeatAI com o Windows"; Flags: unchecked
 
 [Files]
-Source: "..\..\dist\BackseatAI\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; ignoreversion em TODOS os arquivos força a substituição mesmo quando o
+; FileVersion não muda (rebuild da mesma versão / tag), evitando arquivos velhos
+; travados pelo processo antigo.
+; 1) Executável principal.
+Source: "..\..\dist\BackseatAI\BackseatAI.exe"; DestDir: "{app}"; Flags: ignoreversion
+; 2) Dependências do build PyInstaller --onedir (inclui _internal\ com as DLLs
+;    nativas e os modelos ONNX) — sempre substituídas.
+Source: "..\..\dist\BackseatAI\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 3) Catch-all para arquivos extras no nível raiz do build (exclui os já tratados
+;    acima para não duplicar entradas).
+Source: "..\..\dist\BackseatAI\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "BackseatAI.exe,_internal\*"
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; AppUserModelID: "BackSeatAI.Desktop.App"
@@ -58,3 +71,24 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,BackSeatAI}";
 ; Atualização silenciosa (auto-updater): reabre o app SOMENTE no modo silencioso,
 ; garantindo que o BackSeatAI volte automaticamente após ``/SILENT``.
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
+
+[Code]
+// Encerra qualquer instância residual do BackseatAI.exe ANTES da checagem de
+// arquivos em uso e da extração. Isso garante que até usuários migrando da
+// v1.0.0 (com o auto-updater antigo, que pode deixar o processo vivo segurando
+// arquivos) atualizem em 1 clique, sem travas de "arquivo em uso".
+// Exec é 100% Pascal Script válido no Inno Setup 6: aguarda o taskkill terminar
+// (ewWaitUntilTerminated) e um curto Sleep libera os handles antes da cópia.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec(
+    ExpandConstant('{sys}\taskkill.exe'),
+    '/F /T /IM {#MyAppExeName}',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode
+  );
+  Sleep(500);
+end;
+

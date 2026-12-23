@@ -714,7 +714,31 @@ class BackseatController(QObject):
             self._log(f"Falha ao lançar o instalador: {exc}")
             return
 
+        # O instalador já foi disparado de forma desacoplada. NUNCA rodamos
+        # taskkill ANTES do launch (isso mataria o processo antes de abrir o
+        # instalador). Agora agendamos um fallback de encerramento forçado (caso
+        # threads de áudio/VAD/openWakeWord/pynput segurem o processo após o
+        # quit) e saímos do loop gráfico, liberando 100% dos arquivos.
+        self._schedule_force_exit()
         self.app.quit()
+
+    def _schedule_force_exit(self, delay_seconds: float = 2.0) -> None:
+        """Agenda encerramento forçado do processo APÓS lançar o instalador.
+
+        ``QApplication.quit()`` apenas sai do loop de eventos; se threads
+        daemon de áudio/VAD/openWakeWord/pynput mantiverem o processo vivo, o
+        ``BackseatAI.exe`` continuaria travando arquivos para o Inno Setup. Este
+        fallback encerra o processo com ``os._exit(0)`` — e só age em binário
+        congelado (``sys.frozen``), para nunca derrubar a suíte ``unittest``.
+        """
+        if not getattr(sys, "frozen", False):
+            return
+        try:
+            timer = threading.Timer(delay_seconds, os._exit, args=(0,))
+            timer.daemon = True
+            timer.start()
+        except Exception as exc:  # noqa: BLE001 - best effort, nunca trava o update
+            self._log(f"Falha ao agendar encerramento forçado: {exc}")
 
     # ------------------------------------------------------------------ #
     # Encerramento ordenado
