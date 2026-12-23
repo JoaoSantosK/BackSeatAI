@@ -33,7 +33,9 @@ def _patch_sources(testcase, *, items_dirs=(), shortcut_dirs=(), installed_dat=N
         installed_dat = Path(tempfile.gettempdir()) / "nonexistent_epic.dat"
     testcase.enterContext(patch.object(gl, "_epic_manifests_dirs", return_value=list(items_dirs)))
     testcase.enterContext(patch.object(gl, "_epic_shortcut_dirs", return_value=list(shortcut_dirs)))
-    testcase.enterContext(patch.object(gl, "_epic_launcher_installed_path", return_value=installed_dat))
+    testcase.enterContext(
+        patch.object(gl, "_epic_launcher_installed_paths", return_value=[installed_dat])
+    )
 
 
 class ItemReadingTests(unittest.TestCase):
@@ -340,6 +342,193 @@ class DiscoverySummaryTests(unittest.TestCase):
         self.assertTrue(
             any("Epic:" in m and "item=" in m and "dat=" in m and "url=" in m for m in messages)
         )
+
+
+# --------------------------------------------------------------------------- #
+# Fixtures reais do Windows 11 (OneDrive\Desktop do usuário "navij").
+# --------------------------------------------------------------------------- #
+ASTRONEER_URL = (
+    "[{000214A0-0000-0000-C000-000000000046}]\n"
+    "Prop3=19,0\n"
+    "[InternetShortcut]\n"
+    "IDList=\n"
+    "URL=steam://rungameid/361420\n"
+    "IconFile=C:\\Program Files (x86)\\Steam\\steam.exe\n"
+    "IconIndex=0\n"
+)
+WITCHER_URL = (
+    "[{000214A0-0000-0000-C000-000000000046}]\n"
+    "Prop3=19,0\n"
+    "[InternetShortcut]\n"
+    "IDList=\n"
+    "URL=steam://rungameid/292030\n"
+    "IconFile=C:\\Program Files (x86)\\Steam\\steam.exe\n"
+    "IconIndex=0\n"
+)
+FORTNITE_URL = (
+    "[InternetShortcut]\n"
+    "URL=com.epicgames.launcher://apps/fn:4fe75bbc5a674f4f9b356b5c90567da5:Fortnite?action=launch\n"
+    "IconFile=C:\\Users\\navij\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteBootstrapper.exe\n"
+    "IconIndex=0\n"
+)
+ROCKET_LEAGUE_URL = (
+    "[InternetShortcut]\n"
+    "URL=com.epicgames.launcher://apps/9773aa1aa54f4f7b80e44bef04986cea:530145df28a24424923f5828cc9031a1:Sugar?action=launch\n"
+    "IconFile=C:\\Users\\navij\\Epic Games\\rocketleague\\Binaries\\Win64\\Launcher.exe\n"
+    "IconIndex=0\n"
+)
+FORTNITE_EXACT_URI = "com.epicgames.launcher://apps/fn:4fe75bbc5a674f4f9b356b5c90567da5:Fortnite?action=launch"
+ROCKET_LEAGUE_EXACT_URI = (
+    "com.epicgames.launcher://apps/9773aa1aa54f4f7b80e44bef04986cea:530145df28a24424923f5828cc9031a1:Sugar?action=launch"
+)
+
+
+class RealDesktopMixedFolderTests(unittest.TestCase):
+    """Cenário real do Windows 11: ``OneDrive\\Desktop`` mistura ``.url`` da Steam e da Epic."""
+
+    def _make_desktop(self) -> Path:
+        tmp = tempfile.mkdtemp()
+        desktop = Path(tmp) / "OneDrive" / "Desktop"
+        desktop.mkdir(parents=True)
+        (desktop / "ASTRONEER.url").write_text(ASTRONEER_URL, encoding="utf-8")
+        (desktop / "The Witcher 3 Wild Hunt — Remastered.url").write_text(WITCHER_URL, encoding="utf-8")
+        (desktop / "Fortnite.url").write_text(FORTNITE_URL, encoding="utf-8")
+        (desktop / "Rocket League®.url").write_text(ROCKET_LEAGUE_URL, encoding="utf-8")
+        return desktop
+
+    def test_mixed_folder_indexes_only_epic_games(self):
+        desktop = self._make_desktop()
+        _patch_sources(self, shortcut_dirs=[desktop])
+        games = gl.discover_epic_games()
+        self.assertEqual(len(games), 2)
+        names = sorted(game.name for game in games)
+        self.assertIn("Fortnite", names)
+        self.assertTrue(any(name.startswith("Rocket League") for name in names))
+
+    def test_launch_targets_preserve_exact_uris(self):
+        desktop = self._make_desktop()
+        _patch_sources(self, shortcut_dirs=[desktop])
+        games = gl.discover_epic_games()
+        by_name = {game.name: game for game in games}
+        self.assertEqual(by_name["Fortnite"].launch_target, FORTNITE_EXACT_URI)
+        rocket_league = next(g for g in games if g.name.startswith("Rocket League"))
+        self.assertEqual(rocket_league.launch_target, ROCKET_LEAGUE_EXACT_URI)
+        # A URI literal com ":" (não "%3A") é preservada integralmente.
+        self.assertNotIn("%3A", rocket_league.launch_target)
+
+    def test_search_fortnite_rocket_league_and_codename(self):
+        desktop = self._make_desktop()
+        _patch_sources(self, shortcut_dirs=[desktop])
+        games = gl.discover_epic_games()
+        self.assertEqual(gl._search_entries("fortnite", games)[0].name, "Fortnite")
+        self.assertTrue(gl._search_entries("rocket league", games)[0].name.startswith("Rocket League"))
+        # O codinome "sugar" também deve casar via alias.
+        self.assertTrue(gl._search_entries("sugar", games))
+        with patch.object(gl, "get_games", return_value=games):
+            self.assertEqual(gl.search_games("fortnite")[0].name, "Fortnite")
+            self.assertTrue(gl.search_games("rocket league")[0].name.startswith("Rocket League"))
+
+    def test_steam_shortcuts_are_ignored(self):
+        desktop = self._make_desktop()
+        _patch_sources(self, shortcut_dirs=[desktop])
+        games = gl.discover_epic_games()
+        self.assertNotIn("ASTRONEER", [game.name for game in games])
+        self.assertFalse(any("Witcher" in game.name for game in games))
+
+
+class ShortcutDirDiscoveryTests(unittest.TestCase):
+    """``_epic_shortcut_dirs`` cobre o Registro e não depende de ``HOME`` (ausente no Windows)."""
+
+    def test_registry_desktop_with_onedrive_and_pt_br(self):
+        reg_values = {
+            ("HKCU", "Desktop"): r"%USERPROFILE%\OneDrive\Área de Trabalho",
+            ("HKCU", "Programs"): r"%APPDATA%\Microsoft\Windows\Start Menu\Programs",
+        }
+
+        def fake_reg(hive_name, subkey, value_name):
+            return reg_values.get((hive_name, value_name), "")
+
+        env = {
+            "USERPROFILE": r"C:\Users\navij",
+            "APPDATA": r"C:\Users\navij\AppData\Roaming",
+        }
+        with patch.object(gl.sys, "platform", "win32"), \
+                patch.object(gl, "_windows_registry_value", side_effect=fake_reg), \
+                patch.dict(gl.os.environ, env, clear=False):
+            for key in ("HOME", "OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+                gl.os.environ.pop(key, None)
+            dirs = gl._epic_shortcut_dirs()
+        normalized = [str(path).replace("\\", "/") for path in dirs]
+        # Caminho PT-BR do OneDrive vindo do Registro (fonte autoritativa).
+        self.assertTrue(any(s.endswith("OneDrive/Área de Trabalho") for s in normalized))
+        # Candidatos derivados de USERPROFILE (cobre Desktop + OneDrive/Desktop).
+        self.assertTrue(any(s.endswith("Users/navij/Desktop") for s in normalized))
+        self.assertTrue(any(s.endswith("Users/navij/OneDrive/Desktop") for s in normalized))
+
+    def test_no_home_dependency_on_windows(self):
+        env = {"USERPROFILE": r"C:\Users\navij"}
+        with patch.object(gl.sys, "platform", "win32"), \
+                patch.object(gl, "_windows_registry_value", return_value=""), \
+                patch.dict(gl.os.environ, env, clear=False):
+            gl.os.environ.pop("HOME", None)
+            dirs = gl._epic_shortcut_dirs()
+        normalized = [str(path).replace("\\", "/") for path in dirs]
+        self.assertTrue(any(s.endswith("Users/navij/OneDrive/Desktop") for s in normalized))
+
+    def test_dedupes_case_insensitively(self):
+        env = {"USERPROFILE": r"C:\Users\navij", "OneDrive": r"C:\Users\navij\OneDrive"}
+        with patch.object(gl.sys, "platform", "win32"), \
+                patch.object(gl, "_windows_registry_value", return_value=""), \
+                patch.dict(gl.os.environ, env, clear=False):
+            dirs = gl._epic_shortcut_dirs()
+        keys = [str(path).casefold() for path in dirs]
+        self.assertEqual(len(keys), len(set(keys)))
+
+
+class LauncherInstalledPathsTests(unittest.TestCase):
+    """``LauncherInstalled.dat`` é descoberto em instalações por usuário (``%LOCALAPPDATA%``)."""
+
+    def test_local_appdata_candidate_is_included(self):
+        env = {"LOCALAPPDATA": r"C:\Users\navij\AppData\Local", "PROGRAMDATA": r"C:\ProgramData"}
+        with patch.dict(gl.os.environ, env, clear=False):
+            paths = gl._epic_launcher_installed_paths()
+        normalized = [str(path).replace("\\", "/") for path in paths]
+        self.assertTrue(
+            any(s.endswith("Local/Epic Games/Launcher/LauncherInstalled.dat") for s in normalized)
+        )
+        self.assertTrue(
+            any(s.endswith("Local/EpicGamesLauncher/LauncherInstalled.dat") for s in normalized)
+        )
+
+    def test_discovers_per_user_dat_when_programdata_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "Local"
+            dat = local / "Epic Games" / "Launcher" / "LauncherInstalled.dat"
+            dat.parent.mkdir(parents=True)
+            dat.write_text(
+                json.dumps(
+                    {
+                        "InstallationList": [
+                            {
+                                "AppName": "Sugar",
+                                "InstallLocation": r"D:\Epic\rocketleague",
+                                "NamespaceId": "9773aa1aa54f4f7b80e44bef04986cea",
+                                "ItemId": "530145df28a24424923f5828cc9031a1",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "LOCALAPPDATA": str(local),
+                "PROGRAMDATA": str(Path(tmp) / "nonexistent_programdata"),
+            }
+            with patch.dict(gl.os.environ, env, clear=False):
+                entries = gl._epic_entries_from_installed_dat()
+        self.assertEqual([entry.name for entry in entries], ["Rocket League"])
+
+
 
 
 if __name__ == "__main__":
