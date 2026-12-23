@@ -73,12 +73,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,BackSeatAI}";
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
-; Encerra qualquer instância residual do BackseatAI.exe ANTES da checagem de
-; arquivos em uso e da extração. Isso garante que até usuários migrando da
-; v1.0.0 (com o auto-updater antigo, que pode deixar o processo vivo segurando
-; arquivos) atualizem em 1 clique, sem travas de "arquivo em uso".
-; Exec é 100% Pascal Script válido no Inno Setup 6: aguarda o taskkill terminar
-; (ewWaitUntilTerminated) e um curto Sleep libera os handles antes da cópia.
+// Encerra qualquer instância residual do BackseatAI.exe ANTES da checagem de
+// arquivos em uso e da extração. Isso garante que até usuários migrando da
+// v1.0.0 (com o auto-updater antigo, que pode deixar o processo vivo segurando
+// arquivos) atualizem em 1 clique, sem travas de "arquivo em uso".
+// Exec é 100% Pascal Script válido no Inno Setup 6: aguarda o taskkill terminar
+// (ewWaitUntilTerminated) e um curto Sleep libera os handles antes da cópia.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
