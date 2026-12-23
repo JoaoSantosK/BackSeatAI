@@ -24,6 +24,7 @@ primeira busca real).
 from __future__ import annotations
 
 import configparser
+import ctypes
 import json
 import os
 import re
@@ -116,6 +117,7 @@ class GameEntry:
     launch_args: tuple[str, ...] = ()
     app_id: str = ""
     aliases: tuple[str, ...] = ()     # nomes alternativos para a busca (ex.: codinomes)
+    install_dir: str = ""             # pasta de instalação (informativo/diagnóstico)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +128,7 @@ class GameEntry:
             "launch_args": list(self.launch_args),
             "app_id": self.app_id,
             "aliases": list(self.aliases),
+            "install_dir": self.install_dir,
         }
 
 
@@ -223,6 +226,79 @@ def _windows_registry_value(hive_name: str, subkey: str, value_name: str) -> str
         return str(value or "")
     except OSError:
         return ""
+
+
+# --------------------------------------------------------------------------- #
+# Known Folders do Windows (``SHGetKnownFolderPath``) -- resolve Desktop/OneDrive
+# --------------------------------------------------------------------------- #
+# Identificadores ``FOLDERID_*`` (GUIDs) consumidos por ``SHGetKnownFolderPath``.
+_FOLDER_IDS: dict[str, tuple[int, int, int, tuple[int, ...]]] = {
+    # FOLDERID_Desktop
+    "desktop": (0xB4BFCC3A, 0xDB2C, 0x424C, (0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41)),
+    # FOLDERID_PublicDesktop
+    "public_desktop": (0xC4AA340D, 0xF20F, 0x4863, (0xAF, 0xEF, 0xF8, 0x7E, 0xF2, 0xE6, 0xBA, 0x25)),
+    # FOLDERID_Programs
+    "programs": (0xA77F5D77, 0x2E2B, 0x44C3, (0xA6, 0xA2, 0xAB, 0xA6, 0x01, 0x05, 0x4A, 0x51)),
+}
+
+
+class _GUID(ctypes.Structure):
+    """GUID Win32 (campos suficientes para ``SHGetKnownFolderPath``)."""
+
+    _fields_ = [
+        ("Data1", ctypes.c_ulong),
+        ("Data2", ctypes.c_ushort),
+        ("Data3", ctypes.c_ushort),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _windows_known_folder_path(folder_key: str) -> str:
+    """Resolve uma Known Folder do Windows via ``SHGetKnownFolderPath``.
+
+    Usa a API oficial do Shell (a mesma usada pelo Explorer), cobrindo o
+    redirecionamento da Área de Trabalho pelo OneDrive sem depender de variáveis
+    de ambiente. 100% stdlib e importável no Linux (onde devolve ``""`` sem tocar
+    em ``ctypes.windll``). A memória devolvida pela API é sempre liberada com
+    ``ole32.CoTaskMemFree`` no bloco ``finally``.
+    """
+    if sys.platform != "win32":
+        return ""
+    values = _FOLDER_IDS.get(folder_key)
+    if values is None:
+        return ""
+    try:
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+    except Exception:  # pragma: no cover - somente Windows
+        return ""
+
+    folder_id = _GUID(values[0], values[1], values[2], (ctypes.c_ubyte * 8)(*values[3]))
+    p_path = ctypes.c_void_p()
+    try:
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        hr = shell32.SHGetKnownFolderPath(
+            ctypes.byref(folder_id), ctypes.c_uint32(0), None, ctypes.byref(p_path)
+        )
+        if hr == 0 and p_path.value:
+            return ctypes.wstring_at(p_path.value)
+    except Exception:  # pragma: no cover - somente Windows
+        return ""
+    finally:
+        if p_path.value:
+            try:
+                ole32.CoTaskMemFree(p_path)
+            except Exception:  # pragma: no cover - somente Windows
+                pass
+    return ""
 
 
 def _dedupe_paths(paths: Iterable[Path]) -> list[Path]:
@@ -446,10 +522,229 @@ def _epic_launcher_installed_path() -> Path:
     return Path(fallback) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
 
 
+# --------------------------------------------------------------------------- #
+# Epic Games -- bibliotecas de instalação e manifestos ``.egstore/*.mancpn``
+# --------------------------------------------------------------------------- #
+_EPIC_EGSTORE_DIR_NAME = ".egstore"
+# Relativos de ``GameUserSettings.ini`` (per-user) que podem declarar a biblioteca.
+_EPIC_SETTINGS_RELATIVE = (
+    Path("EpicGamesLauncher") / "Saved" / "Config" / "Windows" / "GameUserSettings.ini",
+    Path("Epic Games") / "Launcher" / "Saved" / "Config" / "Windows" / "GameUserSettings.ini",
+)
+_EPIC_INSTALL_LOCATION_RE = re.compile(
+    r"^\s*(?:DefaultAppInstallLocation|InstallLocation)\s*=\s*(?P<value>.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _safe_is_dir(entry: os.DirEntry) -> bool:
+    """``DirEntry.is_dir()`` tolerante a ``OSError`` (reparse point/junction ruim)."""
+    try:
+        return entry.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(entry: os.DirEntry) -> bool:
+    """``DirEntry.is_file()`` tolerante a ``OSError``."""
+    try:
+        return entry.is_file()
+    except OSError:
+        return False
+
+
+def _epic_settings_install_locations() -> list[Path]:
+    """Bibliotecas de instalação declaradas no ``GameUserSettings.ini`` da Epic."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return []
+    base = Path(local_app_data)
+    locations: list[Path] = []
+    for relative in _EPIC_SETTINGS_RELATIVE:
+        settings = base / relative
+        if not settings.is_file():
+            continue
+        try:
+            text = _read_text_utf8sig(settings)
+        except OSError:
+            continue
+        for line in text.splitlines():
+            match = _EPIC_INSTALL_LOCATION_RE.match(line)
+            if match:
+                value = match.group("value").strip().strip('"')
+                if value:
+                    locations.append(Path(value))
+    return locations
+
+
+def _windows_drive_roots() -> list[Path]:
+    """Raízes de unidades no Windows (``C:\\``, ``D:\\``...) sem travar em drives mortos."""
+    listdrives = getattr(os, "listdrives", None)
+    if callable(listdrives):
+        try:
+            return _dedupe_paths([Path(drive) for drive in listdrives()])
+        except OSError:
+            return []
+    roots: list[Path] = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        candidate = Path(f"{letter}:\\")
+        try:
+            if candidate.exists():
+                roots.append(candidate)
+        except OSError:
+            continue
+    return _dedupe_paths(roots)
+
+
+def _epic_library_dirs() -> list[Path]:
+    """Diretórios raiz de bibliotecas da Epic a inspecionar em busca de ``.egstore``.
+
+    Cobre instalações por usuário (``%USERPROFILE%\\Epic Games``) e clássicas
+    (``Program Files``), bibliotecas declaradas em ``GameUserSettings.ini`` e
+    ``<unidade>\\Epic Games`` para cada unidade montada no Windows.
+    """
+    dirs: list[Path] = []
+    for key in ("USERPROFILE", "HOME"):
+        value = os.environ.get(key)
+        if value:
+            dirs.append(Path(value) / "Epic Games")
+    try:
+        dirs.append(Path.home() / "Epic Games")
+    except Exception:  # pragma: no cover - ambiente exótico
+        pass
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        dirs.append(Path(local_app_data) / "Epic Games")
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        value = os.environ.get(key)
+        if value:
+            dirs.append(Path(value) / "Epic Games")
+    dirs.append(Path(r"C:\Program Files\Epic Games"))
+    dirs.append(Path(r"C:\Program Files (x86)\Epic Games"))
+    dirs.extend(_epic_settings_install_locations())
+    if sys.platform == "win32":
+        for drive in _windows_drive_roots():
+            dirs.append(drive / "Epic Games")
+            dirs.append(drive / "Games" / "Epic Games")
+    return _dedupe_paths(dirs)
+
+
+def _find_child_dir_ci(parent: Path, name: str) -> Path | None:
+    """Localiza um subdiretório pelo nome ignorando maiúsculas/minúsculas."""
+    try:
+        with os.scandir(parent) as iterator:
+            for entry in iterator:
+                if _safe_is_dir(entry) and entry.name.casefold() == name.casefold():
+                    return Path(entry.path)
+    except OSError:
+        return None
+    return None
+
+
+def _epic_mancpn_launch_target(app_name: str, namespace: str, item_id: str) -> str:
+    """Monta a URI oficial da Epic a partir dos dados de um ``*.mancpn``."""
+    app_name = str(app_name or "").strip()
+    namespace = str(namespace or "").strip()
+    item_id = str(item_id or "").strip()
+    if namespace and item_id and app_name:
+        return f"{_EPIC_URI_MARKER}{namespace}:{item_id}:{app_name}?action=launch"
+    return f"{_EPIC_URI_MARKER}{quote(app_name, safe='')}?action=launch&silent=true"
+
+
+def _epic_entry_from_mancpn(path: Path, game_dir: Path) -> GameEntry | None:
+    """Converte um ``<jogo>/.egstore/*.mancpn`` (JSON) em :class:`GameEntry`."""
+    try:
+        text = _read_text_utf8sig(path)
+    except OSError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    app_name = str(data.get("AppName") or "").strip()
+    namespace = str(data.get("CatalogNamespace") or data.get("NamespaceId") or "").strip()
+    item_id = str(data.get("CatalogItemId") or data.get("ItemId") or "").strip()
+    dir_name = game_dir.name.strip()
+    if not app_name and not dir_name:
+        return None
+    name = _epic_display_name(app_name or dir_name, str(game_dir)) or app_name or dir_name
+    aliases = _epic_name_aliases((app_name, dir_name), name)
+    return GameEntry(
+        name=name,
+        store="epic",
+        launch_kind="url",
+        launch_target=_epic_mancpn_launch_target(app_name, namespace, item_id),
+        app_id=app_name or dir_name,
+        aliases=aliases,
+        install_dir=str(game_dir),
+    )
+
+
+def _epic_egstore_entries() -> tuple[list[GameEntry], int]:
+    """Descobre jogos via ``<lib>/<jogo>/.egstore/*.mancpn`` (instalação per-user).
+
+    Devolve ``(entradas, quantidade_de_libs_existentes)``. Cada diretório e cada
+    arquivo é lido em ``try/except OSError`` para que um jogo corrompido ou sem
+    permissão nunca zere a varredura dos demais.
+    """
+    entries: list[GameEntry] = []
+    seen: set[str] = set()
+    library_dirs = 0
+    for library in _epic_library_dirs():
+        if not library.is_dir():
+            continue
+        library_dirs += 1
+        try:
+            with os.scandir(library) as iterator:
+                game_dirs = [Path(entry.path) for entry in iterator if _safe_is_dir(entry)]
+        except OSError:
+            continue
+        for game_dir in game_dirs:
+            egstore = game_dir / _EPIC_EGSTORE_DIR_NAME
+            if not egstore.is_dir():
+                egstore = _find_child_dir_ci(game_dir, _EPIC_EGSTORE_DIR_NAME)
+                if egstore is None:
+                    continue
+            try:
+                with os.scandir(egstore) as iterator:
+                    mancpn_files = [
+                        Path(entry.path)
+                        for entry in iterator
+                        if _safe_is_file(entry) and entry.name.casefold().endswith(".mancpn")
+                    ]
+            except OSError:
+                continue
+            for mancpn in mancpn_files:
+                entry = _epic_entry_from_mancpn(mancpn, game_dir)
+                if entry is None:
+                    continue
+                key = _epic_dedup_key(entry)
+                if key in seen:
+                    continue
+                seen.add(key)
+                entries.append(entry)
+    return entries, library_dirs
+
+
 # Nomes de pasta possíveis para a Área de Trabalho (inclui PT-BR "Área de Trabalho").
 _SHORTCUT_DESKTOP_NAMES = ("Desktop", "Área de Trabalho", "Area de Trabalho")
 # Possíveis nomes da pasta raiz do OneDrive no perfil do usuário.
 _SHORTCUT_ONEDRIVE_FOLDER_NAMES = ("OneDrive", "OneDrive - Personal", "OneDrive - Pessoal")
+
+
+_PERCENT_VAR_RE = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
+
+
+def _expand_env_percent(value: str) -> str:
+    """Expande ``%VAR%`` (Windows) usando ``os.environ`` de forma portátil."""
+    if not value:
+        return ""
+    expanded = _PERCENT_VAR_RE.sub(
+        lambda match: os.environ.get(match.group(1), match.group(0)), value
+    )
+    return os.path.expandvars(expanded)
 
 
 def _windows_shell_folder_value(hive_name: str, value_name: str) -> str:
@@ -467,24 +762,36 @@ def _windows_shell_folder_value(hive_name: str, value_name: str) -> str:
     )
     if not raw:
         return ""
-    return os.path.expandvars(raw)
+    return _expand_env_percent(raw)
 
 
 def _epic_shortcut_dirs() -> list[Path]:
     """Pastas com atalhos ``.url`` (Desktop / OneDrive / Menu Iniciar) no Windows.
 
-    Combina três fontes: (1) Registro ``User Shell Folders`` (autoritativo para
-    Desktop/Menu Iniciar, cobrindo OneDrive e ``Área de Trabalho`` em PT-BR);
-    (2) candidatos derivados de ``USERPROFILE``/``HOME``/``Path.home()``; e
-    (3) variáveis ``OneDrive``/``OneDriveConsumer``/``OneDriveCommercial`` e
-    ``PUBLIC``. Nunca depende exclusivamente de ``HOME`` (ausente no Windows).
+    Ordem de prioridade:
+      1. Known Folders nativas (``SHGetKnownFolderPath``) -- cobrem o Desktop
+         redirecionado pelo OneDrive sem depender de variáveis de ambiente;
+      2. Registro ``User Shell Folders`` (incluindo a chave GUID do OneDrive
+         ``{754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5}``);
+      3. candidatos derivados de ``USERPROFILE``/``HOME``/``Path.home()``;
+      4. variáveis ``OneDrive``/``OneDriveConsumer``/``OneDriveCommercial`` e
+         ``PUBLIC``;
+      5. Menu Iniciar (Programs) por usuário e para todos os usuários.
+    Nunca depende exclusivamente de ``HOME`` (ausente no Windows).
     """
     dirs: list[Path] = []
 
-    # 1) Registro do Windows (fonte autoritativa).
     if sys.platform == "win32":
+        # 1) Known Folders nativas (fonte mais confiável no Windows 11 + OneDrive).
+        for folder_key in ("desktop", "public_desktop", "programs"):
+            known = _windows_known_folder_path(folder_key)
+            if known:
+                dirs.append(Path(known))
+
+        # 2) Registro do Windows (fonte autoritativa clássica).
         for hive_name, value_name in (
             ("HKCU", "Desktop"),
+            ("HKCU", "{754AC886-DF64-4CBA-86B5-F7FBF4FBCEF5}"),
             ("HKCU", "Programs"),
             ("HKLM", "Common Desktop"),
             ("HKLM", "Common Programs"),
@@ -493,7 +800,7 @@ def _epic_shortcut_dirs() -> list[Path]:
             if value:
                 dirs.append(Path(value))
 
-    # 2) Bases por perfil do usuário.
+    # 3) Bases por perfil do usuário.
     profile_bases: list[Path] = []
     for key in ("USERPROFILE", "HOME"):
         value = os.environ.get(key)
@@ -533,17 +840,52 @@ def _epic_shortcut_dirs() -> list[Path]:
     return _dedupe_paths(dirs)
 
 
-def _read_text_utf8sig(path: Path) -> str:
-    """Lê um arquivo tolerando o BOM UTF-8 do Windows (``utf-8-sig``)."""
-    raw = path.read_bytes()
+def _decode_bytes(raw: bytes) -> str:
+    """Decodifica bytes tolerando BOM/UTF-8/UTF-16/``cp1252``/``latin-1``.
+
+    A ordem prioriza os formatos realmente usados pelo Windows para ``.url`` e
+    JSONs de manifesto: ``utf-8-sig`` (BOM), ``utf-16`` (com ou sem BOM, detectado
+    por bytes nulos), ``utf-8`` e, por fim, ``cp1252``/``latin-1``.
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.count(b"\x00") > max(1, len(raw) // 4):
+        # UTF-16 sem BOM (típico do Windows): quase metade dos bytes é 0x00.
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
     try:
-        return raw.decode("utf-8-sig")
+        return raw.decode("utf-8")
     except UnicodeDecodeError:
-        return raw.decode("utf-8", errors="replace")
+        pass
+    for encoding in ("cp1252", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_text_utf8sig(path: Path) -> str:
+    """Lê um arquivo tolerando BOM UTF-8 e demais codificações do Windows."""
+    raw = path.read_bytes()
+    return _decode_bytes(raw)
+
+
+_URL_LINE_RE = re.compile(r"^\s*url\s*=\s*(?P<value>.+?)\s*$", re.IGNORECASE)
 
 
 def _read_url_shortcut(path: Path) -> str:
-    """Extrai a ``URL=`` de um atalho ``.url`` (INI), com fallback linha a linha."""
+    """Extrai a ``URL=`` de um atalho ``.url`` (INI) com fallback linha a linha.
+
+    Tolera ``utf-8``/``utf-16``/``cp1252`` (via ``_read_text_utf8sig``), múltiplas
+    seções (ex.: ``[{GUID}]`` da Steam), ``URL`` com espaços ao redor do ``=`` e
+    valores com ``:`` literal, ``%3A`` e/ou ``&silent=true``.
+    """
     try:
         text = _read_text_utf8sig(path)
     except OSError:
@@ -557,9 +899,9 @@ def _read_url_shortcut(path: Path) -> str:
     except configparser.Error:
         pass
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.casefold().startswith("url="):
-            return stripped[4:].strip()
+        match = _URL_LINE_RE.match(line)
+        if match:
+            return match.group("value").strip()
     return ""
 
 
@@ -805,8 +1147,35 @@ def _epic_entries_from_installed_dat() -> list[GameEntry]:
     return entries
 
 
-def _epic_shortcut_scan() -> tuple[list[GameEntry], int, int]:
-    """Fonte 3: varre atalhos ``.url`` e devolve ``(entradas, dirs_existentes, arquivos)``.
+_MAX_SHORTCUT_DEPTH = 3
+
+
+def _iter_url_files(root: Path, max_depth: int = _MAX_SHORTCUT_DEPTH):
+    """Gera arquivos ``*.url`` sob ``root`` (até ``max_depth`` níveis).
+
+    Cada diretório e cada entrada é isolado em ``try/except OSError`` para que um
+    reparse point/junction problemático do OneDrive (ou uma subpasta sem
+    permissão) nunca aborte a varredura do nível raiz, onde ficam os atalhos do
+    Desktop.
+    """
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        directory, depth = stack.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                for entry in iterator:
+                    if _safe_is_dir(entry):
+                        if depth < max_depth:
+                            stack.append((Path(entry.path), depth + 1))
+                        continue
+                    if entry.name.casefold().endswith(".url"):
+                        yield Path(entry.path)
+        except OSError:
+            continue
+
+
+def _epic_shortcut_scan() -> tuple[list[GameEntry], int, int, int]:
+    """Fonte ``.url``: devolve ``(entradas, dirs_existentes, arquivos, erros)``.
 
     Cada arquivo ``*.url`` é lido dentro do seu próprio ``try/except``: um atalho
     corrompido, sem permissão ou uma seção ``[{...}]`` da Steam nunca interrompe a
@@ -816,21 +1185,14 @@ def _epic_shortcut_scan() -> tuple[list[GameEntry], int, int]:
     seen: set[str] = set()
     existing_dirs = [directory for directory in _epic_shortcut_dirs() if directory.is_dir()]
     url_files_scanned = 0
+    url_errors = 0
     for directory in existing_dirs:
-        try:
-            shortcuts = sorted(directory.rglob("*.url"))
-        except OSError:
-            # Um subdiretório/junction problemático não pode zerar a varredura:
-            # cai para uma leitura não-recursiva da própria pasta.
-            try:
-                shortcuts = sorted(directory.glob("*.url"))
-            except OSError:
-                continue
-        for shortcut in shortcuts:
+        for shortcut in _iter_url_files(directory):
             url_files_scanned += 1
             try:
                 uri = _read_url_shortcut(shortcut)
             except Exception as exc:  # noqa: BLE001 - nunca abortar por um .url ruim
+                url_errors += 1
                 _safe_log(f"[GameLauncher] Epic: {shortcut.name} ignorado ({exc})")
                 continue
             if not uri or _EPIC_URI_MARKER not in uri.casefold():
@@ -861,12 +1223,12 @@ def _epic_shortcut_scan() -> tuple[list[GameEntry], int, int]:
                     aliases=aliases,
                 )
             )
-    return entries, len(existing_dirs), url_files_scanned
+    return entries, len(existing_dirs), url_files_scanned, url_errors
 
 
 def _epic_entries_from_shortcuts() -> list[GameEntry]:
-    """Fonte 3: atalhos ``.url`` (Desktop / OneDrive / Menu Iniciar) com URI da Epic."""
-    entries, _dirs, _files = _epic_shortcut_scan()
+    """Fonte ``.url``: atalhos (Desktop / OneDrive / Menu Iniciar) com URI da Epic."""
+    entries, _dirs, _files, _errors = _epic_shortcut_scan()
     return entries
 
 
@@ -893,19 +1255,40 @@ def _merge_epic_entries(existing: GameEntry, new: GameEntry) -> GameEntry:
         launch_target=target,
         app_id=existing.app_id or new.app_id,
         aliases=aliases,
+        install_dir=existing.install_dir or new.install_dir,
+    )
+
+
+def _log_epic_diagnostic(url_errors: int = 0) -> None:
+    """Loga candidatos (sem dados sensíveis) quando nenhum jogo Epic é indexado."""
+    try:
+        existing_shortcuts = sorted(
+            str(path) for path in _epic_shortcut_dirs() if path.is_dir()
+        )
+        existing_libs = sorted(str(path) for path in _epic_library_dirs() if path.is_dir())
+    except Exception as exc:  # noqa: BLE001 - diagnóstico nunca quebra a descoberta
+        _safe_log(f"[GameLauncher] Epic: falha no diagnóstico: {exc}")
+        return
+    _safe_log(
+        "[GameLauncher] Epic: nenhum jogo encontrado. "
+        f"shortcut_dirs=[{', '.join(existing_shortcuts) or 'nenhuma'}]; "
+        f"lib_dirs=[{', '.join(existing_libs) or 'nenhuma'}]; "
+        f"url_errors={url_errors}"
     )
 
 
 def discover_epic_games() -> list[GameEntry]:
-    """Indexa jogos da Epic combinando ``.item``, ``LauncherInstalled.dat`` e ``.url``.
+    """Indexa jogos da Epic combinando ``.item``, ``.egstore/*.mancpn``, ``.url`` e ``LauncherInstalled.dat``.
 
+    Ordem de prioridade (o merge preserva a entrada de maior prioridade):
+    ``.item`` > ``.egstore/*.mancpn`` > ``.url`` > ``LauncherInstalled.dat``.
     Cada fonte é isolada: uma falha (arquivo corrompido, disco ausente) não
     interrompe as demais. As entradas são deduplicadas pelo ``AppName`` e os
-    nomes alternativos são preservados para a busca. Prefere-se a URI completa
-    (``namespace%3Aitem%3Aapp``) quando disponível.
+    nomes alternativos são preservados para a busca.
     """
     item_entries = _epic_entries_from_items()
-    url_entries, shortcut_dirs_count, url_files_count = _epic_shortcut_scan()
+    mancpn_entries, library_dirs_count = _epic_egstore_entries()
+    url_entries, shortcut_dirs_count, url_files_count, url_errors = _epic_shortcut_scan()
     dat_entries = _epic_entries_from_installed_dat()
 
     games: list[GameEntry] = []
@@ -922,6 +1305,8 @@ def discover_epic_games() -> list[GameEntry]:
 
     for entry in item_entries:
         _add(entry)
+    for entry in mancpn_entries:
+        _add(entry)
     for entry in url_entries:
         _add(entry)
     for entry in dat_entries:
@@ -929,9 +1314,13 @@ def discover_epic_games() -> list[GameEntry]:
 
     _safe_log(
         f"[GameLauncher] Epic: {len(games)} jogos indexados "
-        f"(item={len(item_entries)}, dat={len(dat_entries)}, url={len(url_entries)}; "
-        f"shortcut_dirs={shortcut_dirs_count}, url_files={url_files_count})"
+        f"(item={len(item_entries)}, mancpn={len(mancpn_entries)}, "
+        f"dat={len(dat_entries)}, url={len(url_entries)}; "
+        f"lib_dirs={library_dirs_count}, shortcut_dirs={shortcut_dirs_count}, "
+        f"url_files={url_files_count}, url_errors={url_errors})"
     )
+    if not games:
+        _log_epic_diagnostic(url_errors)
     return games
 
 
