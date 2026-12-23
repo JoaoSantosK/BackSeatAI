@@ -345,6 +345,26 @@ class PackagingArtifactsTests(unittest.TestCase):
         ):
             self.assertIn(token, content)
 
+    def test_workflow_syncs_version_before_pyinstaller(self):
+        """Regressão do Bug 1: a versão DEVE ser sincronizada antes do PyInstaller.
+
+        Se ``Sync version into sources`` vier depois de ``Build with PyInstaller``,
+        o binário PyInstaller empacota o ``core/version.py`` antigo (1.0.0) e o
+        auto-updater entra em loop v1.0.0 -> v1.0.1.
+        """
+        content = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(encoding="utf-8")
+        sync_index = content.index("Sync version into sources")
+        verify_index = content.index("Verify synced version")
+        pyinstaller_index = content.index("Build with PyInstaller")
+        installer_index = content.index("Build installer")
+        # Ordem estrita: sync < guarda < PyInstaller < Inno Setup.
+        self.assertLess(sync_index, verify_index)
+        self.assertLess(verify_index, pyinstaller_index)
+        self.assertLess(pyinstaller_index, installer_index)
+        # A guarda de versão usa o código pedido (assert de igualdade exata).
+        self.assertIn("from core.version import __version__", content)
+        self.assertIn("assert __version__ == v", content)
+
     def test_fetch_models_script_is_stdlib_only(self):
         content = (ROOT / "scripts" / "fetch_models.py").read_text(encoding="utf-8")
         for forbidden in ("import requests", "import tqdm", "from tqdm"):

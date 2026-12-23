@@ -393,44 +393,144 @@ def _epic_registry_manifest_dirs() -> list[Path]:
 
 
 def _epic_manifests_dirs() -> list[Path]:
-    """Diretórios de ``*.item`` da Epic, deduplicados, via ProgramData + Registro."""
-    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    candidates = [
-        Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests",
-        Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests"),
-    ]
+    """Diretórios de ``*.item`` da Epic, deduplicados, via ProgramData + per-user + Registro.
+
+    Além de ``%PROGRAMDATA%\\Epic\\...`` (instalação para todos os usuários), cobre
+    instalações por usuário em ``%LOCALAPPDATA%`` (Launcher moderno instalado no
+    perfil, sem pasta ``C:\\ProgramData\\Epic``).
+    """
+    candidates = [Path(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")]
+    program_data = os.environ.get("PROGRAMDATA")
+    if program_data:
+        candidates.append(
+            Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+        )
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        base = Path(local_app_data)
+        candidates.append(base / "Epic Games" / "Launcher" / "Data" / "Manifests")
+        candidates.append(base / "EpicGamesLauncher" / "Data" / "Manifests")
     candidates.extend(_epic_registry_manifest_dirs())
     return _dedupe_paths(candidates)
 
 
+# Subcaminhos relativos de ``LauncherInstalled.dat`` usados tanto em ``%PROGRAMDATA%``
+# (clássico) quanto em ``%LOCALAPPDATA%`` (instalação por usuário).
+_EPIC_LAUNCHER_DAT_RELATIVE = (
+    Path("Epic") / "UnrealEngineLauncher" / "LauncherInstalled.dat",
+    Path("Epic Games") / "Launcher" / "LauncherInstalled.dat",
+    Path("EpicGamesLauncher") / "LauncherInstalled.dat",
+    Path("UnrealEngineLauncher") / "LauncherInstalled.dat",
+)
+
+
+def _epic_launcher_installed_paths() -> list[Path]:
+    """Candidatos de ``LauncherInstalled.dat`` (ProgramData + per-user ``%LOCALAPPDATA%``)."""
+    candidates = [Path(r"C:\ProgramData\Epic\UnrealEngineLauncher\LauncherInstalled.dat")]
+    program_data = os.environ.get("PROGRAMDATA")
+    if program_data:
+        for relative in _EPIC_LAUNCHER_DAT_RELATIVE:
+            candidates.append(Path(program_data) / relative)
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        for relative in _EPIC_LAUNCHER_DAT_RELATIVE:
+            candidates.append(Path(local_app_data) / relative)
+    return _dedupe_paths(candidates)
+
+
 def _epic_launcher_installed_path() -> Path:
-    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    return Path(program_data) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+    """Compatibilidade: primeiro ``LauncherInstalled.dat`` existente; senão o clássico."""
+    for path in _epic_launcher_installed_paths():
+        if path.is_file():
+            return path
+    fallback = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return Path(fallback) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+
+
+# Nomes de pasta possíveis para a Área de Trabalho (inclui PT-BR "Área de Trabalho").
+_SHORTCUT_DESKTOP_NAMES = ("Desktop", "Área de Trabalho", "Area de Trabalho")
+# Possíveis nomes da pasta raiz do OneDrive no perfil do usuário.
+_SHORTCUT_ONEDRIVE_FOLDER_NAMES = ("OneDrive", "OneDrive - Personal", "OneDrive - Pessoal")
+
+
+def _windows_shell_folder_value(hive_name: str, value_name: str) -> str:
+    """Lê ``User Shell Folders\\<value_name>`` do Registro e expande ``%VAR%``.
+
+    Essa é a fonte autoritativa do Windows para a Área de Trabalho/Menu Iniciar:
+    cobre OneDrive (``%USERPROFILE%\\OneDrive\\Desktop``), redirecionamentos e
+    nomes localizados (ex.: ``Área de Trabalho``) que variáveis de ambiente
+    isoladas não garantem.
+    """
+    raw = _windows_registry_value(
+        hive_name,
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        value_name,
+    )
+    if not raw:
+        return ""
+    return os.path.expandvars(raw)
 
 
 def _epic_shortcut_dirs() -> list[Path]:
-    """Pastas comuns do Windows (Desktop / Menu Iniciar) com atalhos ``.url``."""
+    """Pastas com atalhos ``.url`` (Desktop / OneDrive / Menu Iniciar) no Windows.
+
+    Combina três fontes: (1) Registro ``User Shell Folders`` (autoritativo para
+    Desktop/Menu Iniciar, cobrindo OneDrive e ``Área de Trabalho`` em PT-BR);
+    (2) candidatos derivados de ``USERPROFILE``/``HOME``/``Path.home()``; e
+    (3) variáveis ``OneDrive``/``OneDriveConsumer``/``OneDriveCommercial`` e
+    ``PUBLIC``. Nunca depende exclusivamente de ``HOME`` (ausente no Windows).
+    """
     dirs: list[Path] = []
-    home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or ""
-    if home:
-        dirs.append(Path(home) / "Desktop")
-        dirs.append(Path(home) / "OneDrive" / "Desktop")
-    one_drive = (
-        os.environ.get("OneDrive")
-        or os.environ.get("OneDriveConsumer")
-        or os.environ.get("OneDriveCommercial")
-        or ""
-    )
-    if one_drive:
-        dirs.append(Path(one_drive) / "Desktop")
+
+    # 1) Registro do Windows (fonte autoritativa).
+    if sys.platform == "win32":
+        for hive_name, value_name in (
+            ("HKCU", "Desktop"),
+            ("HKCU", "Programs"),
+            ("HKLM", "Common Desktop"),
+            ("HKLM", "Common Programs"),
+        ):
+            value = _windows_shell_folder_value(hive_name, value_name)
+            if value:
+                dirs.append(Path(value))
+
+    # 2) Bases por perfil do usuário.
+    profile_bases: list[Path] = []
+    for key in ("USERPROFILE", "HOME"):
+        value = os.environ.get(key)
+        if value:
+            profile_bases.append(Path(value))
+    try:
+        profile_bases.append(Path.home())
+    except Exception:  # pragma: no cover - Path.home() pode falhar em ambiente exótico
+        pass
+
+    for base in profile_bases:
+        for name in _SHORTCUT_DESKTOP_NAMES:
+            dirs.append(base / name)
+        for one_drive_name in _SHORTCUT_ONEDRIVE_FOLDER_NAMES:
+            for name in _SHORTCUT_DESKTOP_NAMES:
+                dirs.append(base / one_drive_name / name)
+
+    # 3) Raízes explícitas do OneDrive e Área de Trabalho pública.
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        value = os.environ.get(key)
+        if value:
+            for name in _SHORTCUT_DESKTOP_NAMES:
+                dirs.append(Path(value) / name)
     public = os.environ.get("PUBLIC")
     if public:
-        dirs.append(Path(public) / "Desktop")
+        for name in _SHORTCUT_DESKTOP_NAMES:
+            dirs.append(Path(public) / name)
+
+    # 4) Menu Iniciar (Programs) por usuário e para todos os usuários.
     appdata = os.environ.get("APPDATA")
     if appdata:
         dirs.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
-    program_data = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    dirs.append(Path(program_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    program_data = os.environ.get("PROGRAMDATA")
+    if program_data:
+        dirs.append(Path(program_data) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+
     return _dedupe_paths(dirs)
 
 
@@ -686,47 +786,77 @@ def _epic_entries_from_items() -> list[GameEntry]:
 
 
 def _epic_entries_from_installed_dat() -> list[GameEntry]:
-    """Fonte 2: ``LauncherInstalled.dat`` (jogos sem ``DisplayName``)."""
-    path = _epic_launcher_installed_path()
-    if not path.is_file():
-        return []
-    try:
-        text = _read_text_utf8sig(path)
-    except OSError as exc:
-        _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat ilegível: {exc}")
-        return []
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat JSON inválido: {exc}")
-        return []
-    return _epic_entries_from_launcher_installed(data)
+    """Fonte 2: ``LauncherInstalled.dat`` (ProgramData + per-user ``%LOCALAPPDATA%``)."""
+    entries: list[GameEntry] = []
+    seen_apps: set[str] = set()
+    for path in _epic_launcher_installed_paths():
+        if not path.is_file():
+            continue
+        try:
+            text = _read_text_utf8sig(path)
+        except OSError as exc:
+            _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat ilegível ({path}): {exc}")
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            _safe_log(f"[GameLauncher] Epic: LauncherInstalled.dat JSON inválido ({path}): {exc}")
+            continue
+        for entry in _epic_entries_from_launcher_installed(data):
+            dedup_key = _epic_dedup_key(entry)
+            if dedup_key in seen_apps:
+                continue
+            seen_apps.add(dedup_key)
+            entries.append(entry)
+    return entries
 
 
-def _epic_entries_from_shortcuts() -> list[GameEntry]:
-    """Fonte 3: atalhos ``.url`` (Desktop / Menu Iniciar) com URI da Epic."""
+def _epic_shortcut_scan() -> tuple[list[GameEntry], int, int]:
+    """Fonte 3: varre atalhos ``.url`` e devolve ``(entradas, dirs_existentes, arquivos)``.
+
+    Cada arquivo ``*.url`` é lido dentro do seu próprio ``try/except``: um atalho
+    corrompido, sem permissão ou uma seção ``[{...}]`` da Steam nunca interrompe a
+    leitura dos demais ``.url`` da mesma pasta.
+    """
     entries: list[GameEntry] = []
     seen: set[str] = set()
-    for directory in _epic_shortcut_dirs():
-        if not directory.is_dir():
-            continue
+    existing_dirs = [directory for directory in _epic_shortcut_dirs() if directory.is_dir()]
+    url_files_scanned = 0
+    for directory in existing_dirs:
         try:
             shortcuts = sorted(directory.rglob("*.url"))
         except OSError:
-            continue
+            # Um subdiretório/junction problemático não pode zerar a varredura:
+            # cai para uma leitura não-recursiva da própria pasta.
+            try:
+                shortcuts = sorted(directory.glob("*.url"))
+            except OSError:
+                continue
         for shortcut in shortcuts:
-            uri = _read_url_shortcut(shortcut)
+            url_files_scanned += 1
+            try:
+                uri = _read_url_shortcut(shortcut)
+            except Exception as exc:  # noqa: BLE001 - nunca abortar por um .url ruim
+                _safe_log(f"[GameLauncher] Epic: {shortcut.name} ignorado ({exc})")
+                continue
             if not uri or _EPIC_URI_MARKER not in uri.casefold():
                 continue
             app_name = _epic_app_name_from_uri(uri)
-            name = shortcut.stem.strip()
-            if not name and not app_name:
+            raw_name = shortcut.stem.strip()
+            if not raw_name and not app_name:
                 continue
+            display = _epic_display_name(app_name, "") if app_name else ""
+            name = raw_name or display or app_name
+            # Se o nome do arquivo for apenas o codinome (ex.: "Sugar.url"), prefira
+            # o nome amigável conhecido ("Rocket League").
+            if app_name and display and _normalize_game_name(raw_name) == _normalize_game_name(app_name):
+                name = display
             dedup_key = (app_name or name).casefold()
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
-            aliases = _epic_name_aliases((app_name,), name or app_name)
+            friendly_alias = _EPIC_APPNAME_ALIASES.get(str(app_name or "").casefold(), "")
+            aliases = _epic_name_aliases((app_name, friendly_alias, raw_name), name)
             entries.append(
                 GameEntry(
                     name=name or app_name,
@@ -737,6 +867,12 @@ def _epic_entries_from_shortcuts() -> list[GameEntry]:
                     aliases=aliases,
                 )
             )
+    return entries, len(existing_dirs), url_files_scanned
+
+
+def _epic_entries_from_shortcuts() -> list[GameEntry]:
+    """Fonte 3: atalhos ``.url`` (Desktop / OneDrive / Menu Iniciar) com URI da Epic."""
+    entries, _dirs, _files = _epic_shortcut_scan()
     return entries
 
 
@@ -775,7 +911,7 @@ def discover_epic_games() -> list[GameEntry]:
     (``namespace%3Aitem%3Aapp``) quando disponível.
     """
     item_entries = _epic_entries_from_items()
-    url_entries = _epic_entries_from_shortcuts()
+    url_entries, shortcut_dirs_count, url_files_count = _epic_shortcut_scan()
     dat_entries = _epic_entries_from_installed_dat()
 
     games: list[GameEntry] = []
@@ -799,7 +935,8 @@ def discover_epic_games() -> list[GameEntry]:
 
     _safe_log(
         f"[GameLauncher] Epic: {len(games)} jogos indexados "
-        f"(item={len(item_entries)}, dat={len(dat_entries)}, url={len(url_entries)})"
+        f"(item={len(item_entries)}, dat={len(dat_entries)}, url={len(url_entries)}; "
+        f"shortcut_dirs={shortcut_dirs_count}, url_files={url_files_count})"
     )
     return games
 
