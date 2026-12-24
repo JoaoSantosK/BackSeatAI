@@ -1781,7 +1781,7 @@ class TtsAccelerationTests(unittest.TestCase):
             cache = Path(tempfile.mkdtemp())
             with patch.object(engine, "_tts_cache_dir", lambda: cache):
                 key = engine._tts_cache_key("Abrindo YouTube.", "v", "+10%", "+0Hz")
-                (cache / f"{key}.mp3").write_bytes(b"cached")
+                (cache / f"{key}.mp3").write_bytes(b"cached-mp3")
                 calls = {"n": 0}
 
                 def boom(*_a, **_k):
@@ -1789,13 +1789,12 @@ class TtsAccelerationTests(unittest.TestCase):
                     return b"fresh"
 
                 with patch.object(engine, "_render_sentence_mp3", boom):
-                    path, hit, cleanup = engine._synthesize_to_cache(
-                        "Abrindo YouTube.", "v", "+10%", "+0Hz", "f", engine._tts_generation
+                    data, hit = engine._synthesize_sentence(
+                        "Abrindo YouTube.", [("v", "+10%")], "+0Hz", engine._tts_generation
                     )
             self.assertTrue(hit)
-            self.assertFalse(cleanup)
+            self.assertEqual(data, b"cached-mp3")
             self.assertEqual(calls["n"], 0)
-            self.assertTrue(path.endswith(".mp3"))
         finally:
             engine._wake.close()
 
@@ -1810,7 +1809,7 @@ class TtsAccelerationTests(unittest.TestCase):
 
             with patch.object(engine, "_tts_cache_dir", lambda: None), \
                     patch.object(engine, "_render_sentence_mp3", lambda *_a, **_k: b"mp3"), \
-                    patch.object(engine, "_decode_tts_file", lambda _p: (np.zeros(240, dtype=np.int16), 24000)), \
+                    patch.object(engine, "_decode_tts_bytes", lambda _b: (np.zeros(240, dtype=np.int16), 24000)), \
                     patch("audio.audio_engine.sd.play", side_effect=fake_play), \
                     patch("audio.audio_engine.sd.get_stream", return_value=None), \
                     patch("audio.audio_engine.sd.stop"):
@@ -1819,6 +1818,67 @@ class TtsAccelerationTests(unittest.TestCase):
                 engine._tts_busy.set()
                 engine._tts_thread("Primeira frase. Segunda frase.", False, generation, None)
             self.assertEqual(len(played), 1)
+        finally:
+            engine._wake.close()
+
+    def test_normalize_rate_fallback_for_invalid_values(self):
+        self.assertEqual(AudioEngine._normalize_rate(None), "+10%")
+        self.assertEqual(AudioEngine._normalize_rate(""), "+10%")
+        self.assertEqual(AudioEngine._normalize_rate("None"), "+10%")
+        self.assertEqual(AudioEngine._normalize_rate(0), "+10%")
+        self.assertEqual(AudioEngine._normalize_rate("+15%"), "+15%")
+        self.assertEqual(AudioEngine._normalize_rate("-8%"), "-8%")
+
+    def test_decode_tts_bytes_from_memory(self):
+        # Um áudio em memória é decodificado sem arquivo temporário (fix Windows).
+        rate = 24000
+        t = np.arange(rate // 4, dtype=np.float32) / rate
+        tone = (np.sin(2 * np.pi * 440 * t) * 8000).astype(np.int16)
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(tone.tobytes())
+        samples, sample_rate = AudioEngine._decode_tts_bytes(buffer.getvalue())
+        self.assertEqual(samples.dtype, np.int16)
+        self.assertGreater(samples.size, 0)
+        self.assertGreater(sample_rate, 0)
+
+    def test_tts_failure_resets_state_to_idle(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch.object(engine, "_render_sentence_mp3", lambda *_a, **_k: None), \
+                    patch("audio.audio_engine.sd.stop"):
+                generation = engine._tts_generation + 1
+                engine._tts_generation = generation
+                engine._tts_busy.set()
+                engine._set_state("speaking")
+                engine._tts_thread("Uma frase.", False, generation, None)
+            # Mesmo com falha total de síntese, a UI volta a ocioso (pontos cinza).
+            self.assertEqual(engine.state, "idle")
+            self.assertFalse(engine._tts_busy.is_set())
+        finally:
+            engine._wake.close()
+
+    def test_wait_playback_exits_promptly_on_interrupt(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            generation = engine._tts_generation
+            active_stream = SimpleNamespace(active=True)
+            # Simula a stop-word chegando no meio da frase (muda a geração).
+            interrupt = threading.Timer(0.05, engine.cancel_tts)
+            interrupt.start()
+            start = time.perf_counter()
+            with patch("audio.audio_engine.sd.get_stream", return_value=active_stream), \
+                    patch("audio.audio_engine.sd.stop"):
+                engine._wait_playback(generation)
+            elapsed = time.perf_counter() - start
+            interrupt.cancel()
+            # Sem o cancelamento o loop seria infinito (stream sempre ativo);
+            # a saída rápida prova o corte por geração a cada ~30 ms.
+            self.assertLess(elapsed, 0.5)
         finally:
             engine._wake.close()
 

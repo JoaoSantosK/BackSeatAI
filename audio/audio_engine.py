@@ -774,12 +774,17 @@ class AudioEngine(QObject):
             except Exception as exc:
                 print(f"[Audio] Não foi possível interromper o TTS anterior: {exc}", flush=True)
         self._set_state("speaking")
-        threading.Thread(
-            target=self._tts_thread,
-            args=(clean, open_follow_up, generation, profile_id),
-            daemon=True,
-            name="BackseatTTS",
-        ).start()
+        try:
+            threading.Thread(
+                target=self._tts_thread,
+                args=(clean, open_follow_up, generation, profile_id),
+                daemon=True,
+                name="BackseatTTS",
+            ).start()
+        except Exception as exc:
+            # Nunca deixa a UI presa em "speaking" se a thread nem iniciar.
+            print(f"[Audio] Falha ao iniciar o TTS: {exc}", flush=True)
+            self.cancel_tts()
 
     @staticmethod
     def _clean_tts(text: str) -> str:
@@ -809,6 +814,14 @@ class AudioEngine(QObject):
     # ------------------------------------------------------------------ #
     # TTS: voz, cache em disco, pipeline por frase e playback
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _normalize_rate(rate) -> str:
+        """Garante um ``rate`` válido do edge-tts (ex.: ``+10%``); senão ``+10%``."""
+        value = "" if rate is None else str(rate).strip()
+        if re.fullmatch(r"[+-]\d{1,3}%", value):
+            return value
+        return "+10%"
+
     def _resolve_voice(self, text: str, profile_id: str | None) -> tuple[str, str, str, str]:
         """Resolve ``(voice, rate, pitch, fallback)`` para o texto atual."""
         if self._is_english(text) and profile_id is None:
@@ -822,9 +835,10 @@ class AudioEngine(QObject):
         rate, pitch, fallback = preset["rate"], preset["pitch"], preset["fallback"]
         if profile_id is None:
             voice = self.config.get("tts_voice", voice)
-            # Ritmo configurável (default +10%) para fala mais ágil.
-            rate = str(self.config.get("tts_rate", rate))
-        return voice, rate, pitch, fallback
+            # Ritmo configurável (default +10%): normalizado defensivamente para
+            # nunca enviar um valor inválido ao edge-tts (config antiga/nula).
+            rate = self.config.get("tts_rate", rate)
+        return voice, self._normalize_rate(rate), pitch, fallback
 
     @staticmethod
     def _split_sentences(text: str) -> list[str]:
@@ -867,11 +881,17 @@ class AudioEngine(QObject):
             except OSError:
                 pass
 
-    def _render_sentence_mp3(self, sentence, voice, rate, pitch, fallback, generation) -> bytes | None:
-        """Sintetiza UMA frase no edge-tts (com fallback de voz). ``None`` = cancelado."""
-        async def synth(selected_voice: str) -> bytes:
+    def _render_sentence_mp3(self, sentence, candidates, pitch, generation) -> bytes | None:
+        """Sintetiza UMA frase testando cada candidato ``(voz, rate)``.
+
+        Retorna os bytes MP3 ou ``None`` (cancelado/erro). Cada candidato é uma
+        tentativa: voz principal → voz de fallback → voz principal em ``+0%``.
+        """
+        async def synth(selected_voice: str, selected_rate: str) -> bytes:
             output = bytearray()
-            communicator = edge_tts.Communicate(sentence, voice=selected_voice, rate=rate, pitch=pitch)
+            communicator = edge_tts.Communicate(
+                sentence, voice=selected_voice, rate=selected_rate, pitch=pitch
+            )
             async for chunk in communicator.stream():
                 if not self._is_current_tts(generation):
                     return b""
@@ -879,41 +899,66 @@ class AudioEngine(QObject):
                     output.extend(chunk["data"])
             return bytes(output)
 
-        try:
-            mp3 = asyncio.run(synth(voice))
-        except Exception as primary_error:
+        last_error: Exception | None = None
+        for selected_voice, selected_rate in candidates:
             if not self._is_current_tts(generation):
                 return None
-            if not fallback or fallback == voice:
-                raise
-            print(f"[Audio] Voz {voice} falhou; tentando fallback {fallback}: {primary_error}", flush=True)
-            mp3 = asyncio.run(synth(fallback))
-        if not self._is_current_tts(generation):
-            return None
-        return mp3 or None
+            try:
+                mp3 = asyncio.run(synth(selected_voice, selected_rate))
+            except Exception as exc:
+                last_error = exc
+                print(f"[Audio] TTS falhou voz={selected_voice} rate={selected_rate}: {exc}", flush=True)
+                continue
+            if not self._is_current_tts(generation):
+                return None
+            if mp3:
+                return mp3
+            last_error = RuntimeError("edge-tts retornou áudio vazio")
+        if last_error is not None:
+            print(f"[Audio] TTS: todas as tentativas falharam: {last_error}", flush=True)
+        return None
 
-    def _synthesize_to_cache(self, sentence, voice, rate, pitch, fallback, generation):
-        """Devolve ``(path, cache_hit, cleanup)``; ``cleanup`` = apagar após decodificar."""
+    def _synthesize_sentence(self, sentence, candidates, pitch, generation):
+        """Devolve ``(mp3_bytes, cache_hit)``; bytes ``None`` em caso de falha.
+
+        O MP3 é decodificado em memória depois (sem arquivos temporários no
+        Windows). O disco serve apenas como cache opcional de bytes válidos.
+        """
         cache_dir = self._tts_cache_dir()
+        voice, rate = candidates[0]
         path = cache_dir / f"{self._tts_cache_key(sentence, voice, rate, pitch)}.mp3" if cache_dir else None
         if path is not None and path.is_file():
-            return str(path), True, False
-        mp3 = self._render_sentence_mp3(sentence, voice, rate, pitch, fallback, generation)
-        if mp3 is None:
-            return None, False, False
-        if path is not None:
             try:
-                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False, dir=str(cache_dir)) as tmp:
-                    tmp.write(mp3)
-                    tmp_name = tmp.name
-                Path(tmp_name).replace(path)
-                self._prune_tts_cache(cache_dir)
-                return str(path), False, False
+                cached = path.read_bytes()
+            except OSError:
+                cached = b""
+            if cached:
+                return cached, True
+            # Cache corrompido/vazio (0 bytes): descarta e ressintetiza.
+            try:
+                path.unlink(missing_ok=True)
             except OSError:
                 pass
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-            tmp.write(mp3)
-            return tmp.name, False, True
+        mp3 = self._render_sentence_mp3(sentence, candidates, pitch, generation)
+        if not mp3:
+            return None
+        if path is not None:
+            tmp = path.with_name(path.name + ".part")
+            try:
+                tmp.write_bytes(mp3)
+                tmp.replace(path)
+                self._prune_tts_cache(cache_dir)
+            except OSError:
+                try:
+                    path.write_bytes(mp3)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return mp3, False
 
     def _wait_playback(self, generation: int) -> None:
         while self._is_current_tts(generation):
@@ -934,11 +979,16 @@ class AudioEngine(QObject):
     ) -> None:
         generation = self._tts_generation if generation is None else generation
         cancelled = False
-        cleanup_paths: list[str] = []
         speak_start = time.perf_counter()
         first_audio_done = False
         try:
             voice, rate, pitch, fallback = self._resolve_voice(text, profile_id)
+            # Candidatos (voz, rate): principal → fallback de voz → principal +0%.
+            candidates: list[tuple[str, str]] = [(voice, rate)]
+            if fallback and fallback != voice:
+                candidates.append((fallback, rate))
+            if rate != "+0%":
+                candidates.append((voice, "+0%"))
             sentences = self._split_sentences(text) or [text]
             results: queue.Queue = queue.Queue()
 
@@ -948,7 +998,7 @@ class AudioEngine(QObject):
                         results.put(None)
                         return
                     try:
-                        item = self._synthesize_to_cache(sentence, voice, rate, pitch, fallback, generation)
+                        item = self._synthesize_sentence(sentence, candidates, pitch, generation)
                     except Exception as exc:
                         print(f"[Audio] Erro TTS na frase: {exc}", flush=True)
                         results.put(None)
@@ -957,14 +1007,23 @@ class AudioEngine(QObject):
 
             threading.Thread(target=synth_worker, daemon=True, name="BackseatTtsSynth").start()
             for _ in sentences:
-                item = results.get()
+                try:
+                    item = results.get(timeout=30.0)
+                except queue.Empty:
+                    print("[Audio] TTS: timeout aguardando a síntese; abortando.", flush=True)
+                    cancelled = True
+                    break
                 if item is None or not self._is_current_tts(generation):
                     cancelled = True
                     break
-                path, hit, cleanup = item
-                if cleanup:
-                    cleanup_paths.append(path)
-                samples, sample_rate = self._decode_tts_file(path)
+                mp3, hit = item
+                try:
+                    # Decodificação em memória: nenhum arquivo temporário no Windows.
+                    samples, sample_rate = self._decode_tts_bytes(mp3)
+                except Exception as exc:
+                    print(f"[Audio] Falha ao decodificar o áudio do TTS: {exc}", flush=True)
+                    cancelled = True
+                    break
                 if not self._is_current_tts(generation):
                     cancelled = True
                     break
@@ -987,20 +1046,17 @@ class AudioEngine(QObject):
                     cancelled = True
                     break
         except Exception as exc:
-            if self._is_current_tts(generation):
-                print(f"[Audio] Erro TTS: {exc}", flush=True)
-                self.status_message.emit(f"Erro TTS: {exc}")
+            print(f"[Audio] Erro TTS: {exc}", flush=True)
+            self.status_message.emit(f"Erro TTS: {exc}")
+            cancelled = True
         finally:
-            for path in cleanup_paths:
-                try:
-                    Path(path).unlink(missing_ok=True)
-                except OSError as exc:
-                    print(f"[Audio] Não foi possível remover temporário TTS: {exc}", flush=True)
+            # NUNCA deixa o estado preso em "speaking": se este turno ainda é o
+            # atual, limpa o busy e devolve a UI ao ocioso mesmo em erro/cancel.
             with self._tts_lock:
                 is_current = generation == self._tts_generation
                 if is_current:
                     self._tts_busy.clear()
-            if is_current and not cancelled:
+            if is_current:
                 self._set_state("idle")
                 # Descarta amostras residuais e arma um curto cooldown no detector
                 # de wake word, para o eco da própria resposta não disparar uma nova
@@ -1008,7 +1064,7 @@ class AudioEngine(QObject):
                 self._discard_queued_audio()
                 self._reset_wake_detector(cooldown=self.POST_TTS_WAKE_COOLDOWN)
                 self.speaking_finished.emit()
-                if open_follow_up and not self.config.get("stealth_mode", False):
+                if open_follow_up and not cancelled and not self.config.get("stealth_mode", False):
                     self.follow_up_open_requested.emit(int(self.config.get("follow_up_seconds", 6)))
 
     def _is_current_tts(self, generation: int) -> bool:
@@ -1028,9 +1084,10 @@ class AudioEngine(QObject):
             self._set_state("idle")
 
     @staticmethod
-    def _decode_tts_file(mp3_path: str) -> tuple[np.ndarray, int]:
-        decoded = miniaudio.decode_file(mp3_path, output_format=miniaudio.SampleFormat.SIGNED16)
-        samples = np.frombuffer(decoded.samples, dtype=np.int16)
+    def _decode_tts_bytes(mp3_bytes: bytes) -> tuple[np.ndarray, int]:
+        """Decodifica MP3 em memória (sem arquivos → sem locks no Windows)."""
+        decoded = miniaudio.decode(mp3_bytes, output_format=miniaudio.SampleFormat.SIGNED16)
+        samples = np.frombuffer(decoded.samples, dtype=np.int16).copy()
         if decoded.nchannels > 1:
             samples = samples.reshape(-1, decoded.nchannels)
         return samples, decoded.sample_rate
