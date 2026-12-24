@@ -8,6 +8,7 @@ build/
 *.spec
 config.json
 debug_last_command.wav
+tts_cache/
 .spotify_cache
 .cache/
 .env

@@ -22,7 +22,8 @@ from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 from audio.audio_engine import AudioEngine, FRAME_SAMPLES, SAMPLE_RATE, VOICE_PRESETS
-from audio.stt_client import GroqWhisperSTT, STTRouter
+from audio.stt_client import DeepgramSTT, GroqWhisperSTT, STTRouter
+from audio.stop_word_engine import DEFAULT_STOP_WORDS, StopWordDetector
 from brain.gemini_client import GeminiBrain
 from core.config_manager import (
     ConfigManager,
@@ -324,6 +325,24 @@ class VoiceAndUITests(unittest.TestCase):
         self.assertEqual(dialog.combo_groq_model.count(), 2)
         self.assertEqual(dialog.combo_groq_model.currentData(), "whisper-large-v3-turbo")
         dialog.close()
+
+    def test_settings_dialog_exposes_barge_in_and_reduced_vad_default(self):
+        config = ConfigManager("/dev/null/backseatai-test-config.json")
+        config._config = dict(DEFAULT_CONFIG)
+        dialog = SettingsDialog(config, object())
+        try:
+            # Interrupção ativa por padrão e VAD de silêncio reduzido (< 1s).
+            self.assertTrue(dialog.chk_barge_in.isChecked())
+            self.assertLessEqual(dialog.spin_vad_silence.value(), 0.8)
+        finally:
+            dialog.close()
+
+        config.set("barge_in_enabled", False)
+        dialog2 = SettingsDialog(config, object())
+        try:
+            self.assertFalse(dialog2.chk_barge_in.isChecked())
+        finally:
+            dialog2.close()
 
     def test_voice_profiles_sync_and_test_uses_current_selection(self):
         config = ConfigManager("/dev/null/backseatai-test-config.json")
@@ -1390,6 +1409,418 @@ class PackagingPathTests(unittest.TestCase):
         config._config = dict(DEFAULT_CONFIG)
         config.set("notes_path", "/tmp/minhas_notas.md")
         self.assertEqual(config.resolve_notes_path(), "/tmp/minhas_notas.md")
+
+
+# ---------------------------------------------------------------------------- #
+# Atalhos de sites comuns + latência (VAD)
+# ---------------------------------------------------------------------------- #
+class CommonSiteShortcutTests(unittest.TestCase):
+    """``"Abrir YouTube"`` e afins devem abrir a URL local, sem chamar o Gemini."""
+
+    def test_open_common_sites_routes_locally(self):
+        tools = FakeTools()
+        opened = []
+        tools.os.open_url = opened.append
+        router = FastCommandRouter(tools, FakeConfig())
+        cases = {
+            "abrir youtube": "https://www.youtube.com",
+            "abre o youtube": "https://www.youtube.com",
+            "abrir google": "https://www.google.com",
+            "abre o gmail": "https://mail.google.com",
+            "abrir github": "https://github.com",
+            "abre o whatsapp por favor": "https://web.whatsapp.com",
+        }
+        for utterance, expected_url in cases.items():
+            with self.subTest(utterance=utterance):
+                handled, response, skip_tts = router.route(utterance)
+                self.assertTrue(handled)
+                self.assertFalse(skip_tts)
+                self.assertIn("Abrindo", response)
+                self.assertEqual(opened[-1], expected_url)
+                self.assertNotIn("web_search", [call[0] for call in tools.calls])
+
+    def test_unknown_open_target_is_not_treated_as_site(self):
+        tools = FakeTools()
+        router = FastCommandRouter(tools, FakeConfig())
+        handled, _response, _skip_tts = router.route("abrir meu projeto novo")
+        self.assertFalse(handled)
+
+    def test_open_site_still_handles_explicit_url(self):
+        tools = FakeTools()
+        opened = []
+        tools.os.open_url = opened.append
+        router = FastCommandRouter(tools, FakeConfig())
+        handled, response, _skip_tts = router.route("hey jarvis abre o site https://example.com/docs")
+        self.assertTrue(handled)
+        self.assertEqual(response, "Abrindo https://example.com/docs.")
+        self.assertEqual(opened, ["https://example.com/docs"])
+
+
+class LatencyPresetTests(unittest.TestCase):
+    """O silêncio do VAD foi encurtado para reduzir a latência ponta a ponta."""
+
+    def test_vad_silence_default_is_reduced(self):
+        self.assertIn("vad_silence_seconds", DEFAULT_CONFIG)
+        self.assertLessEqual(DEFAULT_CONFIG["vad_silence_seconds"], 0.8)
+        self.assertGreaterEqual(DEFAULT_CONFIG["vad_silence_seconds"], 0.4)
+
+    def test_engine_allows_sub_second_silence(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            # Default reduzido e piso liberado (antes ficava travado em 1.0s).
+            self.assertLess(engine._vad_silence_seconds, 1.0)
+        finally:
+            engine._wake.close()
+
+
+# ---------------------------------------------------------------------------- #
+# Interrupção: stop-words diretas + wake word barge-in
+# ---------------------------------------------------------------------------- #
+class StopWordDetectorTests(unittest.TestCase):
+    @staticmethod
+    def _no_model_config():
+        class Config:
+            def get(self, key, default=None):
+                return default
+
+            def resolve_vosk_model_path(self):
+                return "/caminho/inexistente"
+
+        return Config()
+
+    def test_grammar_lists_stop_words_and_unknown(self):
+        detector = StopWordDetector(self._no_model_config())
+        self.assertFalse(detector.available)  # sem modelo -> graceful
+        grammar = detector._grammar()
+        for word in DEFAULT_STOP_WORDS:
+            self.assertIn(word, grammar)
+        self.assertIn("[unk]", grammar)
+
+    def test_unavailable_detector_never_triggers(self):
+        detector = StopWordDetector(self._no_model_config())
+        self.assertFalse(detector.available)
+        self.assertFalse(detector.process_frame(np.zeros(512, dtype=np.int16)))
+
+    def test_process_frame_rejects_wrong_shape(self):
+        detector = StopWordDetector(self._no_model_config())
+        with self.assertRaises(ValueError):
+            detector.process_frame(np.zeros(256, dtype=np.int16))
+
+
+class BargeInInterruptionTests(unittest.TestCase):
+    def test_stop_word_interrupt_cancels_speaking_and_emits_signal(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            class FakeStop:
+                available = True
+
+                def process_frame(self, _frame):
+                    return True
+
+                def reset(self):
+                    pass
+
+            engine._stop = FakeStop()
+            engine._barge_in_enabled = True
+            engine._set_state("speaking")
+            engine._tts_busy.set()
+
+            triggered = []
+            engine.interrupt_requested.connect(lambda: triggered.append(True))
+            with patch("audio.audio_engine.sd.stop"):
+                engine._process_frame(np.zeros(FRAME_SAMPLES, dtype=np.int16))
+
+            self.assertEqual(triggered, [True])
+            self.assertEqual(engine.state, "idle")
+            self.assertFalse(engine._tts_busy.is_set())
+        finally:
+            engine._wake.close()
+
+    def test_no_interrupt_when_barge_in_disabled(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            engine._barge_in_enabled = False
+            engine._set_state("speaking")
+            engine._tts_busy.set()
+            triggered = []
+            engine.interrupt_requested.connect(lambda: triggered.append(True))
+            with patch("audio.audio_engine.sd.stop"):
+                engine._process_frame(np.zeros(FRAME_SAMPLES, dtype=np.int16))
+            self.assertEqual(triggered, [])
+        finally:
+            engine._wake.close()
+
+
+# ---------------------------------------------------------------------------- #
+# Endurecimento do STT (PT-BR travado, prompt, 16 kHz mono e guarda não-latina)
+# ---------------------------------------------------------------------------- #
+class SttHardeningTests(unittest.TestCase):
+    @staticmethod
+    def _groq_config():
+        class Config:
+            def get(self, key, default=None):
+                return {
+                    "groq_api_key": "test-key",
+                    "groq_whisper_model": "whisper-large-v3-turbo",
+                }.get(key, default)
+
+            def resolve_vosk_model_path(self):
+                return "/caminho/inexistente"
+
+        return Config()
+
+    def test_groq_sends_temperature_zero_and_pt_br_prompt(self):
+        stt = GroqWhisperSTT(self._groq_config())
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"text": "abrir youtube"}
+
+        with patch.object(stt._session, "post", return_value=Response()) as post:
+            stt.transcribe(b"wav", fallback_offline=False)
+        data = post.call_args.kwargs["data"]
+        self.assertEqual(data["temperature"], "0")
+        self.assertEqual(data["language"], "pt")
+        self.assertIn("YouTube", data["prompt"])
+
+    def test_deepgram_defaults_to_pt_br_language(self):
+        class Config:
+            def get(self, key, default=None):
+                return {"deepgram_api_key": "dk"}.get(key, default)
+
+        stt = DeepgramSTT(Config())
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"results": {"channels": [{"alternatives": [{"transcript": "abra o chrome"}]}]}}
+
+        with patch.object(stt._session, "post", return_value=Response()) as post:
+            result = stt.transcribe(b"wav")
+        self.assertIn(("language", "pt-BR"), post.call_args.kwargs["params"])
+        self.assertEqual(result, "abra o chrome")
+
+    def test_deepgram_discards_non_latin_and_falls_back_to_vosk(self):
+        class Config:
+            def get(self, key, default=None):
+                return {"deepgram_api_key": "dk"}.get(key, default)
+
+        stt = DeepgramSTT(Config())
+        stt._cleaner._transcribe_vosk = lambda _wav: "fallback-vosk"
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"results": {"channels": [{"alternatives": [{"transcript": "ما دوش"}]}]}}
+
+        with patch.object(stt._session, "post", return_value=Response()):
+            result = stt.transcribe(b"wav")
+        self.assertEqual(result, "fallback-vosk")
+
+    def test_wav_to_16k_mono_converts_48k_stereo(self):
+        rate, channels, seconds = 48000, 2, 0.5
+        frames = int(rate * seconds)
+        t = np.arange(frames, dtype=np.float32) / rate
+        tone = (np.sin(2 * np.pi * 440 * t) * 8000).astype(np.int16)
+        stereo = np.repeat(tone[:, None], channels, axis=1).reshape(-1)
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(stereo.tobytes())
+        pcm = GroqWhisperSTT._wav_to_16k_mono(buffer.getvalue())
+        self.assertIsNotNone(pcm)
+        self.assertEqual(pcm.dtype, np.int16)
+        self.assertAlmostEqual(pcm.size, int(16000 * seconds), delta=200)
+
+    def test_transcribe_vosk_handles_non_16k_input(self):
+        stt = GroqWhisperSTT(self._groq_config())
+        stt._vosk_model = object()  # evita carregar o modelo real
+
+        class FakeRecognizer:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def AcceptWaveform(self, _data):
+                return True
+
+            def FinalResult(self):
+                return json.dumps({"text": "abrir youtube"})
+
+        rate = 44100
+        pcm = np.full(rate // 2, 3000, dtype=np.int16)
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(pcm.tobytes())
+
+        with patch("vosk.KaldiRecognizer", FakeRecognizer):
+            result = stt._transcribe_vosk(buffer.getvalue())
+        self.assertEqual(result, "abrir youtube")
+
+
+# ---------------------------------------------------------------------------- #
+# Stop-words: reação por PartialResult + Reset
+# ---------------------------------------------------------------------------- #
+class StopWordPartialResetTests(unittest.TestCase):
+    @staticmethod
+    def _detector():
+        class Config:
+            def get(self, key, default=None):
+                return default
+
+        detector = StopWordDetector(Config())
+        detector.available = True
+        return detector
+
+    def test_partial_result_triggers_and_resets(self):
+        detector = self._detector()
+
+        class FakeRecognizer:
+            def __init__(self):
+                self.resets = 0
+
+            def AcceptWaveform(self, _frame):
+                return False  # parcial
+
+            def PartialResult(self):
+                return json.dumps({"partial": "pare"})
+
+            def Result(self):
+                return json.dumps({"text": ""})
+
+            def Reset(self):
+                self.resets += 1
+
+        fake = FakeRecognizer()
+        detector._recognizer = fake
+        self.assertTrue(detector.process_frame(np.zeros(512, dtype=np.int16)))
+        self.assertGreaterEqual(fake.resets, 1)
+
+    def test_final_result_triggers_and_resets(self):
+        detector = self._detector()
+
+        class FakeRecognizer:
+            def __init__(self):
+                self.resets = 0
+
+            def AcceptWaveform(self, _frame):
+                return True
+
+            def Result(self):
+                return json.dumps({"text": "cancele"})
+
+            def PartialResult(self):
+                return json.dumps({"partial": ""})
+
+            def Reset(self):
+                self.resets += 1
+
+        fake = FakeRecognizer()
+        detector._recognizer = fake
+        self.assertTrue(detector.process_frame(np.zeros(512, dtype=np.int16)))
+        self.assertGreaterEqual(fake.resets, 1)
+
+    def test_unknown_token_does_not_trigger(self):
+        detector = self._detector()
+
+        class FakeRecognizer:
+            def AcceptWaveform(self, _frame):
+                return False
+
+            def PartialResult(self):
+                return json.dumps({"partial": "qualquer outra coisa"})
+
+            def Result(self):
+                return json.dumps({"text": ""})
+
+            def Reset(self):
+                pass
+
+        detector._recognizer = FakeRecognizer()
+        self.assertFalse(detector.process_frame(np.zeros(512, dtype=np.int16)))
+
+
+# ---------------------------------------------------------------------------- #
+# TTS: tts_rate, cache em disco, frases e cancelamento no meio da fila
+# ---------------------------------------------------------------------------- #
+class TtsAccelerationTests(unittest.TestCase):
+    def test_tts_rate_default_is_plus_10_percent(self):
+        self.assertEqual(DEFAULT_CONFIG.get("tts_rate"), "+10%")
+
+    def test_resolve_voice_applies_configured_rate(self):
+        config = ConfigManager(os.path.join(tempfile.gettempdir(), "bst_tts_rate.json"))
+        config._config = dict(DEFAULT_CONFIG)
+        engine = AudioEngine(config)
+        try:
+            voice, rate, _pitch, _fallback = engine._resolve_voice("abra o youtube", None)
+            self.assertEqual(rate, "+10%")
+            self.assertEqual(voice, "pt-BR-AntonioNeural")
+        finally:
+            engine._wake.close()
+
+    def test_split_sentences_preserves_versions_and_decimals(self):
+        sentences = AudioEngine._split_sentences(
+            "A versão 1.0.4 foi lançada. Custa R$ 10,50 no total."
+        )
+        self.assertEqual(sentences, ["A versão 1.0.4 foi lançada.", "Custa R$ 10,50 no total."])
+
+    def test_tts_cache_hit_skips_synthesis(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            cache = Path(tempfile.mkdtemp())
+            with patch.object(engine, "_tts_cache_dir", lambda: cache):
+                key = engine._tts_cache_key("Abrindo YouTube.", "v", "+10%", "+0Hz")
+                (cache / f"{key}.mp3").write_bytes(b"cached")
+                calls = {"n": 0}
+
+                def boom(*_a, **_k):
+                    calls["n"] += 1
+                    return b"fresh"
+
+                with patch.object(engine, "_render_sentence_mp3", boom):
+                    path, hit, cleanup = engine._synthesize_to_cache(
+                        "Abrindo YouTube.", "v", "+10%", "+0Hz", "f", engine._tts_generation
+                    )
+            self.assertTrue(hit)
+            self.assertFalse(cleanup)
+            self.assertEqual(calls["n"], 0)
+            self.assertTrue(path.endswith(".mp3"))
+        finally:
+            engine._wake.close()
+
+    def test_tts_pipeline_cancels_between_sentences(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            played = []
+
+            def fake_play(_samples, _rate, blocking=False):
+                played.append(True)
+                engine.cancel_tts()
+
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch.object(engine, "_render_sentence_mp3", lambda *_a, **_k: b"mp3"), \
+                    patch.object(engine, "_decode_tts_file", lambda _p: (np.zeros(240, dtype=np.int16), 24000)), \
+                    patch("audio.audio_engine.sd.play", side_effect=fake_play), \
+                    patch("audio.audio_engine.sd.get_stream", return_value=None), \
+                    patch("audio.audio_engine.sd.stop"):
+                generation = engine._tts_generation + 1
+                engine._tts_generation = generation
+                engine._tts_busy.set()
+                engine._tts_thread("Primeira frase. Segunda frase.", False, generation, None)
+            self.assertEqual(len(played), 1)
+        finally:
+            engine._wake.close()
 
 
 if __name__ == "__main__":

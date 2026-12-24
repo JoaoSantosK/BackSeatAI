@@ -45,6 +45,47 @@ _BINARY_OPERATORS = {
 }
 _UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
+# Atalhos para sites muito usados: "abrir youtube", "abre o gmail" etc. são
+# resolvidos localmente (sem Gemini) abrindo a URL diretamente. As chaves estão
+# na forma normalizada (sem acentos, minúsculas).
+_COMMON_SITES = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "whats": "https://web.whatsapp.com",
+    "facebook": "https://www.facebook.com",
+    "instagram": "https://www.instagram.com",
+    "twitter": "https://twitter.com",
+    "x": "https://twitter.com",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "linkedin": "https://www.linkedin.com",
+    "reddit": "https://www.reddit.com",
+    "discord": "https://discord.com/app",
+    "spotify web": "https://open.spotify.com",
+    "telegram": "https://web.telegram.org",
+    "steam": "https://store.steampowered.com",
+    "chatgpt": "https://chat.openai.com",
+    "gemini": "https://gemini.google.com",
+    "maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "outlook": "https://outlook.live.com",
+    "amazon": "https://www.amazon.com",
+    "mercado livre": "https://www.mercadolivre.com.br",
+}
+
+# ""abre/abrir/abra/... [o|a|no|na] <site>"" -> captura o alvo do site.
+_COMMON_SITE_INTENT_RE = re.compile(
+    r"^(?:abre|abrir|abra|abri|acessa|acessar|acesse|open|entra|entrar|inicia|iniciar)"
+    r"\s+(?:o\s+|a\s+|no\s+|na\s+|em\s+)?(?P<target>.+?)\s*$"
+)
+_SITE_TRAILING_COURTESY_RE = re.compile(
+    r"\s+(?:por favor|pra mim|para mim|aí|ai)$"
+)
+
+
 
 # Prefixos conversacionais em PT-BR (já sem acentos), removidos em camadas
 # antes de comparar o comando com o nome de uma rotina. Inclui cortesias,
@@ -195,6 +236,10 @@ class FastCommandRouter:
         if app:
             return True, self.tools.execute("open_application", app_name=app), False
 
+        site_response = self._route_common_site(command)
+        if site_response is not None:
+            return site_response
+
         game_response = self._route_game(command)
         if game_response is not None:
             return True, game_response, False
@@ -330,6 +375,29 @@ class FastCommandRouter:
         if best_ratio >= 0.85 and (best_ratio - second_ratio) >= 0.05:
             return best_key
         return None
+
+    # ------------------------------------------------------------------ #
+    # Sites comuns (atalhos locais)
+    # ------------------------------------------------------------------ #
+    def _route_common_site(self, command: str) -> tuple[bool, str, bool] | None:
+        """Resolve ``"abrir youtube"``/``"abre o gmail"`` abrindo a URL local.
+
+        Retorna ``None`` quando o alvo não é um site conhecido, deixando o
+        comando seguir para jogos, busca na web ou o modelo.
+        """
+        match = _COMMON_SITE_INTENT_RE.match(command)
+        if not match:
+            return None
+        target = _SITE_TRAILING_COURTESY_RE.sub("", match.group("target").strip()).strip()
+        url = _COMMON_SITES.get(target)
+        if not url:
+            return None
+        os_adapter = getattr(self.tools, "os", None)
+        open_url = getattr(os_adapter, "open_url", None)
+        if not callable(open_url):
+            return None
+        open_url(url)
+        return True, f"Abrindo {target.title()}.", False
 
     # ------------------------------------------------------------------ #
     # Jogos / launchers

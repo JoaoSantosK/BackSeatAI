@@ -281,9 +281,13 @@ class SettingsDialog(QDialog):
         self.spin_vad_threshold.setToolTip("Menor = mais sensível à voz baixa; maior = ignora mais ruído")
         vf.addRow("Limiar do Silero VAD:", self.spin_vad_threshold)
         self.spin_vad_silence = QDoubleSpinBox()
-        self.spin_vad_silence.setRange(1.00, 2.00)
+        self.spin_vad_silence.setRange(0.40, 2.00)
         self.spin_vad_silence.setSingleStep(0.05)
-        self.spin_vad_silence.setValue(1.15)
+        self.spin_vad_silence.setValue(0.70)
+        self.spin_vad_silence.setToolTip(
+            "Menor = resposta mais rápida após a fala (menos silêncio de espera); "
+            "maior = não corta quem pausa no meio da frase."
+        )
         vf.addRow("Silêncio pós-fala VAD (s):", self.spin_vad_silence)
         self.spin_mic_sensitivity = QDoubleSpinBox()
         self.spin_mic_sensitivity.setRange(0.4, 2.5)
@@ -317,6 +321,11 @@ class SettingsDialog(QDialog):
             "Quando ativado, o microfone reabre logo após a resposta para você continuar "
             "falando sem dizer a wake word. Desativado por padrão."
         )
+        self.chk_barge_in = QCheckBox("Interromper a IA falando (stop-words / wake word)")
+        self.chk_barge_in.setToolTip(
+            "Enquanto a IA pensa ou fala, diga 'pare', 'chega' ou 'cancela' "
+            "(ou a wake word) para cortar a resposta na hora. Ativado por padrão."
+        )
         self.spin_chime_volume = QDoubleSpinBox()
         self.spin_chime_volume.setRange(0.05, 0.60)
         self.spin_chime_volume.setSingleStep(0.05)
@@ -326,6 +335,7 @@ class SettingsDialog(QDialog):
         f2.addRow(self.chk_activation_chime)
         f2.addRow(self.chk_noise_reduction)
         f2.addRow(self.chk_follow_up)
+        f2.addRow(self.chk_barge_in)
         f2.addRow("Volume do som de ativação:", self.spin_chime_volume)
 
         # --- Atalho de escuta manual (gravavel pelo usuario) ---
@@ -721,7 +731,7 @@ class SettingsDialog(QDialog):
         self.combo_oww_model.setCurrentText(self.config.get("oww_builtin_model", "hey_jarvis"))
         self.spin_oww_threshold.setValue(float(self.config.get("oww_threshold", 0.50)))
         self.spin_vad_threshold.setValue(float(self.config.get("vad_threshold", 0.45)))
-        self.spin_vad_silence.setValue(max(1.0, float(self.config.get("vad_silence_seconds", 1.15))))
+        self.spin_vad_silence.setValue(max(0.5, float(self.config.get("vad_silence_seconds", 0.7))))
         self.spin_mic_sensitivity.setValue(float(self.config.get("mic_sensitivity", 1.0)))
         saved_device = self.config.get("input_device_index", None)
         self._saved_device_index = saved_device
@@ -733,6 +743,7 @@ class SettingsDialog(QDialog):
         self.chk_activation_chime.setChecked(bool(self.config.get("activation_chime_enabled", True)))
         self.chk_noise_reduction.setChecked(bool(self.config.get("enable_noise_reduction", True)))
         self.chk_follow_up.setChecked(bool(self.config.get("follow_up_enabled", False)))
+        self.chk_barge_in.setChecked(bool(self.config.get("barge_in_enabled", True)))
         self.spin_chime_volume.setValue(float(self.config.get("activation_chime_volume", 0.20)))
         self.chk_auto_update.setChecked(bool(self.config.get("auto_check_updates", True)))
         self._hotkey_pending = normalize_hotkey_string(
@@ -804,6 +815,7 @@ class SettingsDialog(QDialog):
         self.config.set("activation_chime_enabled", self.chk_activation_chime.isChecked())
         self.config.set("enable_noise_reduction", self.chk_noise_reduction.isChecked())
         self.config.set("follow_up_enabled", self.chk_follow_up.isChecked())
+        self.config.set("barge_in_enabled", self.chk_barge_in.isChecked())
         self.config.set("activation_chime_volume", self.spin_chime_volume.value())
         self.config.set("auto_check_updates", self.chk_auto_update.isChecked())
         self.config.set("manual_listen_hotkey", self._hotkey_pending)

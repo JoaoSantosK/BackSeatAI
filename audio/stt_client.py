@@ -6,6 +6,7 @@ import re
 import unicodedata
 import wave
 
+import numpy as np
 import requests
 
 
@@ -31,9 +32,9 @@ class GroqWhisperSTT:
 
     ENDPOINT = "https://api.groq.com/openai/v1/audio/transcriptions"
     PROMPT = (
-        "Abrir Google Chrome, abrir VS Code, Visual Studio Code, IntelliJ IDEA, PyCharm, "
-        "DBeaver, pgAdmin, Spotify, Discord, Firefox. Criar timer, iniciar Pomodoro, "
-        "pausar música, próxima música, bloquear tela, tirar print, ler área de transferência."
+        "Comandos em português do Brasil: abrir YouTube, Google, Gmail, Spotify, Chrome, "
+        "Discord; abrir Fortnite, Rocket League; ativar modo estudo; aumentar e diminuir volume; "
+        "pausar música; que dia é hoje; que horas são."
     )
     _HALLUCINATIONS = ("obrigado.", "legendado por", "amara.org")
     _KNOWN_WAKE_WORDS = ("hey jarvis", "ray jarvis", "jarvis", "jarves", "alexa", "hey mycroft")
@@ -159,20 +160,56 @@ class GroqWhisperSTT:
                 print(f"[Groq Whisper] Resposta inválida ({model}): {exc}", flush=True)
         return self._transcribe_vosk(wav_bytes) if fallback_offline else None
 
+    @staticmethod
+    def _wav_to_16k_mono(wav_bytes: bytes) -> np.ndarray | None:
+        """Converte um WAV (qualquer taxa/canais) para PCM 16 kHz mono int16.
+
+        O Vosk exige exatamente 16 kHz mono. Antes, um WAV de 44.1/48 kHz ou
+        estéreo (comum em microfones do Windows) era descartado com ``None``;
+        agora é convertido em memória para não perder o comando.
+        """
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
+                channels = wav_file.getnchannels()
+                width = wav_file.getsampwidth()
+                rate = wav_file.getframerate()
+                frames = wav_file.readframes(wav_file.getnframes())
+        except (wave.Error, EOFError, OSError):
+            return None
+        if width != 2:
+            return None
+        samples = np.frombuffer(frames, dtype=np.int16)
+        if channels > 1 and samples.size:
+            samples = samples.reshape(-1, channels).mean(axis=1)
+        if rate and rate != 16000 and samples.size:
+            try:
+                from math import gcd
+
+                from scipy.signal import resample_poly
+
+                divisor = gcd(16000, rate)
+                converted = resample_poly(
+                    samples.astype(np.float32), 16000 // divisor, rate // divisor
+                )
+                samples = np.clip(np.rint(converted), -32768, 32767).astype(np.int16)
+            except Exception:
+                return None
+        return np.ascontiguousarray(samples, dtype=np.int16)
+
     def _transcribe_vosk(self, wav_bytes: bytes) -> str | None:
         """Fallback offline para filtrar wake-word e evitar enviar áudio vazio à nuvem."""
         try:
+            pcm = self._wav_to_16k_mono(wav_bytes)
+            if pcm is None or pcm.size == 0:
+                return None
             if self._vosk_model is None:
                 from vosk import Model
                 model_path = self.config.resolve_vosk_model_path()
                 self._vosk_model = Model(model_path)
             from vosk import KaldiRecognizer
-            with wave.open(io.BytesIO(wav_bytes), "rb") as wav_file:
-                if wav_file.getnchannels() != 1 or wav_file.getsampwidth() != 2 or wav_file.getframerate() != 16000:
-                    return None
-                recognizer = KaldiRecognizer(self._vosk_model, 16000)
-                recognizer.AcceptWaveform(wav_file.readframes(wav_file.getnframes()))
-                text = str(json.loads(recognizer.FinalResult()).get("text", "")).strip()
+            recognizer = KaldiRecognizer(self._vosk_model, 16000)
+            recognizer.AcceptWaveform(pcm.tobytes())
+            text = str(json.loads(recognizer.FinalResult()).get("text", "")).strip()
             cleaned = self.clean_transcript(text)
             if not text:
                 return None
@@ -216,8 +253,12 @@ class DeepgramSTT:
         api_key = str(self.config.get("deepgram_api_key", "")).strip()
         if not api_key or not wav_bytes:
             return None
+        auto_language = bool(self.config.get("stt_auto_language", False))
         params = [
-            ("model", "nova-3"), ("language", "multi"),
+            ("model", "nova-3"),
+            # PT-BR travado por padrão; multi só quando o usuário libera a
+            # auto-detecção de idioma.
+            ("language", "multi" if auto_language else "pt-BR"),
             ("smart_format", "true"), ("punctuate", "true"),
         ]
         params.extend(("keyterm", term) for term in self.KEYTERMS)
@@ -232,7 +273,14 @@ class DeepgramSTT:
             response.raise_for_status()
             result = response.json()["results"]["channels"][0]["alternatives"][0]["transcript"]
             text = str(result).strip()
-            return self._cleaner.clean_transcript(text) if text else None
+            if not text:
+                return None
+            if self._cleaner._has_non_latin_script(text):
+                # Mesma proteção do Groq: não deixa escrita árabe/persa/cirílica/
+                # CJK chegar ao Gemini; tenta o fallback offline (16 kHz mono).
+                print(f"[STT] Alucinação não-latina descartada (Deepgram): {text!r}", flush=True)
+                return self._cleaner._transcribe_vosk(wav_bytes)
+            return self._cleaner.clean_transcript(text)
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
             print(f"[Deepgram Nova-3] Falha na transcrição: {exc}", flush=True)
             return None
