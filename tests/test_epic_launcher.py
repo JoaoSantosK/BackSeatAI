@@ -8,9 +8,11 @@ atalhos ``.url`` e o Registro via mock) em diretórios temporários ou via
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core import game_launcher as gl
@@ -529,6 +531,287 @@ class LauncherInstalledPathsTests(unittest.TestCase):
         self.assertEqual([entry.name for entry in entries], ["Rocket League"])
 
 
+
+
+# --------------------------------------------------------------------------- #
+# Passo 1: descoberta via ``<lib>/<jogo>/.egstore/*.mancpn`` (instalação per-user)
+# --------------------------------------------------------------------------- #
+MANCPN_FORTNITE = {
+    "CatalogNamespace": "fn",
+    "CatalogItemId": "4fe75bbc5a674f4f9b356b5c90567da5",
+    "AppName": "Fortnite",
+}
+MANCPN_ROCKET_LEAGUE = {
+    "CatalogNamespace": "9773aa1aa54f4f7b80e44bef04986cea",
+    "CatalogItemId": "530145df28a24424923f5828cc9031a1",
+    "AppName": "Sugar",
+}
+EGSTORE_FORTNITE_URI = (
+    "com.epicgames.launcher://apps/fn:4fe75bbc5a674f4f9b356b5c90567da5:Fortnite?action=launch"
+)
+EGSTORE_ROCKET_URI = (
+    "com.epicgames.launcher://apps/"
+    "9773aa1aa54f4f7b80e44bef04986cea:530145df28a24424923f5828cc9031a1:Sugar?action=launch"
+)
+
+
+class EgstoreMancpnTests(unittest.TestCase):
+    """Passo 1: ``.egstore/*.mancpn`` sem nenhum ``.item``/``.dat``/``.url``."""
+
+    def _make_library(self, tmp: str) -> Path:
+        lib = Path(tmp) / "Epic Games"
+        fortnite = lib / "Fortnite" / ".egstore"
+        rocket = lib / "rocketleague" / ".egstore"
+        fortnite.mkdir(parents=True)
+        rocket.mkdir(parents=True)
+        (fortnite / "1234.mancpn").write_text(json.dumps(MANCPN_FORTNITE), encoding="utf-8")
+        (rocket / "5678.mancpn").write_text(json.dumps(MANCPN_ROCKET_LEAGUE), encoding="utf-8")
+        return lib
+
+    def test_egstore_entries_build_exact_uris(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = self._make_library(tmp)
+            with patch.object(gl, "_epic_library_dirs", return_value=[lib]):
+                entries, library_dirs = gl._epic_egstore_entries()
+        self.assertEqual(library_dirs, 1)
+        by_name = {entry.name: entry for entry in entries}
+        self.assertEqual(set(by_name), {"Fortnite", "Rocket League"})
+        self.assertEqual(by_name["Fortnite"].launch_target, EGSTORE_FORTNITE_URI)
+        self.assertEqual(by_name["Rocket League"].launch_target, EGSTORE_ROCKET_URI)
+        self.assertEqual(by_name["Rocket League"].app_id, "Sugar")
+        self.assertEqual(by_name["Fortnite"].install_dir, str(lib / "Fortnite"))
+
+    def test_discover_games_from_egstore_only_then_find(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = self._make_library(tmp)
+            _patch_sources(self, shortcut_dirs=[])
+            with patch.object(gl, "_epic_library_dirs", return_value=[lib]):
+                games = gl.discover_epic_games()
+            self.assertEqual(sorted(g.name for g in games), ["Fortnite", "Rocket League"])
+            with patch.object(gl, "get_games", return_value=games):
+                best, alts = gl.find_best_game("fortnite")
+                self.assertEqual(best.name, "Fortnite")
+                self.assertEqual(alts, [])
+                best_rl, alts_rl = gl.find_best_game("rocket league")
+                self.assertEqual(best_rl.name, "Rocket League")
+                self.assertEqual(alts_rl, [])
+
+    def test_launch_by_name_uses_exact_uri(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = self._make_library(tmp)
+            with patch.object(gl, "_epic_library_dirs", return_value=[lib]):
+                games = gl.discover_epic_games()
+            with patch.object(gl, "get_games", return_value=games), \
+                    patch.object(gl, "_open_url", return_value=True) as opened:
+                ok, message = gl.launch_game_by_name("rocket league")
+        self.assertTrue(ok)
+        self.assertIn("Rocket League", message)
+        self.assertEqual(opened.call_args[0][0], EGSTORE_ROCKET_URI)
+
+    def test_simple_appname_only_uses_silent_uri_with_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib = Path(tmp) / "Epic Games"
+            egstore = lib / "SomeGame" / ".egstore"
+            egstore.mkdir(parents=True)
+            payload = "\ufeff" + json.dumps({"AppName": "SomeGame"})
+            (egstore / "x.mancpn").write_bytes(payload.encode("utf-8"))
+            with patch.object(gl, "_epic_library_dirs", return_value=[lib]):
+                entries, _count = gl._epic_egstore_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(
+            entries[0].launch_target,
+            "com.epicgames.launcher://apps/SomeGame?action=launch&silent=true",
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Passo 2: ``.url`` em múltiplas codificações + subpasta com erro de permissão
+# --------------------------------------------------------------------------- #
+class UrlEncodingTests(unittest.TestCase):
+    """Codificações reais do Windows na mesma pasta de Desktop."""
+
+    def _make_desktop(self) -> Path:
+        desktop = Path(tempfile.mkdtemp()) / "OneDrive" / "Desktop"
+        desktop.mkdir(parents=True)
+        (desktop / "Fortnite.url").write_text(FORTNITE_URL, encoding="utf-16")
+        (desktop / "Rocket League\u00ae.url").write_text(ROCKET_LEAGUE_URL, encoding="cp1252")
+        (desktop / "ASTRONEER.url").write_text(ASTRONEER_URL, encoding="utf-8")
+        (desktop / "subdir").mkdir()
+        return desktop
+
+    def test_utf16_and_cp1252_are_discovered_and_steam_ignored(self):
+        desktop = self._make_desktop()
+        _patch_sources(self, shortcut_dirs=[desktop])
+        games = gl.discover_epic_games()
+        names = [game.name for game in games]
+        self.assertEqual(len(games), 2)
+        self.assertIn("Fortnite", names)
+        self.assertTrue(any(name.startswith("Rocket League") for name in names))
+        self.assertNotIn("ASTRONEER", names)
+
+    def test_permission_error_in_subdir_does_not_abort_scan(self):
+        desktop = self._make_desktop()
+        real_scandir = os.scandir
+
+        def fake_scandir(path):
+            if str(path).endswith("subdir"):
+                raise PermissionError("boom")
+            return real_scandir(path)
+
+        _patch_sources(self, shortcut_dirs=[desktop])
+        with patch.object(gl.os, "scandir", side_effect=fake_scandir):
+            games = gl.discover_epic_games()
+        names = [game.name for game in games]
+        self.assertIn("Fortnite", names)
+        self.assertTrue(any(name.startswith("Rocket League") for name in names))
+
+    def test_cp1252_only_byte_is_decoded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp) / "Desktop"
+            desktop.mkdir()
+            content = (
+                "[InternetShortcut]\n"
+                "URL=com.epicgames.launcher://apps/fn:4fe75bbc5a674f4f9b356b5c90567da5:Fortnite?action=launch\n"
+                "IconFile=C:\\Users\\navij\\Epic Games\\Pok\u00e9mon\\game.exe\n"
+                "IconIndex=0\n"
+            )
+            (desktop / "Fortnite.url").write_text(content, encoding="cp1252")
+            _patch_sources(self, shortcut_dirs=[desktop])
+            games = gl.discover_epic_games()
+        self.assertEqual([game.name for game in games], ["Fortnite"])
+
+
+# --------------------------------------------------------------------------- #
+# Passo 2: Desktop nativo via ``SHGetKnownFolderPath`` (mock de shell32/ole32)
+# --------------------------------------------------------------------------- #
+class KnownFolderTests(unittest.TestCase):
+    """``_windows_known_folder_path`` e seu uso na descoberta de ``.url``."""
+
+    def test_non_windows_returns_empty(self):
+        with patch.object(gl.sys, "platform", "linux"):
+            self.assertEqual(gl._windows_known_folder_path("desktop"), "")
+
+    def test_windll_unavailable_returns_empty(self):
+        with patch.object(gl.sys, "platform", "win32"), \
+                patch.object(gl.ctypes, "windll", None, create=True):
+            self.assertEqual(gl._windows_known_folder_path("desktop"), "")
+
+    def test_returns_path_and_frees_task_memory(self):
+        import ctypes as _ctypes
+
+        target = r"C:\Users\navij\OneDrive\Desktop"
+        buffer = _ctypes.c_wchar_p(target)
+        pointer = _ctypes.cast(buffer, _ctypes.c_void_p).value
+        freed = {"count": 0}
+
+        class _FakeSHGet:
+            def __init__(self):
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, folder_id, flags, token, p_path):
+                p_path._obj.value = pointer
+                return 0
+
+        class _FakeFree:
+            def __init__(self):
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, _ptr):
+                freed["count"] += 1
+
+        fake_windll = SimpleNamespace(
+            shell32=SimpleNamespace(SHGetKnownFolderPath=_FakeSHGet()),
+            ole32=SimpleNamespace(CoTaskMemFree=_FakeFree()),
+        )
+        with patch.object(gl.sys, "platform", "win32"), \
+                patch.object(gl.ctypes, "windll", fake_windll, create=True):
+            result = gl._windows_known_folder_path("desktop")
+        self.assertEqual(result, target)
+        self.assertEqual(freed["count"], 1)
+
+    def test_shortcut_dirs_use_known_folder_without_onedrive_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp) / "OneDrive" / "Desktop"
+            desktop.mkdir(parents=True)
+            env = {"USERPROFILE": str(Path(tmp) / "profile")}
+            with patch.object(gl.sys, "platform", "win32"), \
+                    patch.object(gl, "_windows_known_folder_path",
+                                 side_effect=lambda key: str(desktop) if key == "desktop" else ""), \
+                    patch.object(gl, "_windows_registry_value", return_value=""), \
+                    patch.dict(gl.os.environ, env, clear=True):
+                dirs = gl._epic_shortcut_dirs()
+        self.assertIn(str(desktop), [str(path) for path in dirs])
+
+
+# --------------------------------------------------------------------------- #
+# Passo 4: roteamento de ponta a ponta ("Abra o Fortnite"/"Abra o Rocket League")
+# --------------------------------------------------------------------------- #
+class _RouterFakeOS:
+    def __init__(self, games=()):
+        self.games = list(games)
+
+    def search_games(self, query, store=None):
+        return [entry.to_dict() for entry in gl._search_entries(query, self.games, store)]
+
+
+class _RouterFakeTools:
+    def __init__(self, os_adapter):
+        self.calls = []
+        self.os = os_adapter
+
+    def execute(self, name, **kwargs):
+        self.calls.append((name, kwargs))
+        return "ok"
+
+
+class EpicRoutingTests(unittest.TestCase):
+    """Garante que Fortnite/Rocket League roteiam para ``open_game`` (nunca app)."""
+
+    def _router(self, games=()):
+        from skills.fast_router import FastCommandRouter  # import tardio: só aqui
+
+        tools = _RouterFakeTools(_RouterFakeOS(games))
+        router = FastCommandRouter(tools, SimpleNamespace(get=lambda _key, default=None: default))
+        return router, tools
+
+    @staticmethod
+    def _epic_games():
+        return [
+            gl.GameEntry(
+                name="Fortnite", store="epic", launch_kind="url",
+                launch_target=EGSTORE_FORTNITE_URI, app_id="Fortnite",
+            ),
+            gl.GameEntry(
+                name="Rocket League", store="epic", launch_kind="url",
+                launch_target=EGSTORE_ROCKET_URI, app_id="Sugar",
+            ),
+        ]
+
+    def _assert_routes_to_open_game(self, text):
+        router, tools = self._router(self._epic_games())
+        handled, _response, _skip = router.route(text)
+        self.assertTrue(handled, f"{text!r} não foi tratado")
+        self.assertEqual(tools.calls[-1][0], "open_game", f"{text!r} não caiu em open_game")
+
+    def test_abra_fortnite(self):
+        self._assert_routes_to_open_game("Abra o Fortnite")
+
+    def test_abrir_fortnite(self):
+        self._assert_routes_to_open_game("Abrir Fortnite")
+
+    def test_abra_rocket_league(self):
+        self._assert_routes_to_open_game("Abra o Rocket League")
+
+    def test_abrir_rocket_league(self):
+        self._assert_routes_to_open_game("Abrir Rocket League")
+
+    def test_not_installed_game_is_not_routed(self):
+        router, tools = self._router(())
+        handled, _response, _skip = router.route("Abra o Rocket League")
+        self.assertFalse(handled)
+        self.assertEqual(tools.calls, [])
 
 
 if __name__ == "__main__":
