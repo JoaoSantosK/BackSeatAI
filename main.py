@@ -102,6 +102,12 @@ class BackseatController(QObject):
         self._settings_dialog = None  # referencia forte para o dialog de configuracoes
         self._last_command_text = ""
         self._last_command_typed = False
+        # Token de turno: incrementado a cada interrupção; um worker cujo turno
+        # ficou obsoleto descarta a resposta (nunca dispara TTS tardio).
+        self._turn_id = 0
+        # Métricas por comando, consolidadas numa única linha [Perf] quando o
+        # 1º áudio do TTS toca (ou imediatamente se não houver TTS).
+        self._perf_metrics: dict = {}
         self._shutdown_started = False
         self._update_dialog = None  # referencia forte para o UpdateDialog
 
@@ -149,6 +155,8 @@ class BackseatController(QObject):
         self.audio.audio_command_captured.connect(self._on_audio_command_captured)
         self.audio.speaking_finished.connect(self._on_audio_speaking_finished)
         self.audio.follow_up_open_requested.connect(self._schedule_follow_up)
+        self.audio.interrupt_requested.connect(self._on_interrupt_requested)
+        self.audio.first_audio_played.connect(self._on_first_audio_played)
 
         self.timers.alert_triggered.connect(self._on_timer_alert)
 
@@ -362,6 +370,7 @@ class BackseatController(QObject):
 
         def worker():
             BackseatController._busy = True
+            turn_id = self._turn_id
             command_start = time.perf_counter()
             stt_ms = 0.0
             router_ms = 0.0
@@ -416,14 +425,19 @@ class BackseatController(QObject):
                 resposta = "Não consegui transcrever o comando de voz. Tente novamente."
             finally:
                 BackseatController._busy = False
-                total_ms = (time.perf_counter() - command_start) * 1000.0
-                encode_ms = float(getattr(self.audio, "_last_audio_encode_ms", 0.0))
-                print(
-                    f"[Perf] STT={stt_ms:.0f}ms | FastRouter={router_ms:.0f}ms | AudioEncode={encode_ms:.0f}ms | "
-                    f"LLM={llm_ms:.0f}ms ({llm_attempts} tentativas) | ToolExec={tool_exec_ms:.0f}ms | "
-                    f"TTS=pendente (síntese/1º áudio medidos no worker) | Total={total_ms:.0f}ms",
-                    flush=True,
-                )
+                self._perf_metrics = {
+                    "vad_ms": float(getattr(self.audio, "_last_vad_ms", 0.0)),
+                    "encode_ms": float(getattr(self.audio, "_last_audio_encode_ms", 0.0)),
+                    "stt_ms": stt_ms,
+                    "route_ms": router_ms,
+                    "llm_ms": llm_ms,
+                    "tool_exec_ms": tool_exec_ms,
+                    "attempts": llm_attempts,
+                    "start": command_start,
+                }
+            if turn_id != self._turn_id:
+                print("[BackseatAI] Turno interrompido; resposta de voz descartada.", flush=True)
+                return
             self.command_response_ready.emit(resposta, skip_tts)
 
         threading.Thread(target=worker, daemon=True, name="BackseatVoiceCommand").start()
@@ -445,6 +459,7 @@ class BackseatController(QObject):
 
         def worker():
             BackseatController._busy = True
+            turn_id = self._turn_id
             command_start = time.perf_counter()
             router_ms = 0.0
             llm_ms = 0.0
@@ -467,14 +482,19 @@ class BackseatController(QObject):
                 resposta = f"Erro: {exc}"
             finally:
                 BackseatController._busy = False
-                total_ms = (time.perf_counter() - command_start) * 1000.0
-                encode_ms = float(getattr(self.audio, "_last_audio_encode_ms", 0.0))
-                print(
-                    f"[Perf] STT=0ms | FastRouter={router_ms:.0f}ms | AudioEncode={encode_ms:.0f}ms | "
-                    f"LLM={llm_ms:.0f}ms ({llm_attempts} tentativas) | ToolExec={tool_exec_ms:.0f}ms | "
-                    f"TTS=pendente (síntese/1º áudio medidos no worker) | Total={total_ms:.0f}ms",
-                    flush=True,
-                )
+                self._perf_metrics = {
+                    "vad_ms": 0.0,
+                    "encode_ms": float(getattr(self.audio, "_last_audio_encode_ms", 0.0)),
+                    "stt_ms": 0.0,
+                    "route_ms": router_ms,
+                    "llm_ms": llm_ms,
+                    "tool_exec_ms": tool_exec_ms,
+                    "attempts": llm_attempts,
+                    "start": command_start,
+                }
+            if turn_id != self._turn_id:
+                print("[BackseatAI] Turno interrompido; resposta descartada.", flush=True)
+                return
             self.command_response_ready.emit(resposta, skip_tts)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -491,13 +511,16 @@ class BackseatController(QObject):
             self.notify_tray.emit(
                 self.config.get("assistant_name", "BackseatAI"), resposta
             )
+            self._print_perf()
         elif not skip_tts:
             self.audio.speak(
                 resposta,
                 open_follow_up=bool(self.config.get("follow_up_enabled", False)),
             )
-        elif self.audio.state != "speaking":
-            self.update_state.emit("idle")
+        else:
+            self._print_perf()
+            if self.audio.state != "speaking":
+                self.update_state.emit("idle")
 
     def _test_voice_profile(self, profile_id: str) -> None:
         if profile_id not in VOICE_PRESETS:
@@ -521,6 +544,40 @@ class BackseatController(QObject):
 
     def _on_audio_speaking_finished(self) -> None:
         self.update_state.emit("idle")
+
+    def _on_interrupt_requested(self) -> None:
+        """Descarta a resposta em voo (Gemini/TTS) quando o usuário interrompe.
+
+        Incrementa o token de turno: o worker que estiver sintetizando/consultando
+        o modelo percebe que ficou obsoleto e nunca dispara TTS tardio.
+        """
+        self._turn_id += 1
+        self._follow_up_timer.stop()
+        print("[BackseatAI] Interrupção: resposta em voo descartada.", flush=True)
+        self.update_state.emit("idle")
+
+    def _print_perf(self, tts_ttfa_ms: float = 0.0, total_to_audio_ms: float | None = None,
+                    tts_cache: str = "miss") -> None:
+        """Imprime uma linha [Perf] única e completa por comando."""
+        metrics = getattr(self, "_perf_metrics", None)
+        if not metrics:
+            return
+        self._perf_metrics = {}
+        total = f"{total_to_audio_ms:.0f}ms" if total_to_audio_ms is not None else "n/a"
+        print(
+            f"[Perf] vad={metrics.get('vad_ms', 0.0):.0f}ms | encode={metrics.get('encode_ms', 0.0):.0f}ms | "
+            f"stt={metrics.get('stt_ms', 0.0):.0f}ms | route={metrics.get('route_ms', 0.0):.0f}ms | "
+            f"llm={metrics.get('llm_ms', 0.0):.0f}ms | tool={metrics.get('tool_exec_ms', 0.0):.0f}ms | "
+            f"tts_ttfa={tts_ttfa_ms:.0f}ms | total_to_audio={total} | tts_cache={tts_cache}",
+            flush=True,
+        )
+
+    def _on_first_audio_played(self, ttfa_ms: int, cache: str) -> None:
+        """Consolida o [Perf] no momento em que o 1º áudio do TTS começa a tocar."""
+        metrics = getattr(self, "_perf_metrics", None) or {}
+        start = metrics.get("start")
+        total = (time.perf_counter() - start) * 1000.0 if start else None
+        self._print_perf(tts_ttfa_ms=float(ttfa_ms), total_to_audio_ms=total, tts_cache=cache)
 
     def _on_speaking_finished(self) -> None:
         if not self.config.get("stealth_mode", False):

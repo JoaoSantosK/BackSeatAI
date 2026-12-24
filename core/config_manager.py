@@ -83,6 +83,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "tts_profile": "male_natural",
     "tts_voice": "pt-BR-AntonioNeural",
     "tts_voice_en": "en-US-AndrewNeural",
+    # Ritmo da fala (edge-tts). +10% deixa a resposta perceptivelmente mais ágil
+    # mantendo boa inteligibilidade em PT-BR.
+    "tts_rate": "+10%",
     "gemini_api_key": "",
     "gemini_model": "gemini-3.5-flash-lite",
     "gemini_fallback_models": [],
@@ -100,7 +103,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "oww_custom_model_path": "",
     "oww_threshold": 0.35,
     "vad_threshold": 0.30,
-    "vad_silence_seconds": 1.15,
+    # Silêncio necessário (s) para confirmar o fim da fala. Reduzido de 1.15s
+    # para 0.7s: maior ganho de latência sem cortar comandos (o pre-roll de
+    # 450 ms e a cauda de 250 ms preservam o começo/fim da fala).
+    "vad_silence_seconds": 0.7,
+    # Interrupção (barge-in): durante o raciocínio/TTS o microfone continua
+    # ativo apenas para detectar stop-words diretas e a wake word.
+    "barge_in_enabled": True,
+    "stop_words": ["pare", "para", "chega", "cancela", "cancele"],
     "input_device_index": None,
     "notes_path": "",
     "vosk_model_path": "models/vosk-model-small-pt-0.3",
