@@ -6,6 +6,7 @@ diretórios temporários e ``patch.object(sys, "platform", ...)``.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.util
 import os
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -502,9 +504,11 @@ class SyncVersionTests(unittest.TestCase):
             sync_version.parse_version("abc")
 
     def test_repo_files_are_synced_at_1_0_0(self):
-        from core import version as core_version
-
-        self.assertEqual(core_version.__version__, "1.0.0")
+        # O ARQUIVO-fonte mantém o placeholder "1.0.0" (reescrito pelo CI antes do
+        # build). O valor de runtime pode ser resolvido pela tag Git fora do pacote
+        # congelado (ver ``core.version.resolve_source_version``), então checamos o
+        # TEXTO do arquivo — não o atributo do módulo, que muda em modo dev/Linux.
+        self.assertEqual(sync_version.read_current_version(), "1.0.0")
         info = (ROOT / "packaging" / "windows" / "version_info.txt").read_text(
             encoding="utf-8"
         )
@@ -512,6 +516,59 @@ class SyncVersionTests(unittest.TestCase):
         self.assertIn("prodvers=(1, 0, 0, 0)", info)
         self.assertIn("'FileVersion', '1.0.0.0'", info)
         self.assertIn("'ProductVersion', '1.0.0'", info)
+
+
+class SourceVersionTests(unittest.TestCase):
+    """Versão resolvida por tag Git ao rodar do código-fonte (Linux/dev)."""
+
+    def test_resolves_git_tag_stripping_v_prefix(self):
+        from core import version as core_version
+
+        repo = Path(tempfile.mkdtemp())
+        (repo / ".git").mkdir()
+        completed = SimpleNamespace(returncode=0, stdout="v1.1.0\n")
+        with patch("core.version.subprocess.run", return_value=completed) as run:
+            self.assertEqual(core_version.resolve_source_version(repo_dir=repo), "1.1.0")
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["git", "describe", "--tags", "--abbrev=0"])
+        self.assertLessEqual(kwargs.get("timeout", 99.0), 1.0)
+
+    def test_returns_placeholder_without_git_dir(self):
+        from core import version as core_version
+
+        repo = Path(tempfile.mkdtemp())
+        with patch("core.version.subprocess.run") as run:
+            self.assertEqual(core_version.resolve_source_version(repo_dir=repo), "1.0.0")
+        run.assert_not_called()
+
+    def test_falls_back_when_git_missing(self):
+        from core import version as core_version
+
+        repo = Path(tempfile.mkdtemp())
+        (repo / ".git").mkdir()
+        with patch("core.version.subprocess.run", side_effect=FileNotFoundError("git ausente")):
+            self.assertEqual(core_version.resolve_source_version(repo_dir=repo), "1.0.0")
+
+    def test_falls_back_on_git_error_exit(self):
+        from core import version as core_version
+
+        repo = Path(tempfile.mkdtemp())
+        (repo / ".git").mkdir()
+        completed = SimpleNamespace(returncode=128, stdout="")
+        with patch("core.version.subprocess.run", return_value=completed):
+            self.assertEqual(core_version.resolve_source_version(repo_dir=repo), "1.0.0")
+
+    def test_frozen_build_is_not_overridden(self):
+        from core import version as core_version
+
+        # Em build empacotado a versão injetada pelo CI nunca é sobrescrita e o
+        # Git nem chega a ser consultado.
+        with patch.object(sys, "frozen", True, create=True), \
+                patch("core.version.subprocess.run",
+                      side_effect=AssertionError("git não deve rodar em frozen")):
+            reloaded = importlib.reload(core_version)
+            self.assertEqual(reloaded.__version__, "1.0.0")
+        importlib.reload(core_version)  # restaura o comportamento de runtime
 
 
 class ConfigKeysTests(unittest.TestCase):

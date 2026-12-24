@@ -4,6 +4,7 @@ import ctypes
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -1775,6 +1776,78 @@ class TtsAccelerationTests(unittest.TestCase):
         )
         self.assertEqual(sentences, ["A versão 1.0.4 foi lançada.", "Custa R$ 10,50 no total."])
 
+    def test_split_sentences_breaks_long_first_clause_only(self):
+        # 1ª frase longa (>110 chars) sem ".!?" é dividida na 1ª cláusula.
+        long_first = (
+            "Esta é uma resposta bastante longa do modelo que continua por muitos "
+            "caracteres sem ponto final até aqui, e só depois termina de verdade"
+        )
+        self.assertGreater(len(long_first), AudioEngine._FIRST_CLAUSE_SPLIT_CHARS)
+        parts = AudioEngine._split_sentences(long_first)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(parts[0].endswith("aqui"))
+        self.assertTrue(parts[1].startswith("e só depois"))
+        # Frases curtas NÃO são picotadas.
+        self.assertEqual(
+            AudioEngine._split_sentences("Hoje é quinta-feira, 24 de dezembro de 2026."),
+            ["Hoje é quinta-feira, 24 de dezembro de 2026."],
+        )
+        # Vírgula decimal (R$ 10,50) e horário (12:30) não provocam quebra.
+        self.assertEqual(
+            AudioEngine._split_sentences("Custa R$ 10,50 e o horário é 12:30."),
+            ["Custa R$ 10,50 e o horário é 12:30."],
+        )
+
+    def test_warmup_phrases_are_real_router_responses(self):
+        phrases = AudioEngine._warmup_phrases()
+        self.assertIn("Abrindo Youtube.", phrases)
+        self.assertIn("Aplicativo 'chrome' iniciado.", phrases)
+        self.assertIn("Aplicativo 'discord' iniciado.", phrases)
+        self.assertIn("Volume aumentado.", phrases)
+        self.assertIn("Mídia executada: play_pause.", phrases)
+        self.assertIn("Travando a sessão.", phrases)
+        # Nunca são comandos do usuário.
+        for command in ("abrir youtube", "que horas são", "15 + 15", "que dia é hoje"):
+            self.assertNotIn(command, phrases)
+
+    def test_warmup_synthesizes_cleaned_real_responses(self):
+        # O warmup DEVE limpar a frase (_clean_tts) antes de sintetizar, para que a
+        # chave do cache bata com a do speak() real (ex.: "play_pause" -> "playpause").
+        engine = AudioEngine(FakeConfig())
+        captured: list = []
+        fake_stop = MagicMock()
+        fake_stop.wait.return_value = False
+        fake_stop.is_set.return_value = False
+        try:
+            cache = Path(tempfile.mkdtemp())
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_synthesize_sentence",
+                        lambda sentence, candidates, pitch, generation: (
+                            captured.append(sentence) or (b"mp3", False)
+                        ),
+                    ):
+                engine._warmup_tts_cache()
+        finally:
+            engine._wake.close()
+        self.assertEqual(len(captured), len(engine._warmup_phrases()))
+        self.assertIn("Abrindo Youtube.", captured)
+        self.assertIn("Mídia executada: playpause.", captured)
+        self.assertNotIn("Mídia executada: play_pause.", captured)
+
+    def test_tts_telemetry_fields_initialized_and_lazy_loop(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            # Sem criar loop/connector no __init__ (evita "no running event loop").
+            self.assertIsNone(engine._tts_loop)
+            self.assertIsNone(engine._tts_connector)
+            self.assertEqual(engine._last_tts_first_chunk_ms, 0.0)
+            self.assertEqual(engine._last_tts_download_ms, 0.0)
+            self.assertEqual(engine._last_tts_decode_ms, 0.0)
+        finally:
+            engine._wake.close()
+
     def test_tts_cache_hit_skips_synthesis(self):
         engine = AudioEngine(FakeConfig())
         try:
@@ -1797,6 +1870,161 @@ class TtsAccelerationTests(unittest.TestCase):
             self.assertEqual(calls["n"], 0)
         finally:
             engine._wake.close()
+
+    def test_tts_persistent_loop_reuses_ipv4_connector(self):
+        engine = AudioEngine(FakeConfig())
+        created: list = []
+
+        class _FakeCommunicate:
+            def __init__(self, text, voice=None, rate=None, pitch=None, connector=None, **_kw):
+                self.connector = connector
+                created.append(self)
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"\x00\x01\x02"}
+
+        try:
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate):
+                gen = engine._tts_generation
+                a = engine._render_sentence_mp3(
+                    "Frase A.", [("pt-BR-AntonioNeural", "+0%")], "+0Hz", gen)
+                b = engine._render_sentence_mp3(
+                    "Frase B.", [("pt-BR-AntonioNeural", "+0%")], "+0Hz", gen)
+            self.assertEqual(a, b"\x00\x01\x02")
+            self.assertEqual(b, b"\x00\x01\x02")
+            # 2 sínteses seguidas NÃO recriam o connector (nada de "Connector is closed").
+            self.assertEqual(len(created), 2)
+            self.assertIs(created[0].connector, created[1].connector)
+            self.assertIsNotNone(engine._tts_loop)
+            self.assertFalse(engine._tts_connector.closed)
+            # IPv4 forçado no connector (evita a penalidade de tentar IPv6 antes).
+            self.assertEqual(engine._tts_connector._family, socket.AF_INET)
+            # Telemetria de 1º chunk preenchida (tempo interno real).
+            self.assertGreaterEqual(engine._last_tts_first_chunk_ms, 0.0)
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+    def test_tts_loop_shutdown_is_clean(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            loop = engine._ensure_tts_loop()
+            thread = engine._tts_loop_thread
+            self.assertTrue(loop.is_running())
+            self.assertTrue(thread.is_alive())
+            engine._shutdown_tts_loop()
+            self.assertIsNone(engine._tts_loop)
+            self.assertIsNone(engine._tts_loop_thread)
+            self.assertIsNone(engine._tts_connector)
+            self.assertFalse(thread.is_alive())
+        finally:
+            engine._wake.close()
+
+    def test_engine_stop_terminates_tts_loop_without_hanging(self):
+        engine = AudioEngine(FakeConfig())
+        stopped = False
+        try:
+            loop = engine._ensure_tts_loop()
+            thread = engine._tts_loop_thread
+            self.assertTrue(loop.is_running())
+            engine.stop()  # encerra captura + warmup + loop TTS sem travar
+            stopped = True
+            self.assertIsNone(engine._tts_loop)
+            self.assertIsNone(engine._tts_connector)
+            self.assertFalse(thread.is_alive())
+        finally:
+            if not stopped:
+                engine._wake.close()
+
+    def test_warmup_skips_items_already_cached(self):
+        engine = AudioEngine(FakeConfig())
+        fake_stop = MagicMock()
+        fake_stop.wait.return_value = False
+        fake_stop.is_set.return_value = False
+        calls: list = []
+        try:
+            cache = Path(tempfile.mkdtemp())
+            # Pré-popula o cache de TODAS as frases de warmup.
+            for phrase in engine._warmup_phrases():
+                clean = engine._clean_tts(phrase)
+                voice, rate, pitch, _fb = engine._resolve_voice(clean, None)
+                key = engine._tts_cache_key(clean, voice, rate, pitch)
+                (cache / f"{key}.mp3").write_bytes(b"cached")
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(engine, "_synthesize_sentence",
+                                 lambda *a, **k: calls.append(a) or (b"x", False)), \
+                    patch.object(engine, "_render_sentence_mp3",
+                                 side_effect=AssertionError("rede não deveria ser tocada")):
+                engine._warmup_tts_cache()
+        finally:
+            engine._wake.close()
+        # Nenhuma frase precisou ser sintetizada: todas já estavam em cache.
+        self.assertEqual(calls, [])
+
+    def test_warmup_responses_match_real_router_output(self):
+        warmup = AudioEngine._warmup_phrases()
+        # (a) Resposta produzida pelo próprio FastCommandRouter (atalho de site).
+        router_tools = SimpleNamespace(
+            os=SimpleNamespace(open_url=lambda _url: None),
+            execute=lambda name, **kwargs: "ok",
+        )
+        router = FastCommandRouter(router_tools, FakeConfig())
+        ok, response, _tts = router.route("abrir youtube")
+        self.assertTrue(ok)
+        self.assertIn(response, warmup)  # "Abrindo Youtube."
+
+        # (b) Respostas reais do ToolsRegistry (áudio/mídia/mic/energia).
+        class _FakeOS:
+            def set_system_volume(self, action, level=-1):
+                pass
+
+            def media_action(self, action):
+                pass
+
+            def toggle_mic_mute(self, mode="toggle"):
+                pass
+
+            def power_action(self, action, delay=0):
+                pass
+
+        registry = ToolsRegistry(FakeConfig(), _FakeOS(), None, None)
+        for produced in (
+            registry.control_system_audio("up"),
+            registry.control_system_audio("down"),
+            registry.control_system_audio("mute"),
+            registry.control_system_audio("unmute"),
+            registry.toggle_microphone_mute("mute"),
+            registry.toggle_microphone_mute("unmute"),
+            registry.system_power_action("lock"),
+            registry.control_media("play_pause"),
+        ):
+            self.assertIn(produced, warmup)
+
+    def test_tts_miss_log_has_granular_timings(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch.object(engine, "_render_sentence_mp3", lambda *_a, **_k: b"mp3"), \
+                    patch.object(engine, "_decode_tts_bytes",
+                                 lambda _b: (np.zeros(240, dtype=np.int16), 24000)), \
+                    patch("audio.audio_engine.sd.play"), \
+                    patch("audio.audio_engine.sd.get_stream", return_value=None), \
+                    patch("audio.audio_engine.sd.stop"), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                generation = engine._tts_generation + 1
+                engine._tts_generation = generation
+                engine._tts_busy.set()
+                engine._tts_thread("Uma frase curta.", False, generation, None)
+            log = out.getvalue()
+        finally:
+            engine._wake.close()
+        self.assertIn("[TTS] ttfa=", log)
+        self.assertIn("first_chunk=", log)
+        self.assertIn("download=", log)
+        self.assertIn("decode=", log)
+        self.assertIn("cache=miss", log)
 
     def test_tts_pipeline_cancels_between_sentences(self):
         engine = AudioEngine(FakeConfig())
