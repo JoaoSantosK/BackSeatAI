@@ -314,6 +314,7 @@ class PackagingArtifactsTests(unittest.TestCase):
             "[Registry]",
             "[Files]",
             "[Tasks]",
+            "[Code]",
             "autostart",
         ):
             self.assertIn(token, content)
@@ -325,7 +326,17 @@ class PackagingArtifactsTests(unittest.TestCase):
         # Reabertura automática após atualização silenciosa (auto-updater).
         self.assertIn("skipifnotsilent", content)
         self.assertIn("skipifsilent", content)
-        self.assertIn("CloseApplicationsFilter", content)
+        self.assertIn("CloseApplicationsFilter=*.exe,*.dll", content)
+        # Blindagem do auto-updater (v1.0.3): fecha à força o processo antigo
+        # ANTES da cópia, substitui todos os arquivos e não deixa travas.
+        self.assertIn("CloseApplications=force", content)
+        self.assertIn("PrepareToInstall", content)
+        self.assertIn("taskkill.exe", content)
+        self.assertIn("/F /T /IM", content)
+        # ignoreversion em TODAS as entradas de [Files] (exe principal + _internal).
+        self.assertIn("BackseatAI.exe\"; DestDir: \"{app}\"; Flags: ignoreversion", content)
+        self.assertIn("_internal\\*", content)
+        self.assertIn("recursesubdirs createallsubdirs", content)
 
     def test_workflow(self):
         content = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(encoding="utf-8")
