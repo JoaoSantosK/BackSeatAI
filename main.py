@@ -27,8 +27,8 @@ from ui.settings_dialog import SettingsDialog
 from ui.update_dialog import UpdateDialog
 from core.updater import (
     UpdateManager,
+    apply_downloaded_update_asset,
     cleanup_old_installers,
-    launch_silent_installer,
 )
 
 
@@ -725,13 +725,15 @@ class BackseatController(QObject):
         ).start()
         self._log(f"Atualização v{version} ignorada pelo usuário.")
 
-    def _apply_downloaded_update(self, installer_path: str) -> None:
-        """Encerra recursos sincronamente, lanca o instalador e encerra o app.
+    def _apply_downloaded_update(self, asset_path: str) -> None:
+        """Encerra recursos sincronamente e aplica o update já verificado.
 
-        Libera microfone/threads/DLLs antes da substituição e sai limpo enquanto
-        o Inno Setup (processo desacoplado) inicia a atualização silenciosa.
+        Libera microfone/threads/DLLs antes da substituição e sai limpo. No
+        Windows o Inno Setup (desacoplado) inicia a atualização silenciosa; no
+        Linux o helper POSIX desacoplado espera este PID encerrar, troca o
+        bundle atomicamente (com rollback) e relança o novo binário.
         """
-        self._log(f"Aplicando atualização a partir de {installer_path}")
+        self._log(f"Aplicando atualização a partir de {asset_path}")
         self._shutdown_started = True
         try:
             self._follow_up_timer.stop()
@@ -766,16 +768,18 @@ class BackseatController(QObject):
             pass
 
         try:
-            launch_silent_installer(installer_path)
+            apply_downloaded_update_asset(asset_path)
         except Exception as exc:
-            self._log(f"Falha ao lançar o instalador: {exc}")
+            self._log(f"Falha ao aplicar a atualização: {exc}")
             return
 
-        # O instalador já foi disparado de forma desacoplada. NUNCA rodamos
-        # taskkill ANTES do launch (isso mataria o processo antes de abrir o
-        # instalador). Agora agendamos um fallback de encerramento forçado (caso
-        # threads de áudio/VAD/openWakeWord/pynput segurem o processo após o
-        # quit) e saímos do loop gráfico, liberando 100% dos arquivos.
+        # O instalador (Windows) / helper (Linux) já foi disparado de forma
+        # desacoplada. NUNCA encerramos o processo ANTES do lançamento (isso
+        # mataria o processo antes de iniciar o update). Agora agendamos um
+        # fallback de encerramento forçado (caso threads de áudio/VAD/
+        # openWakeWord/pynput segurem o processo após o quit) e saímos do loop
+        # gráfico. No Linux, o helper só troca o bundle depois que este PID
+        # morre de fato, liberando áudio/microfone/Qt/lock.
         self._schedule_force_exit()
         self.app.quit()
 
