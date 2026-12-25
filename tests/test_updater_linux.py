@@ -697,10 +697,15 @@ class UIIntegrationTests(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication([])
 
-    def _dialog(self, release, can_apply_result):
+    def _dialog(self, release, can_apply_result, platform_name="linux"):
         from ui import update_dialog as ud
 
-        with patch.object(ud, "can_apply_in_place_update", return_value=can_apply_result):
+        # UpdateDialog lê sys.platform (via ``_apply_warning_text``) ao montar a
+        # UI, então o cenário precisa ser determinístico no runner (Linux x
+        # windows-latest): patch explícito em sys.platform.
+        with patch.object(sys, "platform", platform_name), patch.object(
+            ud, "can_apply_in_place_update", return_value=can_apply_result
+        ):
             return ud.UpdateDialog(release, VERSION)
 
     @staticmethod
@@ -710,7 +715,7 @@ class UIIntegrationTests(unittest.TestCase):
         return [w.text() for w in dlg.findChildren(QLabel) if w.objectName() == "warn"]
 
     def test_dev_mode_shows_release_button_and_hint(self):
-        dlg = self._dialog(_linux_release(), (False, "dev_mode"))
+        dlg = self._dialog(_linux_release(), (False, "dev_mode"), platform_name="linux")
         try:
             self.assertFalse(dlg._can_apply)
             self.assertEqual(dlg.btn_primary.text(), "Abrir página da Release")
@@ -719,7 +724,7 @@ class UIIntegrationTests(unittest.TestCase):
             dlg.close()
 
     def test_frozen_supported_shows_update_button(self):
-        dlg = self._dialog(_linux_release(), (True, None))
+        dlg = self._dialog(_linux_release(), (True, None), platform_name="linux")
         try:
             self.assertTrue(dlg._can_apply)
             self.assertEqual(dlg.btn_primary.text(), "Atualizar agora")
@@ -730,7 +735,9 @@ class UIIntegrationTests(unittest.TestCase):
             dlg.close()
 
     def test_no_write_permission_fallback(self):
-        dlg = self._dialog(_linux_release(), (False, "no_write_permission"))
+        dlg = self._dialog(
+            _linux_release(), (False, "no_write_permission"), platform_name="linux"
+        )
         try:
             self.assertFalse(dlg._can_apply)
             self.assertEqual(dlg.btn_primary.text(), "Abrir página da Release")
@@ -739,7 +746,9 @@ class UIIntegrationTests(unittest.TestCase):
             dlg.close()
 
     def test_unsupported_arch_fallback(self):
-        dlg = self._dialog(_linux_release(), (False, "unsupported_arch"))
+        dlg = self._dialog(
+            _linux_release(), (False, "unsupported_arch"), platform_name="linux"
+        )
         try:
             self.assertFalse(dlg._can_apply)
             self.assertEqual(dlg.btn_primary.text(), "Abrir página da Release")
@@ -749,18 +758,31 @@ class UIIntegrationTests(unittest.TestCase):
 
     def test_missing_asset_falls_back_to_release_link(self):
         release = _linux_release(installer_url="", sums_url="")
-        dlg = self._dialog(release, (True, None))
+        dlg = self._dialog(release, (True, None), platform_name="linux")
         try:
             self.assertFalse(dlg._can_apply)
             self.assertEqual(dlg.btn_primary.text(), "Abrir página da Release")
         finally:
             dlg.close()
 
-    def test_windows_warning_text_is_preserved(self):
+    def test_windows_shows_smartscreen_warning(self):
+        # Cenário Windows explícito (independe do SO do runner): o aviso de
+        # SmartScreen aparece e o botão de 1 clique fica habilitado.
+        dlg = self._dialog(_linux_release(), (True, None), platform_name="win32")
+        try:
+            self.assertTrue(dlg._can_apply)
+            self.assertEqual(dlg.btn_primary.text(), "Atualizar agora")
+            self.assertTrue(any("SmartScreen" in text for text in self._warn_texts(dlg)))
+        finally:
+            dlg.close()
+
+    def test_linux_warning_text_has_no_smartscreen(self):
         from ui import update_dialog as ud
 
-        self.assertIn("SmartScreen", ud._apply_warning_text("win32"))
-        self.assertNotIn("SmartScreen", ud._apply_warning_text("linux"))
+        with patch.object(sys, "platform", "linux"):
+            self.assertNotIn("SmartScreen", ud._apply_warning_text(sys.platform))
+        with patch.object(sys, "platform", "win32"):
+            self.assertIn("SmartScreen", ud._apply_warning_text(sys.platform))
 
 
 if __name__ == "__main__":
