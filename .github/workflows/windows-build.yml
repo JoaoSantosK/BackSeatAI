@@ -1,10 +1,10 @@
-name: Windows installer
+name: Build and Release
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Versão a ser usada no instalador (ex.: 1.0.0)"
+        description: "Versão a ser usada no build/instalador (ex.: 1.0.0)"
         required: false
         default: "1.0.0"
   push:
@@ -21,6 +21,9 @@ permissions:
   contents: write
 
 jobs:
+  # ----------------------------------------------------------------------- #
+  # Windows: PyInstaller --onedir + Inno Setup -> BackSeatAI-Setup.exe
+  # ----------------------------------------------------------------------- #
   build-windows:
     name: Build BackSeatAI-Setup.exe
     runs-on: windows-latest
@@ -113,28 +116,156 @@ jobs:
           }
           & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" "packaging\windows\BackSeatAI.iss"
 
-      - name: Generate SHA256SUMS.txt
-        shell: pwsh
-        run: |
-          $installer = "dist/installer/BackSeatAI-Setup.exe"
-          if (-not (Test-Path $installer)) { throw "$installer não encontrado." }
-          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
-          Set-Content -Path "dist/installer/SHA256SUMS.txt" -Value "$hash  BackSeatAI-Setup.exe" -Encoding ascii
-
-      - name: Upload installer artifact
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: backseatai-windows-installer
-          path: |
-            dist/installer/BackSeatAI-Setup.exe
-            dist/installer/SHA256SUMS.txt
+          name: windows-installer
+          path: dist/installer/BackSeatAI-Setup.exe
           if-no-files-found: error
 
+  # ----------------------------------------------------------------------- #
+  # Linux: PyInstaller --onedir -> BackSeatAI-Linux-x86_64.tar.gz
+  # ----------------------------------------------------------------------- #
+  build-linux:
+    name: Build BackSeatAI-Linux-x86_64.tar.gz
+    runs-on: ubuntu-22.04
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system libraries (Qt / audio / X11)
+        # Bibliotecas exigidas por PySide6 (xcb/dbus/GL), PortAudio/ALSA/Pulse
+        # (sounddevice/miniaudio) e pynput no ubuntu-22.04.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libportaudio2 portaudio19-dev libasound2 libpulse0 libdbus-1-3 \
+            libgl1 libegl1 libfontconfig1 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
+            libxcb-util1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          version=""
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
+            version="${{ github.event.inputs.version }}"
+          fi
+          if [ -z "$version" ]; then
+            version="$(python scripts/sync_version.py --print | tr -d '[:space:]')"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Sync version into sources
+        run: python scripts/sync_version.py --version "${{ steps.version.outputs.version }}"
+
+      - name: Verify synced version
+        shell: bash
+        run: |
+          python -c "from core.version import __version__; v = '${{ steps.version.outputs.version }}'; print(f'Verified core.version={__version__}'); assert __version__ == v, f'Mismatch: {__version__} != {v}'"
+
+      - name: Fetch offline models
+        run: python scripts/fetch_models.py
+
+      - name: Build Linux tarball (PyInstaller onedir)
+        run: python build.py --require-models --package-tarball
+
+      - name: Verify PyInstaller output
+        shell: bash
+        run: |
+          test -x dist/BackseatAI/BackseatAI || { echo "dist/BackseatAI/BackseatAI não encontrado."; exit 1; }
+          if [ ! -d dist/BackseatAI/_internal/models ] && [ ! -d dist/BackseatAI/models ]; then
+            echo "Modelos não embarcados no build (esperado dist/BackseatAI/_internal/models)."; exit 1
+          fi
+          test -f dist/BackSeatAI-Linux-x86_64.tar.gz || { echo "Tarball dist/BackSeatAI-Linux-x86_64.tar.gz não encontrado."; exit 1; }
+
+      - name: Smoke test frozen binary (--version)
+        shell: bash
+        run: |
+          out="$(./dist/BackseatAI/BackseatAI --version)"
+          echo "Binário respondeu: '$out'"
+          expected="BackSeatAI ${{ steps.version.outputs.version }}"
+          test "$out" = "$expected" || { echo "Saída inesperada: '$out' (esperado '$expected')"; exit 1; }
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-tarball
+          path: dist/BackSeatAI-Linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # ----------------------------------------------------------------------- #
+  # Release unificada: coleta Windows + Linux, gera UM SHA256SUMS.txt e publica.
+  # Rodar aqui (e não em paralelo) evita race condition/sobrescrita do arquivo.
+  # ----------------------------------------------------------------------- #
+  release:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+
+      - name: Flatten artifacts
+        shell: bash
+        run: |
+          mkdir -p release_assets_flat
+          find release_assets -type f -exec cp -v {} release_assets_flat/ \;
+          ls -la release_assets_flat
+
+      - name: Validate required assets
+        shell: bash
+        run: |
+          for asset in BackSeatAI-Setup.exe BackSeatAI-Linux-x86_64.tar.gz; do
+            test -f "release_assets_flat/$asset" || { echo "Asset ausente: $asset"; exit 1; }
+          done
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        # Um único arquivo com os hashes de AMBOS os artefatos no formato padrão
+        # "<hash>  <filename>" (dois espaços), gerado pelo próprio sha256sum.
+        working-directory: release_assets_flat
+        run: |
+          sha256sum BackSeatAI-Setup.exe BackSeatAI-Linux-x86_64.tar.gz > SHA256SUMS.txt
+          echo "--- SHA256SUMS.txt ---"
+          cat SHA256SUMS.txt
+          echo "--- validação ---"
+          sha256sum -c SHA256SUMS.txt
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/installer/BackSeatAI-Setup.exe
-            dist/installer/SHA256SUMS.txt
+            release_assets_flat/BackSeatAI-Setup.exe
+            release_assets_flat/BackSeatAI-Linux-x86_64.tar.gz
+            release_assets_flat/SHA256SUMS.txt
           generate_release_notes: true
