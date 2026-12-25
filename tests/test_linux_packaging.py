@@ -324,6 +324,44 @@ class MultiOsSumsTests(unittest.TestCase):
             u.parse_sha256_sums(self.sums, "Nonexistent.bin")
 
 
+class BuildLinuxWorkflowTests(unittest.TestCase):
+    """Contrato do job ``build-linux``: openwakeword sem ``tflite-runtime``.
+
+    ``openwakeword==0.6.0`` declara ``tflite-runtime`` (sem wheel para o Python
+    3.12 no Linux) como dependência. O BackSeatAI usa
+    ``inference_framework="onnx"``, então o CI instala openwakeword com
+    ``--no-deps``. Este teste evita regressão futura no passo de instalação.
+    Roda em qualquer plataforma (lê o YAML como texto).
+    """
+
+    def setUp(self):
+        workflow = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(
+            encoding="utf-8"
+        )
+        # Isola o trecho do job build-linux (do cabeçalho do job até o release).
+        self.linux_job = workflow[
+            workflow.index("\n  build-linux:") : workflow.index("\n  release:")
+        ]
+
+    def test_installs_openwakeword_with_no_deps(self):
+        self.assertIn(
+            "pip install --no-deps -r /tmp/requirements-linux-oww.txt",
+            self.linux_job,
+        )
+
+    def test_uses_dynamic_requirements_split(self):
+        self.assertIn("requirements-linux-base.txt", self.linux_job)
+        self.assertIn("requirements-linux-oww.txt", self.linux_job)
+
+    def test_does_not_install_full_requirements_in_linux_job(self):
+        # Instalar requirements.txt completo puxaria tflite-runtime no Linux.
+        self.assertNotIn("pip install -r requirements.txt", self.linux_job)
+
+    def test_has_dependency_sanity_check(self):
+        self.assertIn("Linux deps OK", self.linux_job)
+        self.assertIn("from openwakeword.model import Model", self.linux_job)
+
+
 if __name__ == "__main__":
     unittest.main()
 

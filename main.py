@@ -835,7 +835,10 @@ def main() -> None:
     if "--version" in sys.argv[1:]:
         from core.version import __version__
 
-        print(f"BackSeatAI {__version__}")
+        # Build ``--windowed`` no Windows pode ter ``sys.stdout`` em ``None``
+        # (sem console): nunca deixar o smoke test estourar ``AttributeError``.
+        if sys.stdout is not None:
+            print(f"BackSeatAI {__version__}")
         raise SystemExit(0)
 
     from core import win_runtime

@@ -156,10 +156,30 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
+        # openwakeword==0.6.0 puxa 'tflite-runtime' APENAS no Linux (pacote sem
+        # wheel para Python 3.12 e que o BackSeatAI NÃO usa: o wake-word roda em
+        # inference_framework="onnx"). Para não travar a resolução de deps,
+        # instalamos openwakeword com --no-deps. requirements.txt segue como
+        # fonte única de versões (split dinâmico logo abaixo).
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python - <<'PY'
+          import pathlib
+          import re
+
+          src = pathlib.Path("requirements.txt").read_text(encoding="utf-8")
+          oww_lines, base_lines = [], []
+          for line in src.splitlines():
+              bucket = oww_lines if re.match(r"^\s*openwakeword\b", line) else base_lines
+              bucket.append(line)
+          assert oww_lines, "openwakeword ausente em requirements.txt"
+          pathlib.Path("/tmp/requirements-linux-base.txt").write_text("\n".join(base_lines) + "\n", encoding="utf-8")
+          pathlib.Path("/tmp/requirements-linux-oww.txt").write_text("\n".join(oww_lines) + "\n", encoding="utf-8")
+          print("base lines:", len(base_lines), "| oww:", oww_lines)
+          PY
+          python -m pip install -r /tmp/requirements-linux-base.txt pyinstaller
+          python -m pip install --no-deps -r /tmp/requirements-linux-oww.txt
+          python -c "import openwakeword, onnxruntime, sounddevice, vosk, PySide6; from openwakeword.model import Model; print('Linux deps OK')"
 
       - name: Run unit tests
         run: python -m unittest discover -s tests
