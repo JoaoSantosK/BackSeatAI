@@ -361,6 +361,14 @@ class BuildLinuxWorkflowTests(unittest.TestCase):
         self.assertIn("Linux deps OK", self.linux_job)
         self.assertIn("from openwakeword.model import Model", self.linux_job)
 
+    def test_runs_tests_under_xvfb(self):
+        # pynput precisa de um servidor X no runner headless: xvfb deve ser
+        # instalado e a suíte executada sob xvfb-run (mantendo Qt offscreen).
+        self.assertIn("xvfb", self.linux_job)
+        self.assertIn(
+            "xvfb-run -a python -m unittest discover -s tests", self.linux_job
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

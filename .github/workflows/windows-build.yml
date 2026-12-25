@@ -139,7 +139,8 @@ jobs:
 
       - name: Install system libraries (Qt / audio / X11)
         # Bibliotecas exigidas por PySide6 (xcb/dbus/GL), PortAudio/ALSA/Pulse
-        # (sounddevice/miniaudio) e pynput no ubuntu-22.04.
+        # (sounddevice/miniaudio) e pynput no ubuntu-22.04. 'xvfb' fornece o
+        # servidor X virtual usado no step de testes (runner headless).
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -147,7 +148,7 @@ jobs:
             libgl1 libegl1 libfontconfig1 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb-cursor0 libxcb-xinerama0 libxcb-icccm4 libxcb-image0 \
             libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 \
-            libxcb-util1
+            libxcb-util1 xvfb
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -182,7 +183,10 @@ jobs:
           python -c "import openwakeword, onnxruntime, sounddevice, vosk, PySide6; from openwakeword.model import Model; print('Linux deps OK')"
 
       - name: Run unit tests
-        run: python -m unittest discover -s tests
+        # pynput precisa de um servidor X mesmo com o Qt em offscreen; o runner
+        # ubuntu-22.04 é headless, então subimos um display virtual via xvfb-run.
+        # QT_QPA_PLATFORM=offscreen já vem do env do job.
+        run: xvfb-run -a python -m unittest discover -s tests
 
       - name: Resolve version
         id: version
