@@ -8,6 +8,7 @@ Uso:
     python build.py                     # gera dist/BackseatAI/
     python build.py --require-models    # falha se os modelos offline estiverem ausentes
     python build.py --install-desktop   # também cria atalho no menu (Linux)
+    python build.py --package-tarball   # também gera dist/BackSeatAI-Linux-x86_64.tar.gz (Linux)
 
 Requisitos na .venv: ``pyinstaller`` e ``Pillow`` (para o ícone .ico).
 """
@@ -15,8 +16,10 @@ Requisitos na .venv: ``pyinstaller`` e ``Pillow`` (para o ícone .ico).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -25,6 +28,19 @@ MODELS_DIR = ROOT / "models"
 DEFAULT_PNG = ASSETS_DIR / "backseat-icon.png"
 ICON_ICO = ASSETS_DIR / "icon.ico"
 APP_NAME = "BackseatAI"
+
+# --- Empacotamento Linux (.tar.gz) ----------------------------------------- #
+# Nome oficial do asset Linux publicado na Release (não alterar sem alinhar o
+# auto-updater e o workflow de CI).
+LINUX_TARBALL_NAME = "BackSeatAI-Linux-x86_64.tar.gz"
+# Pasta raiz DENTRO do .tar.gz (o usuário final extrai e roda ./BackseatAI/install.sh).
+LINUX_BUNDLE_DIRNAME = "BackseatAI"
+# Scripts/ícone que acompanham o bundle na raiz do tarball (nome, modo).
+LINUX_BUNDLE_EXTRAS = (
+    (Path("packaging") / "linux" / "install.sh", "install.sh", 0o755),
+    (Path("packaging") / "linux" / "uninstall.sh", "uninstall.sh", 0o755),
+    (Path("assets") / "backseat-icon.png", "backseat-icon.png", 0o644),
+)
 
 # Metadados Windows opcionais (--version-file do PyInstaller).
 VERSION_FILE = ROOT / "packaging" / "windows" / "version_info.txt"
@@ -244,15 +260,102 @@ def install_desktop() -> None:
     print(f"[desktop] Atalho criado: {desktop_file}")
 
 
+def _bundle_contains_models(bundle_dir: Path) -> bool:
+    """True quando há modelos offline dentro do bundle ``--onedir``.
+
+    O PyInstaller com ``--add-data models:models`` coloca os modelos em
+    ``_internal/models`` (layout atual) ou ``models`` (layouts antigos).
+    """
+    return any(
+        (bundle_dir / candidate).is_dir()
+        for candidate in ("_internal/models", "models")
+    )
+
+
+def _linux_tarball_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    """Normaliza metadados dos membros do tarball (dono/grupo e caminho).
+
+    Nunca empacota caminhos absolutos e zera o dono/grupo para não vazar o
+    usuário local do runner de CI. As permissões (incluindo o bit executável)
+    são preservadas por :func:`tarfile.TarFile.add`.
+    """
+    info.name = info.name.lstrip("/")
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    return info
+
+
+def package_linux_tarball(
+    dist_dir: Path | None = None,
+    output_path: Path | None = None,
+    bundle_dirname: str = LINUX_BUNDLE_DIRNAME,
+    root: Path = ROOT,
+) -> Path:
+    """Empacota o bundle Linux ``--onedir`` no tarball oficial da Release.
+
+    Estrutura gerada (pasta raiz ``BackseatAI/``): binário ``BackseatAI``,
+    ``_internal/`` (com modelos offline), ``install.sh``, ``uninstall.sh`` e
+    ``backseat-icon.png``. Preserva o bit executável do binário e dos scripts.
+
+    Somente Linux: nunca embute bibliotecas críticas da glibc/libstdc++ (o
+    PyInstaller já coleta o necessário via ``--collect-all``). Retorna o
+    caminho do ``.tar.gz`` gerado.
+    """
+    bundle_dir = Path(dist_dir) if dist_dir is not None else root / "dist" / APP_NAME
+    output = Path(output_path) if output_path is not None else root / "dist" / LINUX_TARBALL_NAME
+
+    binary = bundle_dir / APP_NAME
+    if not binary.is_file():
+        raise FileNotFoundError(
+            f"Binário Linux não encontrado: {binary}. "
+            "Rode 'python build.py' (PyInstaller) antes de --package-tarball."
+        )
+    # Garante o bit executável (o PyInstaller já o marca, mas nunca custa).
+    os.chmod(binary, binary.stat().st_mode | 0o111)
+
+    if not _bundle_contains_models(bundle_dir):
+        raise FileNotFoundError(
+            f"Modelos offline ausentes em {bundle_dir} (esperado _internal/models). "
+            "Rode 'python scripts/fetch_models.py' antes do build."
+        )
+
+    # Copia scripts + ícone para a raiz do bundle com as permissões corretas.
+    for relative, name, mode in LINUX_BUNDLE_EXTRAS:
+        source = root / relative
+        if not source.is_file():
+            raise FileNotFoundError(f"Arquivo obrigatório do bundle ausente: {source}")
+        destination = bundle_dir / name
+        shutil.copy2(source, destination)
+        os.chmod(destination, mode)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        output.unlink()
+
+    with tarfile.open(output, "w:gz") as tar:
+        tar.add(bundle_dir, arcname=bundle_dirname, filter=_linux_tarball_filter)
+
+    size_mb = output.stat().st_size / (1024 * 1024)
+    print(f"[package] Tarball Linux gerado: {output} ({size_mb:.1f} MiB)")
+    return output
+
+
 def main() -> None:
     install = "--install-desktop" in sys.argv
+    package_tarball = "--package-tarball" in sys.argv
     require_models = "--require-models" in sys.argv
-    if install and "--skip-build" not in sys.argv:
-        run_build(require_models=require_models)
-    elif not install:
+    skip_build = "--skip-build" in sys.argv
+
+    # O build roda por padrão. ``--skip-build`` evita o PyInstaller quando já
+    # existe ``dist/BackseatAI`` (útil ao só reempacotar o tarball/atalho).
+    if not (skip_build and (install or package_tarball)):
         run_build(require_models=require_models)
     if install:
         install_desktop()
+    if package_tarball:
+        package_linux_tarball()
 
 
 if __name__ == "__main__":

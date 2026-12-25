@@ -829,6 +829,18 @@ class BackseatController(QObject):
         threading.Thread(target=cleanup, daemon=True, name="BackseatShutdown").start()
 
 def main() -> None:
+    # Smoke test do binário congelado (usado no CI headless Linux/Windows):
+    # imprime a versão e sai SEM inicializar QApplication/áudio/tray. Precisa
+    # ficar antes de qualquer import pesado de UI para rodar sem display.
+    if "--version" in sys.argv[1:]:
+        from core.version import __version__
+
+        # Build ``--windowed`` no Windows pode ter ``sys.stdout`` em ``None``
+        # (sem console): nunca deixar o smoke test estourar ``AttributeError``.
+        if sys.stdout is not None:
+            print(f"BackSeatAI {__version__}")
+        raise SystemExit(0)
+
     from core import win_runtime
 
     # Windows: define a identidade do app (Menu Iniciar / barra de tarefas)
