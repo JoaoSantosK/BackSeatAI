@@ -15,8 +15,47 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.updater import ReleaseInfo
-from core.win_runtime import is_frozen
+from core.updater import ReleaseInfo, can_apply_in_place_update
+
+# Mensagens acionáveis exibidas quando a atualização de 1 clique não é possível,
+# indexadas pelo código de motivo devolvido por core.updater.can_apply_in_place_update.
+_REASON_MESSAGES = {
+    "dev_mode": (
+        "Você está executando o BackSeatAI a partir do código-fonte. O "
+        "auto-update de 1 clique só funciona na versão instalada (pacote). "
+        "Baixe a nova versão pela página da Release."
+    ),
+    "no_write_permission": (
+        "A pasta de instalação não tem permissão de escrita. Reinstale o "
+        "BackSeatAI em uma pasta do seu usuário ou baixe a nova versão pela "
+        "página da Release."
+    ),
+    "unsupported_arch": (
+        "Arquitetura não suportada para atualização automática. Baixe a nova "
+        "versão pela página da Release."
+    ),
+    "unsupported_os": (
+        "Sistema não suportado para atualização automática. Baixe a nova "
+        "versão pela página da Release."
+    ),
+    "invalid_install_dir": (
+        "A instalação atual não foi reconhecida como um pacote válido do "
+        "BackSeatAI. Baixe a nova versão pela página da Release."
+    ),
+    "asset_unavailable": (
+        "Esta release não contém o pacote de atualização para o seu sistema. "
+        "Baixe manualmente pela página da Release."
+    ),
+}
+
+
+def _apply_warning_text(platform_name: str) -> str:
+    if platform_name == "win32":
+        return "O Windows SmartScreen pode pedir uma confirmação na atualização."
+    return (
+        "A atualização é aplicada sem senha de administrador e o BackseatAI "
+        "será reiniciado automaticamente."
+    )
 
 
 _STYLE = (
@@ -60,7 +99,14 @@ class UpdateDialog(QDialog):
         self.release = release
         self.current_version = current_version
         self._installer_path = ""
-        self._can_apply = bool(sys.platform == "win32" and is_frozen())
+        can_apply, reason = can_apply_in_place_update()
+        has_asset = bool(
+            getattr(release, "installer_url", "") and getattr(release, "sha256_url", "")
+        )
+        if can_apply and not has_asset:
+            can_apply, reason = False, "asset_unavailable"
+        self._apply_reason = reason
+        self._can_apply = bool(can_apply)
         self.setWindowTitle("Atualização disponível - BackseatAI")
         self.setMinimumWidth(520)
         self.setStyleSheet(_STYLE)
@@ -104,9 +150,11 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.progress)
 
         if self._can_apply:
-            warning = QLabel(
-                "O Windows SmartScreen pode pedir uma confirmação na atualização."
-            )
+            warning_text = _apply_warning_text(sys.platform)
+        else:
+            warning_text = _REASON_MESSAGES.get(self._apply_reason or "", "")
+        if warning_text:
+            warning = QLabel(warning_text)
             warning.setObjectName("warn")
             warning.setWordWrap(True)
             layout.addWidget(warning)
@@ -158,7 +206,7 @@ class UpdateDialog(QDialog):
         self.btn_skip.setEnabled(False)
         self.btn_later.setEnabled(False)
         self.btn_cancel.setVisible(True)
-        self.set_status("Baixando e validando o instalador...")
+        self.set_status("Baixando e validando a atualização...")
 
     def _on_cancel(self) -> None:
         self.cancel_requested.emit()

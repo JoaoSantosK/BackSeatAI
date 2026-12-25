@@ -5,10 +5,12 @@ módulo, sem depender de Qt nem de internet nos testes. A ponte thread-safe com
 a thread gráfica é a classe :class:`UpdateManager` (``QObject``), que emite
 sinais na thread do Qt.
 
-Consome GitHub Releases públicas de ``JoaoSantosK/BackSeatAI``: baixa somente o
-instalador Windows (``BackSeatAI-Setup.exe``) e o ``SHA256SUMS.txt`` e valida o
-SHA-256 antes de executar qualquer coisa. Dependências: ``stdlib`` +
-``requests`` + ``PySide6`` (nenhuma nova).
+Consome GitHub Releases públicas de ``JoaoSantosK/BackSeatAI``: baixa o asset
+adequado por plataforma (``BackSeatAI-Setup.exe`` no Windows,
+``BackSeatAI-Linux-x86_64.tar.gz`` no Linux) e o ``SHA256SUMS.txt`` e valida o
+SHA-256 antes de executar/aplicar qualquer coisa. A aplicação in-place no Linux
+(zero-sudo, troca atômica com rollback) vive em ``core.updater_linux``.
+Dependências: ``stdlib`` + ``requests`` + ``PySide6`` (nenhuma nova).
 """
 from __future__ import annotations
 
@@ -51,6 +53,13 @@ TRUSTED_HOST_SUFFIX = ".githubusercontent.com"
 INSTALLER_NAME = "BackSeatAI-Setup.exe"
 SUMS_NAME = "SHA256SUMS.txt"
 UPDATE_DIR_NAME = "BackSeatAI-Updater"
+# Asset Linux (mesmo nome contratual de build.py/CI). Importado de
+# ``core.updater_linux`` para manter uma única fonte de verdade, com fallback
+# defensivo caso o módulo não possa ser importado.
+try:  # pragma: no cover - o import direto é o caminho normal
+    from core.updater_linux import LINUX_TARBALL_NAME
+except Exception:  # noqa: BLE001
+    LINUX_TARBALL_NAME = "BackSeatAI-Linux-x86_64.tar.gz"
 
 _REQUEST_TIMEOUT = 10
 _DOWNLOAD_TIMEOUT = (10, 30)
@@ -91,6 +100,10 @@ class ReleaseInfo:
     installer_url: str
     installer_size: int
     sha256_url: str
+    # Nome exato do asset selecionado na release (``BackSeatAI-Setup.exe`` no
+    # Windows, ``BackSeatAI-Linux-x86_64.tar.gz`` no Linux). Campo com default
+    # para manter compatibilidade retroativa com construções existentes.
+    asset_name: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -165,12 +178,24 @@ def parse_sha256_sums(content: str, filename: str = INSTALLER_NAME) -> str:
 # --------------------------------------------------------------------------- #
 # Rede — Fase 1: checagem leve (sem baixar o instalador)
 # --------------------------------------------------------------------------- #
-def fetch_latest_release(timeout: float = _REQUEST_TIMEOUT) -> ReleaseInfo:
+def fetch_latest_release(
+    timeout: float = _REQUEST_TIMEOUT,
+    platform_name: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> ReleaseInfo:
     """Consulta a release mais recente e devolve um :class:`ReleaseInfo`.
 
     Levanta :class:`NoReleaseError` (HTTP 404 / draft / prerelease),
     :class:`RateLimitError` (HTTP 403 com remaining=0 ou HTTP 429) ou
     :class:`UpdateError` para os demais erros de rede/formato.
+
+    ``platform_name``/``machine`` são injetáveis para testes. Quando
+    ``platform_name`` é ``None`` mantém-se o comportamento histórico (Windows),
+    preservando 100% dos fluxos e testes existentes; o runtime passa a
+    plataforma real (``sys.platform``). No Linux seleciona
+    ``BackSeatAI-Linux-x86_64.tar.gz`` e, se o asset não existir (arquitetura
+    não suportada ou release antiga), devolve a versão mais nova com
+    ``installer_url`` vazio para a UI oferecer o link da Release.
     """
     headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
     try:
@@ -214,26 +239,43 @@ def fetch_latest_release(timeout: float = _REQUEST_TIMEOUT) -> ReleaseInfo:
         raise NoReleaseError("Release sem tag de versão.")
     version = tag.lstrip("vV") or tag
 
+    resolved_platform = (platform_name or "win32").lower()
+    is_linux = resolved_platform.startswith("linux")
+
     installer_asset: Optional[dict] = None
     sums_asset: Optional[dict] = None
+    asset_name = ""
     for asset in payload.get("assets") or []:
         if not isinstance(asset, dict):
             continue
         name = str(asset.get("name") or "")
         lowered = name.lower()
-        if lowered == INSTALLER_NAME.lower() or lowered.endswith("-setup.exe"):
-            installer_asset = asset
-        elif lowered == SUMS_NAME.lower():
-            sums_asset = asset
+        if is_linux:
+            if lowered == LINUX_TARBALL_NAME.lower():
+                installer_asset = asset
+                asset_name = name
+            elif lowered == SUMS_NAME.lower():
+                sums_asset = asset
+        else:
+            if lowered == INSTALLER_NAME.lower() or lowered.endswith("-setup.exe"):
+                installer_asset = asset
+                asset_name = name
+            elif lowered == SUMS_NAME.lower():
+                sums_asset = asset
 
-    if installer_asset is None:
+    # Windows: comportamento histórico -- exige o instalador. Linux: tolera a
+    # ausência do tarball (arquitetura não suportada / release antiga) e a UI
+    # oferece o link da Release em vez de tratar como erro.
+    if installer_asset is None and not is_linux:
         raise UpdateError(
             "O instalador BackSeatAI-Setup.exe não foi encontrado na release."
         )
 
-    installer_url = str(installer_asset.get("browser_download_url") or "")
-    if not is_trusted_github_url(installer_url):
-        raise UpdateError("A URL do instalador não é confiável.")
+    installer_url = ""
+    if installer_asset is not None:
+        installer_url = str(installer_asset.get("browser_download_url") or "")
+        if not is_trusted_github_url(installer_url):
+            raise UpdateError("A URL do instalador não é confiável.")
 
     sha256_url = ""
     if sums_asset is not None:
@@ -241,20 +283,25 @@ def fetch_latest_release(timeout: float = _REQUEST_TIMEOUT) -> ReleaseInfo:
         if sha256_url and not is_trusted_github_url(sha256_url):
             raise UpdateError("A URL do SHA256SUMS.txt não é confiável.")
 
-    try:
-        installer_size = int(installer_asset.get("size") or 0)
-    except (TypeError, ValueError):
-        installer_size = 0
+    installer_size = 0
+    if installer_asset is not None:
+        try:
+            installer_size = int(installer_asset.get("size") or 0)
+        except (TypeError, ValueError):
+            installer_size = 0
 
     return ReleaseInfo(
         version=version,
         tag_name=tag,
         notes=str(payload.get("body") or ""),
         html_url=str(payload.get("html_url") or RELEASES_URL),
-        installer_name=str(installer_asset.get("name") or INSTALLER_NAME),
+        installer_name=str(
+            (installer_asset or {}).get("name") or asset_name or INSTALLER_NAME
+        ),
         installer_url=installer_url,
         installer_size=installer_size,
         sha256_url=sha256_url,
+        asset_name=asset_name,
     )
 
 
@@ -276,7 +323,7 @@ def _safe_unlink(path) -> None:
 
 
 def cleanup_old_installers() -> None:
-    """Remove instaladores antigos (``.exe``/``.part``) no startup.
+    """Remove instaladores/pacotes antigos (``.exe``/``.tar.gz``/``.part``).
 
     Ignora silenciosamente erros de permissão/arquivo em uso.
     """
@@ -286,7 +333,7 @@ def cleanup_old_installers() -> None:
         return
     if not directory.is_dir():
         return
-    for pattern in ("*.exe", "*.part"):
+    for pattern in ("*.exe", "*.tar.gz", "*.part"):
         for path in directory.glob(pattern):
             try:
                 path.unlink()
@@ -294,7 +341,7 @@ def cleanup_old_installers() -> None:
                 continue
 
 
-def _fetch_expected_hash(url: str, headers: dict) -> str:
+def _fetch_expected_hash(url: str, headers: dict, filename: str = INSTALLER_NAME) -> str:
     if not is_trusted_github_url(url):
         raise UpdateError("A URL do SHA256SUMS.txt não é confiável.")
     try:
@@ -309,7 +356,7 @@ def _fetch_expected_hash(url: str, headers: dict) -> str:
     if not is_trusted_github_url(final_url):
         raise UpdateError("Download do SHA256SUMS.txt redirecionado a domínio não confiável.")
     try:
-        return parse_sha256_sums(response.text, INSTALLER_NAME)
+        return parse_sha256_sums(response.text, filename)
     except ValueError as exc:
         raise UpdateError(str(exc)) from exc
 
@@ -328,9 +375,15 @@ def download_and_verify_installer(
     """
     headers = {"User-Agent": USER_AGENT}
     directory = update_dir()
-    expected = _fetch_expected_hash(release.sha256_url, headers)
+    asset_name = release.asset_name or release.installer_name or INSTALLER_NAME
+    expected = _fetch_expected_hash(release.sha256_url, headers, asset_name)
 
-    target = directory / f"BackSeatAI-Setup-{release.version}.exe"
+    # Nome local do arquivo: mantém o padrão histórico no Windows e usa um nome
+    # claro para o .tar.gz Linux. O sufixo correto é sempre derivado do asset.
+    if asset_name.lower().endswith(".tar.gz"):
+        target = directory / f"BackSeatAI-Linux-{release.version}.tar.gz"
+    else:
+        target = directory / f"BackSeatAI-Setup-{release.version}.exe"
     part = target.parent / f"{target.name}.part"
     _safe_unlink(part)
 
@@ -447,6 +500,68 @@ def launch_silent_installer(installer_path, log_path=None) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Capacidade de aplicar atualização in-place (multi-OS)
+# --------------------------------------------------------------------------- #
+def can_apply_in_place_update(
+    platform_name: Optional[str] = None,
+    frozen: Optional[bool] = None,
+    machine: Optional[str] = None,
+    install_dir: Optional[Path] = None,
+) -> tuple[bool, Optional[str]]:
+    """Indica se a atualização de 1 clique in-place é possível NESTE ambiente.
+
+    Retorna ``(True, None)`` quando sim, ou ``(False, reason)`` com código
+    estável para a UI:
+
+    - ``"dev_mode"``: rodando do código-fonte (``not sys.frozen``).
+    - ``"unsupported_arch"``: Linux em arquitetura sem asset publicado.
+    - ``"invalid_install_dir"`` / ``"no_write_permission"``: bundle inválido ou
+      pasta sem permissão real de escrita.
+    - ``"unsupported_os"``: SO sem fluxo de aplicação definido.
+
+    Windows congela o comportamento histórico (``(True, None)`` quando frozen).
+    """
+    resolved_platform = (platform_name or sys.platform).lower()
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if not is_frozen:
+        return (False, "dev_mode")
+    if resolved_platform == "win32":
+        return (True, None)
+    if resolved_platform.startswith("linux"):
+        from core import updater_linux  # noqa: PLC0415 - import preguiçoso
+
+        if not updater_linux.is_supported_linux_arch(machine):
+            return (False, "unsupported_arch")
+        target = (
+            Path(install_dir)
+            if install_dir is not None
+            else updater_linux.detect_linux_install_dir()
+        )
+        return updater_linux.validate_linux_install_dir(target)
+    return (False, "unsupported_os")
+
+
+def apply_downloaded_update_asset(asset_path, log_path=None):
+    """Aplica um asset já baixado e verificado, despachando por plataforma.
+
+    - Windows: dispara o Inno Setup silencioso (:func:`launch_silent_installer`).
+    - Linux: extrai e dispara o helper POSIX desacoplado que espera o PID atual
+      encerrar e faz a troca atômica do bundle.
+    - Outros SOs: ``RuntimeError``.
+    """
+    path = Path(asset_path)
+    if sys.platform == "win32":
+        return launch_silent_installer(path, log_path=log_path)
+    if sys.platform.startswith("linux"):
+        from core import updater_linux  # noqa: PLC0415 - import preguiçoso
+
+        return updater_linux.launch_linux_updater_helper(path, log_file=log_path)
+    raise RuntimeError(
+        "A atualização automática de 1 clique não é suportada neste sistema."
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Ponte Qt thread-safe
 # --------------------------------------------------------------------------- #
 class UpdateManager(QObject):
@@ -492,7 +607,7 @@ class UpdateManager(QObject):
             if not manual and not bool(self.config.get("auto_check_updates", True)):
                 return
             try:
-                release = fetch_latest_release()
+                release = fetch_latest_release(platform_name=sys.platform)
             except (NoReleaseError, RateLimitError, UpdateError) as exc:
                 self.check_failed.emit(str(exc), manual)
                 return

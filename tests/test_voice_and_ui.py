@@ -1097,13 +1097,13 @@ class HotkeyConfigTests(unittest.TestCase):
             _schedule_force_exit=lambda: events.append("force_exit"),
         )
         with patch.object(
-            main_module, "launch_silent_installer",
+            main_module, "apply_downloaded_update_asset",
             side_effect=lambda path: events.append("launch"),
         ):
             BackseatController._apply_downloaded_update(
                 controller, "/tmp/BackSeatAI-Setup.exe"
             )
-        # Instalador é disparado ANTES do fallback de encerramento e do quit;
+        # O asset é disparado ANTES do fallback de encerramento e do quit;
         # nunca há taskkill antes do launch (o processo precisa estar vivo).
         self.assertEqual(events, ["launch", "force_exit", "app.quit"])
         self.assertTrue(controller._shutdown_started)
@@ -1124,7 +1124,7 @@ class HotkeyConfigTests(unittest.TestCase):
             _schedule_force_exit=lambda: events.append("force_exit"),
         )
         with patch.object(
-            main_module, "launch_silent_installer",
+            main_module, "apply_downloaded_update_asset",
             side_effect=OSError("boom"),
         ):
             BackseatController._apply_downloaded_update(
