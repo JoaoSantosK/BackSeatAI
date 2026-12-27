@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from core.updater import ReleaseInfo, can_apply_in_place_update
+from core.updater import ReleaseInfo, can_apply_in_place_update, update_logs_dir
 
 # Mensagens acionáveis exibidas quando a atualização de 1 clique não é possível,
 # indexadas pelo código de motivo devolvido por core.updater.can_apply_in_place_update.
@@ -45,6 +45,11 @@ _REASON_MESSAGES = {
     "asset_unavailable": (
         "Esta release não contém o pacote de atualização para o seu sistema. "
         "Baixe manualmente pela página da Release."
+    ),
+    # Trava anti-loop: a tentativa anterior não mudou a versão em execução.
+    "update_failed": (
+        "A última tentativa de atualização não foi concluída. Baixe a nova "
+        "versão pela página da Release e instale manualmente."
     ),
 }
 
@@ -86,6 +91,9 @@ class UpdateDialog(QDialog):
 
     No Windows empacotado oferece download + aplicação silenciosa; no Linux ou
     em modo desenvolvimento apenas exibe os detalhes e abre a página da release.
+    Com ``blocked_message`` (trava anti-loop: a tentativa anterior não mudou a
+    versão) nunca oferece o fluxo de 1 clique — só o diagnóstico e o link da
+    Release, evitando o ciclo baixar → fechar → reabrir → popup.
     """
 
     download_requested = Signal()
@@ -94,17 +102,27 @@ class UpdateDialog(QDialog):
     apply_requested = Signal(str)   # caminho do instalador verificado
     reveal_release = Signal(str)    # URL da página da release
 
-    def __init__(self, release: ReleaseInfo, current_version: str, parent=None) -> None:
+    def __init__(
+        self,
+        release: ReleaseInfo,
+        current_version: str,
+        parent=None,
+        blocked_message: str = "",
+    ) -> None:
         super().__init__(parent)
         self.release = release
         self.current_version = current_version
         self._installer_path = ""
+        self._blocked_message = str(blocked_message or "")
         can_apply, reason = can_apply_in_place_update()
         has_asset = bool(
             getattr(release, "installer_url", "") and getattr(release, "sha256_url", "")
         )
         if can_apply and not has_asset:
             can_apply, reason = False, "asset_unavailable"
+        if self._blocked_message:
+            # Anti-loop: nunca reoferece "Atualizar agora" para a mesma versão.
+            can_apply, reason = False, "update_failed"
         self._apply_reason = reason
         self._can_apply = bool(can_apply)
         self.setWindowTitle("Atualização disponível - BackseatAI")
@@ -149,7 +167,9 @@ class UpdateDialog(QDialog):
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
 
-        if self._can_apply:
+        if self._blocked_message:
+            warning_text = self._blocked_message
+        elif self._can_apply:
             warning_text = _apply_warning_text(sys.platform)
         else:
             warning_text = _REASON_MESSAGES.get(self._apply_reason or "", "")
@@ -188,8 +208,18 @@ class UpdateDialog(QDialog):
         self.btn_skip = QPushButton("Ignorar esta versão")
         self.btn_skip.clicked.connect(self._on_skip)
 
+        # Diagnóstico acionável: só existe no estado bloqueado (anti-loop), onde
+        # o usuário precisa das evidências (installer-update.log / update.log).
+        self.btn_logs = None
+        if self._blocked_message:
+            self.btn_logs = QPushButton("Abrir pasta de logs")
+            self.btn_logs.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_logs.clicked.connect(self._on_open_logs)
+
         buttons.addWidget(self.btn_cancel)
         buttons.addWidget(self.btn_skip)
+        if self.btn_logs is not None:
+            buttons.addWidget(self.btn_logs)
         buttons.addWidget(self.btn_later)
         buttons.addWidget(self.btn_primary)
         layout.addLayout(buttons)
@@ -222,6 +252,19 @@ class UpdateDialog(QDialog):
         try:
             QDesktopServices.openUrl(QUrl(url))
         except Exception:
+            pass
+
+    def _on_open_logs(self) -> None:
+        """Abre a pasta de logs do auto-update (best-effort, nunca levanta)."""
+        try:
+            target = update_logs_dir(platform_name=sys.platform)
+        except Exception:  # noqa: BLE001 - diagnóstico nunca quebra a UI
+            target = None
+        if target is None:
+            return
+        try:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception:  # noqa: BLE001 - sem abridor de arquivos, silencia
             pass
 
     # ------------------------------------------------------------------ #

@@ -332,7 +332,19 @@ class PackagingArtifactsTests(unittest.TestCase):
         self.assertIn("CloseApplications=force", content)
         self.assertIn("PrepareToInstall", content)
         self.assertIn("taskkill.exe", content)
-        self.assertIn("/F /T /IM", content)
+        # /T proibido: o Setup é filho do BackseatAI.exe, então matar a árvore
+        # derruba o próprio processo de instalação (loop de update sem efeito).
+        self.assertIn("/F /IM", content)
+        self.assertNotIn("/F /T", content)
+        # Tempo para o processo pai encerrar limpo antes do kill + folga pós-kill.
+        self.assertIn("Sleep(1200)", content)
+        self.assertIn("Sleep(500)", content)
+        # Pasta anterior da mesma AppId é reaproveitada explicitamente.
+        self.assertIn("UsePreviousAppDir=yes", content)
+        # AppMutex quebraria o auto-update silencioso; restartreplace adiaria a
+        # troca para reboot (fora do fluxo de update em 1 clique).
+        self.assertNotIn("AppMutex", content)
+        self.assertNotIn("restartreplace", content)
         # ignoreversion em TODAS as entradas de [Files] (exe principal + _internal).
         self.assertIn("BackseatAI.exe\"; DestDir: \"{app}\"; Flags: ignoreversion", content)
         self.assertIn("_internal\\*", content)
@@ -375,6 +387,29 @@ class PackagingArtifactsTests(unittest.TestCase):
         # A guarda de versão usa o código pedido (assert de igualdade exata).
         self.assertIn("from core.version import __version__", content)
         self.assertIn("assert __version__ == v", content)
+
+    def test_workflow_smoke_tests_frozen_pe_version_before_installer(self):
+        """O binário ``--windowed`` não tem stdout: a versão é checada no PE.
+
+        Regressão do loop de auto-update: se o PyInstaller empacotar
+        ``core/version.py`` antigo, o update "funciona" mas o app reabre na
+        versão anterior e o popup volta. O step precisa rodar DEPOIS do
+        PyInstaller e ANTES do Inno Setup.
+        """
+        content = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(
+            encoding="utf-8"
+        )
+        pyinstaller_index = content.index("Build with PyInstaller")
+        smoke_index = content.index("Smoke test frozen PE version")
+        installer_index = content.index("Build installer")
+        self.assertLess(pyinstaller_index, smoke_index)
+        self.assertLess(smoke_index, installer_index)
+        # Lê a versão do PE (não de stdout) e compara com a versão resolvida.
+        self.assertIn("VersionInfo.FileVersion", content)
+        self.assertIn("VersionInfo.ProductVersion", content)
+        self.assertIn("dist\\BackseatAI\\BackseatAI.exe", content)
+        self.assertIn("${{ steps.version.outputs.version }}", content)
+        self.assertIn('Write-Error "Versao do binario Windows', content)
 
     def test_fetch_models_script_is_stdlib_only(self):
         content = (ROOT / "scripts" / "fetch_models.py").read_text(encoding="utf-8")

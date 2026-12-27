@@ -435,6 +435,11 @@ class SettingsDialog(QDialog):
         f_upd.addRow(self.btn_check_updates)
         self.lbl_update_status = QLabel("")
         self.lbl_update_status.setWordWrap(True)
+        # Texto selecionável: o diagnóstico anti-loop cita caminhos de log e
+        # mensagens do Inno Setup que o usuário precisa copiar para o suporte.
+        self.lbl_update_status.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         self.lbl_update_status.setStyleSheet("color:#A1A1AA; font-size:11px;")
         f_upd.addRow(self.lbl_update_status)
         v.addWidget(grp_upd)

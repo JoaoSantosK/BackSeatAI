@@ -109,6 +109,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "autostart": False,
     "auto_check_updates": True,
     "skipped_update_version": None,
+    # Anti-loop do auto-update. ``pending_update`` é gravado de forma SÍNCRONA
+    # antes de o app encerrar para o Setup e consumido no boot seguinte: se a
+    # versão em execução não mudou depois de tentar a mesma versão-alvo, o
+    # popup automático é suspenso e a UI mostra erro acionável com o resumo do
+    # log do Inno. Formato (ou ``None``):
+    # {"target": "1.3.2", "from_version": "1.3.1", "ts": 1767...,
+    #  "installer": "C:\\...\\BackSeatAI-Setup-1.3.2.exe",
+    #  "log_path": "C:\\...\\installer-update.log", "notified": False}
+    "pending_update": None,
+    # Nº de tentativas consecutivas de atualização para a mesma versão-alvo
+    # (incrementado ao aplicar; zerado quando a versão atual alcança o alvo).
+    "update_attempts": 0,
     "manual_listen_hotkey": "<ctrl>+<space>",
     "follow_up_enabled": False,
     "follow_up_seconds": 6,

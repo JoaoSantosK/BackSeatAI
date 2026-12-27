@@ -29,7 +29,12 @@ from core.updater import (
     UpdateManager,
     apply_downloaded_update_asset,
     cleanup_old_installers,
+    installer_log_path,
+    log_update_event,
+    next_update_attempts,
+    windows_install_dir,
 )
+from core.version import __version__ as CURRENT_VERSION
 
 
 # Cooldown curto (ms) após o término do TTS antes de reabrir o microfone no
@@ -173,6 +178,10 @@ class BackseatController(QObject):
         self._perf_metrics: dict = {}
         self._shutdown_started = False
         self._update_dialog = None  # referencia forte para o UpdateDialog
+        self._update_release = None  # ReleaseInfo da última oferta (anti-loop)
+        # Último status de atualização (ex.: diagnóstico anti-loop) — reaplicado
+        # no label de Configurações quando o diálogo é aberto depois do evento.
+        self._last_update_status = ""
 
         # --- Auto-update (limpeza de temporarios + motor de atualizacao) ---
         threading.Thread(
@@ -329,6 +338,10 @@ class BackseatController(QObject):
             # Conecta accepted para aplicar as alteracoes apos salvar
             dlg.accepted.connect(self.apply_settings)
             self._settings_dialog = dlg  # referencia forte para nao ser coletado pelo GC
+            # Reaplica o último status de atualização (ex.: diagnóstico anti-loop
+            # gerado antes de o diálogo existir).
+            if self._last_update_status and hasattr(dlg, "set_update_status"):
+                dlg.set_update_status(self._last_update_status)
             dlg.show()
             dlg.raise_()
             dlg.activateWindow()
@@ -725,6 +738,7 @@ class BackseatController(QObject):
         self.updater.update_available.connect(self._on_update_available)
         self.updater.up_to_date.connect(self._on_up_to_date)
         self.updater.check_failed.connect(self._on_check_failed)
+        self.updater.update_blocked.connect(self._on_update_blocked)
 
     def _request_update_check(self, manual: bool = True) -> None:
         self.updater.check_for_updates(manual=manual)
@@ -733,6 +747,7 @@ class BackseatController(QObject):
         print(f"[BackseatAI] {message}", flush=True)
 
     def _on_update_available(self, release, manual: bool) -> None:
+        self._update_release = release
         try:
             self.tray.set_update_available(release.version)
         except Exception:
@@ -760,7 +775,22 @@ class BackseatController(QObject):
             self._set_settings_update_status(message)
             self.notify_tray.emit("BackseatAI", f"Atualizações: {message}")
 
+    def _on_update_blocked(self, release, message: str, manual: bool) -> None:
+        """Trava anti-loop: a tentativa anterior não mudou a versão em execução.
+
+        Nunca reabre o popup automaticamente (isso alimentaria o loop baixar →
+        fechar → reabrir → popup). Sempre registra/loga e mostra o diagnóstico;
+        no check manual abre o diálogo em modo bloqueado (só Release).
+        """
+        self._update_release = release
+        self._log(message)
+        self._set_settings_update_status(message)
+        self.notify_tray.emit("BackseatAI", message)
+        if manual:
+            self._open_update_dialog(release, blocked_message=message)
+
     def _set_settings_update_status(self, text: str) -> None:
+        self._last_update_status = str(text or "")
         dlg = self._settings_dialog
         if dlg is not None and hasattr(dlg, "set_update_status"):
             try:
@@ -768,7 +798,7 @@ class BackseatController(QObject):
             except Exception:
                 pass
 
-    def _open_update_dialog(self, release) -> None:
+    def _open_update_dialog(self, release, blocked_message: str = "") -> None:
         # Se o dialogo ja estiver aberto, apenas o traz para frente.
         if self._update_dialog is not None:
             try:
@@ -779,7 +809,12 @@ class BackseatController(QObject):
             except Exception:
                 self._update_dialog = None
 
-        dlg = UpdateDialog(release, self.updater.current_version, parent=None)
+        dlg = UpdateDialog(
+            release,
+            self.updater.current_version,
+            parent=None,
+            blocked_message=blocked_message,
+        )
         dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
         dlg.download_requested.connect(lambda: self.updater.download(release))
         dlg.cancel_requested.connect(self.updater.cancel_download)
@@ -842,11 +877,28 @@ class BackseatController(QObject):
         except Exception:
             pass
 
+        # Windows: alvo explícito (/DIR) = pasta do executável em execução (paridade
+        # com o helper Linux) e log do Inno no diretório persistente de logs. No
+        # Linux mantém-se exatamente o comportamento anterior (log no tmp).
+        if sys.platform == "win32":
+            install_dir = windows_install_dir()
+            log_path = installer_log_path()
+        else:
+            install_dir = None
+            log_path = None
         try:
-            apply_downloaded_update_asset(asset_path)
+            apply_downloaded_update_asset(
+                asset_path, log_path=log_path, install_dir=install_dir
+            )
         except Exception as exc:
             self._log(f"Falha ao aplicar a atualização: {exc}")
+            log_update_event(f"falha ao disparar o instalador: {exc}")
             return
+
+        # Trava anti-loop: registra a tentativa de forma SÍNCRONA antes de
+        # encerrar. Se o app reabrir na MESMA versão, o boot seguinte não reabre
+        # o popup e mostra o diagnóstico com o resumo do log do Inno.
+        self._record_update_attempt(asset_path, log_path)
 
         # O instalador (Windows) / helper (Linux) já foi disparado de forma
         # desacoplada. NUNCA encerramos o processo ANTES do lançamento (isso
@@ -857,6 +909,35 @@ class BackseatController(QObject):
         # morre de fato, liberando áudio/microfone/Qt/lock.
         self._schedule_force_exit()
         self.app.quit()
+
+    def _record_update_attempt(self, asset_path, log_path=None) -> None:
+        """Grava ``pending_update``/``update_attempts`` ANTES de encerrar.
+
+        Precisa ser síncrono: o fallback ``os._exit`` mata o processo em até 2 s,
+        então uma gravação assíncrona (thread) poderia se perder. A persistência
+        é o insumo da trava anti-loop de ``core.updater.pending_update_block``.
+        """
+        target = str(getattr(self._update_release, "version", "") or "")
+        # Reinicia o contador ao trocar de versão-alvo (falhas antigas nunca
+        # acumulam para a versão nova); cresce só para a MESMA versão-alvo.
+        attempts = next_update_attempts(self.config, target)
+        self.config.set(
+            "pending_update",
+            {
+                "target": target,
+                "from_version": CURRENT_VERSION,
+                "ts": time.time(),
+                "installer": str(asset_path),
+                "log_path": str(log_path) if log_path else "",
+                "notified": False,
+            },
+        )
+        self.config.set("update_attempts", attempts)
+        _save_config_safe(self.config)
+        log_update_event(
+            f"pending_update recorded: from={CURRENT_VERSION} target={target or '?'} "
+            f"attempts={attempts} installer={asset_path} log={log_path or '-'}"
+        )
 
     def _schedule_force_exit(self, delay_seconds: float = 2.0) -> None:
         """Agenda encerramento forçado do processo APÓS lançar o instalador.

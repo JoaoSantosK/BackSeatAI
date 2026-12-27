@@ -98,6 +98,23 @@ jobs:
             throw "Modelos não embarcados no build (esperado dist\BackseatAI\_internal\models)."
           }
 
+      - name: Smoke test frozen PE version
+        shell: pwsh
+        # Valida a versão embutida no BackseatAI.exe SEM depender de stdout (o
+        # build --windowed não tem console). Regressão do loop de auto-update:
+        # se o binário empacotar core/version.py antigo, o update "funciona",
+        # o app reabre na versão anterior e o popup volta (loop infinito).
+        run: |
+          $exe = "dist\BackseatAI\BackseatAI.exe"
+          $expected = "${{ steps.version.outputs.version }}"
+          $fv = (Get-Item $exe).VersionInfo.FileVersion
+          $pv = (Get-Item $exe).VersionInfo.ProductVersion
+          Write-Host "Frozen PE FileVersion=$fv ProductVersion=$pv Expected=$expected"
+          if (($fv -notlike "$expected*") -and ($pv -notlike "$expected*")) {
+            Write-Error "Versao do binario Windows ($fv / $pv) nao corresponde a $expected."
+            exit 1
+          }
+
       - name: Ensure Inno Setup is available
         shell: pwsh
         run: |

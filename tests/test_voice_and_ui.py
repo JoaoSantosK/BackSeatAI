@@ -1083,6 +1083,7 @@ class HotkeyConfigTests(unittest.TestCase):
 
     def test_apply_update_launches_installer_then_force_exit(self):
         events = []
+        forwarded = {}
         controller = SimpleNamespace(
             _shutdown_started=False,
             _log=lambda message: None,
@@ -1095,17 +1096,31 @@ class HotkeyConfigTests(unittest.TestCase):
             sidebar=SimpleNamespace(close=lambda: None),
             app=SimpleNamespace(quit=lambda: events.append("app.quit")),
             _schedule_force_exit=lambda: events.append("force_exit"),
+            _record_update_attempt=lambda *a, **k: events.append("record"),
         )
-        with patch.object(
-            main_module, "apply_downloaded_update_asset",
-            side_effect=lambda path: events.append("launch"),
+
+        def _fake_launch(path, **kwargs):
+            forwarded["path"] = path
+            forwarded.update(kwargs)
+            events.append("launch")
+
+        with patch.object(main_module.sys, "platform", "win32"), patch.object(
+            main_module, "windows_install_dir", return_value="/tmp/bundle"
+        ), patch.object(
+            main_module, "installer_log_path", return_value="/tmp/installer-update.log"
+        ), patch.object(
+            main_module, "apply_downloaded_update_asset", side_effect=_fake_launch
         ):
             BackseatController._apply_downloaded_update(
                 controller, "/tmp/BackSeatAI-Setup.exe"
             )
-        # O asset é disparado ANTES do fallback de encerramento e do quit;
-        # nunca há taskkill antes do launch (o processo precisa estar vivo).
-        self.assertEqual(events, ["launch", "force_exit", "app.quit"])
+        # O asset é disparado ANTES do fallback de encerramento e do quit e a
+        # tentativa é persistida (anti-loop) logo após o launch; nunca há
+        # taskkill antes do launch (o processo precisa estar vivo).
+        self.assertEqual(events, ["launch", "record", "force_exit", "app.quit"])
+        # Windows: /DIR (pasta do executável) e log do Inno são repassados.
+        self.assertEqual(forwarded["install_dir"], "/tmp/bundle")
+        self.assertEqual(forwarded["log_path"], "/tmp/installer-update.log")
         self.assertTrue(controller._shutdown_started)
 
     def test_apply_update_returns_without_quit_when_launch_fails(self):
@@ -1122,15 +1137,21 @@ class HotkeyConfigTests(unittest.TestCase):
             sidebar=SimpleNamespace(close=lambda: None),
             app=SimpleNamespace(quit=lambda: events.append("app.quit")),
             _schedule_force_exit=lambda: events.append("force_exit"),
+            _record_update_attempt=lambda *a, **k: events.append("record"),
         )
-        with patch.object(
+        with patch.object(main_module.sys, "platform", "win32"), patch.object(
+            main_module, "windows_install_dir", return_value="/tmp/bundle"
+        ), patch.object(
+            main_module, "installer_log_path", return_value="/tmp/installer-update.log"
+        ), patch.object(
             main_module, "apply_downloaded_update_asset",
             side_effect=OSError("boom"),
         ):
             BackseatController._apply_downloaded_update(
                 controller, "/tmp/BackSeatAI-Setup.exe"
             )
-        # Em falha do launch não agenda encerramento forçado nem sai do app.
+        # Em falha do launch não persiste tentativa, não agenda encerramento
+        # forçado e não sai do app (nada de popup/loop).
         self.assertEqual(events, [])
 
 
