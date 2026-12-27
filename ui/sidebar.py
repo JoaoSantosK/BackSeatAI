@@ -17,6 +17,7 @@ from core.geometry import (
     Point,
     Rect,
     compute_expanded_rect,
+    compute_popup_position,
     constrain_drip_drag,
     detect_snap_edge_for_cursor,
     make_custom_position,
@@ -39,6 +40,10 @@ from core.theme import (
     relative_luminance,
 )
 from ui.tray import load_assistant_icon
+
+
+# Limite máximo de um QWidget (equivale a ``QWIDGETSIZE_MAX`` do Qt).
+_QWIDGETSIZE_MAX = 16777215
 
 
 # --------------------------------------------------------------------------- #
@@ -621,6 +626,9 @@ class SidebarWindow(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(8)
+        # Zera as margens padrão do estilo (~9 px): sem isto o header infla a
+        # altura mínima para ~50 px e empurra os widgets para fora do centro.
+        header.setContentsMargins(0, 0, 0, 0)
         self._header_layout = header
         self._icon_btn = QPushButton()
         self._icon_btn.setFixedSize(32, 32)
@@ -845,8 +853,21 @@ class SidebarWindow(QWidget):
     def _show_close_popup(self) -> None:
         self._close_popup = ClosePopup(self)
         self._close_popup.confirmed.connect(self.close_confirmed.emit)
-        point = self.mapToGlobal(QPoint(max(0, self.width() - 230), self.height() + 5))
-        self._close_popup.move(point)
+        # Garante que o tamanho já esteja calculado antes de posicionar.
+        self._close_popup.adjustSize()
+        popup_size = (self._close_popup.width(), self._close_popup.height())
+        # Ancora no retângulo GLOBAL da barra e abre sempre para dentro da tela.
+        top_left = self.mapToGlobal(QPoint(0, 0))
+        anchor = Rect(top_left.x(), top_left.y(), self.width(), self.height())
+        position = compute_popup_position(
+            anchor,
+            popup_size,
+            self._available_rect(),
+            orientation=self._orientation,
+            dock_edge=self._dock_edge,
+            gap=8,
+        )
+        self._close_popup.move(position.x, position.y)
         self._close_popup.show()
 
     def set_state(self, state: str) -> None:
@@ -964,48 +985,49 @@ class SidebarWindow(QWidget):
         self._apply_panel_padding()
 
     def _center_header(self, vertical: bool) -> None:
-        """Centraliza os 4 widgets do header no eixo X da coluna (Modo Vertical).
+        """Reseta constraints e alinha os 4 widgets no eixo perpendicular.
 
-        No Modo Vertical Notch o ``flare`` fica no TOPO/BASE (eixo Y), então as
-        margens X ficam 100% simétricas e alinhamos explicitamente ``AlignHCenter``
-        em ``_icon_btn``, ``_visualizer``, ``_mute_btn`` e ``_close_btn``. O bloco
-        do header vira um container de largura fixa ``bar_short`` (50 px) no
-        vertical — assim os centros X coincidem com o centro do ``IslandPanel``
-        mesmo com o Log expandido. No horizontal volta ao default (as
-        ``addStretch`` já centralizam o visualizador).
+        - **Horizontal**: remove qualquer trava de largura herdada do vertical e
+          aplica ``AlignVCenter`` nos 4 widgets (centro Y = centro do corpo).
+          NUNCA deixa ``AlignHCenter`` ativo no horizontal.
+        - **Vertical**: remove travas de altura do horizontal, fixa a largura da
+          coluna em ``bar_short`` (50 px) e aplica ``AlignHCenter`` nos 4 widgets.
         """
-        alignment = Qt.AlignmentFlag.AlignHCenter if vertical else Qt.AlignmentFlag(0)
-        for widget in (self._icon_btn, self._visualizer, self._mute_btn, self._close_btn):
-            self._header_layout.setAlignment(widget, alignment)
         if vertical:
+            self._header_container.setMinimumHeight(0)
+            self._header_container.setMaximumHeight(_QWIDGETSIZE_MAX)
             self._header_container.setFixedWidth(self._bar_short)
+            alignment = Qt.AlignmentFlag.AlignHCenter
         else:
             self._header_container.setMinimumWidth(0)
-            self._header_container.setMaximumWidth(16777215)
+            self._header_container.setMaximumWidth(_QWIDGETSIZE_MAX)
+            self._header_container.setMinimumHeight(0)
+            self._header_container.setMaximumHeight(_QWIDGETSIZE_MAX)
+            alignment = Qt.AlignmentFlag.AlignVCenter
+        for widget in (self._icon_btn, self._visualizer, self._mute_btn, self._close_btn):
+            self._header_layout.setAlignment(widget, alignment)
 
     def _apply_panel_padding(self) -> None:
-        """Padding da casca (nunca corta widgets; simétrico por eixo).
+        """Padding da casca — simétrico por eixo (nunca descentraliza).
 
-        No Modo Vertical (coluna) as "orelhas" do ``flare`` ficam no **topo e na
-        base** da coluna (eixo Y) no Modo Gota ``left``/``right`` — portanto o
-        padding X permanece 100% simétrico (ícones centralizados) e o espaço do
-        ``flare`` é reservado igualmente em cima e embaixo.
+        - **Horizontal** (Ilha ou Notch top/bottom): as "orelhas" do ``flare``
+          ficam nas PONTAS em X (esquerda/direita), já cobertas pela margem
+          simétrica ``left == right`` (>= flare). NÃO somamos flare em Y — isso
+          empurrava os widgets para baixo e os descentralizava.
+        - **Vertical** (Ilha ou Notch left/right): as "orelhas" ficam nas pontas
+          em Y (topo/base); reservamos flare simétrico em Y (``top == bottom``) e
+          o X fica simétrico (0, pois a coluna ocupa toda a largura do painel).
         """
         if self._orientation == "vertical":
-            # A coluna (container) tem a largura exata da barra; o padding X fica
-            # 0 para ela ocupar todo o painel e centrar os ícones.
             left = right = 0
             top = bottom = 6
             if self._dock_edge in ("left", "right"):
                 top += int(self._flare)
                 bottom += int(self._flare)
         else:
-            left = right = 11
+            # margem simétrica em X (>= flare) para as orelhas das pontas.
+            left = right = max(11, int(self._flare))
             top = bottom = 7
-            if self._dock_edge == "top":
-                top += int(self._flare)
-            elif self._dock_edge == "bottom":
-                bottom += int(self._flare)
         self._panel_layout.setContentsMargins(left, top, right, bottom)
 
     def _apply_theme_to_widgets(self) -> None:

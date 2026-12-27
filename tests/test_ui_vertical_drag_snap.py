@@ -18,7 +18,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QRectF
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QBoxLayout
 
@@ -33,6 +33,7 @@ from core.geometry import (
     Point,
     Rect,
     compute_expanded_rect,
+    compute_popup_position,
     constrain_drip_drag,
     detect_snap_edge,
     detect_snap_edge_for_cursor,
@@ -74,6 +75,29 @@ def _make_config(tmp_dir: str, ui_mode: str = "island", position: str = "top_cen
     cfg._config["ui_mode"] = ui_mode
     cfg._config["island_position"] = position
     return cfg
+
+
+def _painted_body_rect(panel, dock_edge):
+    """Retângulo do corpo pintado pelo ``IslandPanel`` (mesma lógica do paintEvent)."""
+    r = QRectF(panel.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+    if dock_edge == "top":
+        r.setTop(0.0)
+    elif dock_edge == "bottom":
+        r.setBottom(float(panel.height()))
+    elif dock_edge == "left":
+        r.setLeft(0.0)
+    elif dock_edge == "right":
+        r.setRight(float(panel.width()))
+    return r
+
+
+def _widget_center_in(panel, widget):
+    """Centro geométrico real (float) do ``widget`` em coords do ``panel``."""
+    tl = widget.mapTo(panel, QPoint(0, 0))
+    return (tl.x() + widget.width() / 2.0, tl.y() + widget.height() / 2.0)
+
+
+_CONTROL_NAMES = ("_icon_btn", "_visualizer", "_mute_btn", "_close_btn")
 
 
 class GeometryOrientationTests(unittest.TestCase):
@@ -756,6 +780,261 @@ class SettingsDialogCustomPositionTests(unittest.TestCase):
             self.assertIn("botão direito", dlg.lbl_drag_hint.text())
         finally:
             dlg.close()
+
+
+
+class PopupPositionGeometryTests(unittest.TestCase):
+    """``compute_popup_position``: abre sempre para dentro e nunca vaza."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 800, 800)
+        self.size = (230, 104)
+
+    def _contained(self, point: Point) -> bool:
+        return (
+            point.x >= self.bounds.left
+            and point.y >= self.bounds.top
+            and point.x + self.size[0] <= self.bounds.right
+            and point.y + self.size[1] <= self.bounds.bottom
+        )
+
+    def test_vertical_right_opens_left(self):
+        anchor = Rect(750, 265, 50, 270)
+        point = compute_popup_position(anchor, self.size, self.bounds, orientation="vertical", dock_edge="right")
+        self.assertEqual(point.x, anchor.left - 8 - self.size[0])
+        self.assertLessEqual(point.x + self.size[0], anchor.left)
+        self.assertTrue(self._contained(point))
+
+    def test_vertical_left_opens_right(self):
+        anchor = Rect(0, 265, 50, 270)
+        point = compute_popup_position(anchor, self.size, self.bounds, orientation="vertical", dock_edge="left")
+        self.assertEqual(point.x, anchor.right + 8)
+        self.assertTrue(self._contained(point))
+
+    def test_horizontal_top_opens_below(self):
+        anchor = Rect(265, 54, 270, 50)
+        point = compute_popup_position(anchor, self.size, self.bounds, orientation="horizontal", dock_edge=None)
+        self.assertEqual(point.y, anchor.bottom + 8)
+        self.assertEqual(point.x, anchor.left)
+        self.assertTrue(self._contained(point))
+
+    def test_horizontal_bottom_opens_above(self):
+        anchor = Rect(265, 736, 270, 50)
+        point = compute_popup_position(anchor, self.size, self.bounds, orientation="horizontal", dock_edge="bottom")
+        self.assertEqual(point.y, anchor.top - 8 - self.size[1])
+        self.assertTrue(self._contained(point))
+
+    def test_containment_invariant_on_every_corner(self):
+        for anchor in (
+            Rect(0, 0, 270, 50), Rect(530, 0, 270, 50),          # topo esq/dir
+            Rect(0, 750, 270, 50), Rect(530, 750, 270, 50),      # base esq/dir
+            Rect(0, 265, 50, 270), Rect(750, 265, 50, 270),      # meio esq/dir
+            Rect(770, 770, 30, 30), Rect(0, 0, 30, 30),          # cantos extremos
+        ):
+            for orientation in ("horizontal", "vertical"):
+                for dock in (None, "top", "bottom", "left", "right"):
+                    point = compute_popup_position(anchor, self.size, self.bounds,
+                                                   orientation=orientation, dock_edge=dock)
+                    self.assertTrue(self._contained(point), f"{anchor} {orientation} {dock} -> {point}")
+
+    def test_oversized_popup_is_clamped_inside(self):
+        tiny = Rect(0, 0, 200, 200)
+        point = compute_popup_position(Rect(100, 100, 50, 50), (500, 500), tiny, gap=8)
+        self.assertEqual((point.x, point.y), (tiny.left, tiny.top))
+
+
+class ControlAlignmentTests(unittest.TestCase):
+    """Alinhamento simétrico dos 4 controles nas 4 combinações (offscreen)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode, position):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        APP.processEvents()
+        return cfg, sidebar
+
+    def _assert_cross_axis_centered(self, sidebar, tol=1.0):
+        panel = sidebar._panel
+        body = _painted_body_rect(panel, sidebar._dock_edge)
+        if sidebar._orientation == "vertical":
+            target = body.x() + body.width() / 2.0
+            for name in _CONTROL_NAMES:
+                cx, _ = _widget_center_in(panel, getattr(sidebar, name))
+                self.assertLessEqual(abs(cx - target), tol, f"{name} cx={cx} target={target}")
+        else:
+            target = body.y() + body.height() / 2.0
+            for name in _CONTROL_NAMES:
+                _, cy = _widget_center_in(panel, getattr(sidebar, name))
+                self.assertLessEqual(abs(cy - target), tol, f"{name} cy={cy} target={target}")
+
+    def _assert_symmetric_margins(self, sidebar, tol=1):
+        panel = sidebar._panel
+        first = sidebar._icon_btn
+        last = sidebar._close_btn
+        if sidebar._orientation == "vertical":
+            start = first.mapTo(panel, QPoint(0, 0)).y()
+            end = panel.height() - (last.mapTo(panel, QPoint(0, 0)).y() + last.height())
+        else:
+            start = first.mapTo(panel, QPoint(0, 0)).x()
+            end = panel.width() - (last.mapTo(panel, QPoint(0, 0)).x() + last.width())
+        self.assertLessEqual(abs(start - end), tol, f"margens {start} vs {end}")
+
+    def test_horizontal_island_centered(self):
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            self._assert_cross_axis_centered(sidebar)
+            self._assert_symmetric_margins(sidebar)
+        finally:
+            sidebar.close()
+
+    def test_horizontal_notch_centered(self):
+        for position in ("top_center", "bottom_left"):
+            _cfg, sidebar = self._sidebar("drip", position)
+            try:
+                self._assert_cross_axis_centered(sidebar)
+                self._assert_symmetric_margins(sidebar)
+            finally:
+                sidebar.close()
+
+    def test_vertical_island_centered(self):
+        for position in ("middle_left", "middle_right"):
+            _cfg, sidebar = self._sidebar("island", position)
+            try:
+                self._assert_cross_axis_centered(sidebar)
+                self._assert_symmetric_margins(sidebar)
+            finally:
+                sidebar.close()
+
+    def test_vertical_notch_centered_to_painted_body(self):
+        for position in ("middle_left", "middle_right"):
+            _cfg, sidebar = self._sidebar("drip", position)
+            try:
+                self._assert_cross_axis_centered(sidebar)
+                self._assert_symmetric_margins(sidebar)
+            finally:
+                sidebar.close()
+
+    def test_alignment_survives_orientation_and_mode_cycles(self):
+        cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            for position in ("middle_left", "top_center", "middle_right", "top_center"):
+                cfg.set("island_position", position)
+                sidebar.apply_settings()
+                APP.processEvents()
+                self._assert_cross_axis_centered(sidebar)
+                self._assert_symmetric_margins(sidebar)
+            for ui_mode in ("drip", "island", "drip", "island"):
+                cfg.set("ui_mode", ui_mode)
+                sidebar.apply_settings()
+                APP.processEvents()
+                self._assert_cross_axis_centered(sidebar)
+                self._assert_symmetric_margins(sidebar)
+        finally:
+            sidebar.close()
+
+    def test_alignment_survives_expand_and_collapse(self):
+        _cfg, sidebar = self._sidebar("island", "middle_left")
+        try:
+            sidebar.expand()
+            sidebar._anim.stop()
+            sidebar.setGeometry(sidebar._target_rect(True))
+            APP.processEvents()
+            panel = sidebar._panel
+            container = sidebar._header_container
+            column_center = container.mapTo(panel, QPoint(0, 0)).x() + container.width() / 2.0
+            for name in _CONTROL_NAMES:
+                cx, _ = _widget_center_in(panel, getattr(sidebar, name))
+                self.assertLessEqual(abs(cx - column_center), 1.0, name)
+            sidebar.collapse()
+            sidebar._anim.stop()
+            sidebar.setGeometry(sidebar._target_rect(False))
+            APP.processEvents()
+            self._assert_cross_axis_centered(sidebar)
+            self._assert_symmetric_margins(sidebar)
+        finally:
+            sidebar.close()
+
+
+
+class ClosePopupBoundsTests(unittest.TestCase):
+    """O ``ClosePopup`` abre sempre 100% dentro do ``availableGeometry``."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode, position):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        APP.processEvents()
+        return sidebar
+
+    def _open(self, sidebar):
+        sidebar._show_close_popup()
+        APP.processEvents()
+        return sidebar._close_popup.geometry()
+
+    def test_popup_inside_screen_for_all_positions(self):
+        available = QGuiApplication.primaryScreen().availableGeometry()
+        positions = ("top_left", "top_center", "top_right", "middle_left",
+                     "middle_right", "bottom_left", "bottom_right")
+        for ui_mode in ("island", "drip"):
+            for position in positions:
+                sidebar = self._sidebar(ui_mode, position)
+                try:
+                    rect = self._open(sidebar)
+                    self.assertTrue(available.contains(rect), f"{ui_mode}/{position}: {rect} fora de {available}")
+                finally:
+                    sidebar.close()
+
+    def test_popup_opens_left_of_right_side_bar(self):
+        available = QGuiApplication.primaryScreen().availableGeometry()
+        for ui_mode in ("island", "drip"):
+            sidebar = self._sidebar(ui_mode, "middle_right")
+            try:
+                rect = self._open(sidebar)
+                bar = sidebar.geometry()
+                self.assertTrue(available.contains(rect))
+                self.assertLessEqual(rect.right(), bar.left(), f"{ui_mode}: popup {rect} nao abriu a esquerda de {bar}")
+            finally:
+                sidebar.close()
+
+    def test_popup_opens_right_of_left_side_bar(self):
+        available = QGuiApplication.primaryScreen().availableGeometry()
+        for ui_mode in ("island", "drip"):
+            sidebar = self._sidebar(ui_mode, "middle_left")
+            try:
+                rect = self._open(sidebar)
+                bar = sidebar.geometry()
+                self.assertTrue(available.contains(rect))
+                self.assertGreaterEqual(rect.left(), bar.right(), f"{ui_mode}: popup {rect} nao abriu a direita de {bar}")
+            finally:
+                sidebar.close()
+
+    def test_popup_above_bar_for_bottom_positions(self):
+        available = QGuiApplication.primaryScreen().availableGeometry()
+        for ui_mode in ("island", "drip"):
+            for position in ("bottom_left", "bottom_right"):
+                sidebar = self._sidebar(ui_mode, position)
+                try:
+                    rect = self._open(sidebar)
+                    bar = sidebar.geometry()
+                    self.assertTrue(available.contains(rect))
+                    self.assertLessEqual(rect.bottom(), bar.top(), f"{ui_mode}/{position}")
+                finally:
+                    sidebar.close()
+
 
 
 class VersionLiteralTests(unittest.TestCase):

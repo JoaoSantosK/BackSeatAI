@@ -448,6 +448,66 @@ def compute_expanded_rect(
 
 
 # --------------------------------------------------------------------------- #
+# Posição do popup (ClosePopup) — sempre dentro da tela
+# --------------------------------------------------------------------------- #
+def compute_popup_position(
+    anchor_rect: Rect,
+    popup_size: Tuple[int, int],
+    bounds: Rect,
+    *,
+    orientation: str = "horizontal",
+    dock_edge: Optional[str] = None,
+    gap: int = 8,
+) -> Point:
+    """Posição (topo-esquerdo) do popup de forma que ele **nunca saia da tela**.
+
+    ``anchor_rect`` é o retângulo global da barra (ou do botão). Regras:
+
+    - **Barra à direita** (``dock_edge == "right"`` ou o popup estouraria a
+      direita): abre à **esquerda** da barra (``x = anchor.left - pw - gap``).
+    - **Barra à esquerda**: abre à **direita** da barra (``x = anchor.right + gap``).
+    - **Vertical**: popup ao lado, alinhado ao topo da barra.
+    - **Horizontal**: popup **abaixo** (``y = anchor.bottom + gap``) ou **acima**
+      (``y = anchor.top - ph - gap``) quando a barra está na base/sem espaço.
+
+    Invariante final: o retângulo ``[x, x+pw] x [y, y+ph]`` fica **100% contido**
+    em ``bounds`` (clamp em X e Y), cobrindo top_right/middle_right/bottom_right,
+    top_left/middle_left/bottom_left e qualquer canto arrastado.
+    """
+    pw = max(0, int(popup_size[0]))
+    ph = max(0, int(popup_size[1]))
+    margin = max(0, int(gap))
+    vertical = orientation == "vertical"
+
+    # Lado horizontal: à esquerda quando encosta/está perto da direita ou estoura.
+    opens_left = dock_edge == "right" or (anchor_rect.right + margin + pw > bounds.right)
+    if opens_left and (anchor_rect.left - margin - pw) < bounds.left:
+        opens_left = False
+
+    # Lado vertical: acima quando encosta/está perto da base ou estoura embaixo.
+    opens_up = dock_edge == "bottom" or (anchor_rect.bottom + margin + ph > bounds.bottom)
+    if opens_up and (anchor_rect.top - margin - ph) < bounds.top:
+        opens_up = False
+
+    if vertical:
+        x = anchor_rect.left - margin - pw if opens_left else anchor_rect.right + margin
+        y = anchor_rect.top
+    else:
+        y = anchor_rect.top - margin - ph if opens_up else anchor_rect.bottom + margin
+        # Alinhado à borda esquerda da barra (botão X); recua/avança se estourar.
+        x = anchor_rect.left
+        if x + pw > bounds.right:
+            x = bounds.right - pw - margin
+        if x < bounds.left:
+            x = bounds.left + margin
+
+    # Garantia absoluta: 100% contido em bounds.
+    x = _clamp(int(x), bounds.left, bounds.right - pw)
+    y = _clamp(int(y), bounds.top, bounds.bottom - ph)
+    return Point(x, y)
+
+
+# --------------------------------------------------------------------------- #
 # Helpers de persistência (validados) para `island_custom_position`
 # --------------------------------------------------------------------------- #
 def make_custom_position(x: int, y: int, orientation: str, dock_edge: Optional[str]) -> dict:
