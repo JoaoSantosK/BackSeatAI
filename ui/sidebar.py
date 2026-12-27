@@ -3,10 +3,25 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QPropertyAnimation, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTransform
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-    QTextEdit, QVBoxLayout, QWidget,
+    QAbstractButton, QApplication, QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QPushButton, QTextEdit, QVBoxLayout, QWidget,
+)
+
+from core.geometry import (
+    DEFAULT_BAR_LONG,
+    DEFAULT_BAR_SHORT,
+    Point,
+    Rect,
+    compute_expanded_rect,
+    constrain_drip_drag,
+    detect_snap_edge,
+    make_custom_position,
+    orientation_for_edge,
+    orientation_for_position,
+    recenter_on_cursor,
+    validate_custom_position,
 )
 
 from core.theme import (
@@ -154,7 +169,12 @@ def build_panel_border_path(rect, dock_edge: Optional[str] = None, radius: float
 
 
 class AudioVisualizerWidget(QWidget):
-    """Visualizador monocromático de onze barras simétricas (tematizável)."""
+    """Visualizador monocromático de onze barras simétricas (tematizável).
+
+    Suporta duas orientações com o mesmo efeito "sanfona":
+      - ``"horizontal"``: 104x30, 11 barras verticais ao longo do eixo X.
+      - ``"vertical"``: 30x104, 11 barras horizontais empilhadas ao longo do Y.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -165,11 +185,19 @@ class AudioVisualizerWidget(QWidget):
         self._heights = [6.0] * 11
         self._phase = 0
         self._pulse = 0
+        self._orientation = "horizontal"
         self._palette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self._timer = QTimer(self)
         self._timer.setInterval(35)
         self._timer.timeout.connect(self._animate)
         self.setFixedSize(104, 30)
+
+    def set_orientation(self, orientation: str) -> None:
+        """Alterna entre as orientações horizontal (104x30) e vertical (30x104)."""
+        orientation = orientation if orientation in ("horizontal", "vertical") else "horizontal"
+        self._orientation = orientation
+        self.setFixedSize(30, 104) if orientation == "vertical" else self.setFixedSize(104, 30)
+        self.update()
 
     def apply_theme(self, palette: ThemePalette) -> None:
         """Aplica a paleta atual (barras seguem o acento visível sobre o fundo)."""
@@ -223,28 +251,36 @@ class AudioVisualizerWidget(QWidget):
     def paintEvent(self, event) -> None:  # noqa: ARG002
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width, spacing = 4, 5
-        total = 11 * width + 10 * spacing
-        start = (self.width() - total) / 2
-        cy = self.height() / 2
         painter.setPen(Qt.PenStyle.NoPen)
+        self._paint_bars(painter, vertical=self._orientation == "vertical")
+
+    def _paint_bars(self, painter: QPainter, vertical: bool) -> None:
+        """Pinta as 11 barras na orientação pedida (mesma lógica/cores)."""
+        thickness, spacing = 4, 5
+        total = 11 * thickness + 10 * spacing
+        limit = (self.width() if vertical else self.height()) - 2.0
+        start = ((self.height() if vertical else self.width()) - total) / 2
+        cross = (self.width() if vertical else self.height()) / 2
         active_color = self._bar_color("listening")
-        for index, height in enumerate(self._heights):
-            height = max(3.0, min(self.height() - 2.0, height))
-            x = start + index * (width + spacing)
-            rect = QRect(int(x), int(cy - height / 2), width, int(height))
+        for index, length in enumerate(self._heights):
+            length = max(3.0, min(limit, length))
+            offset = start + index * (thickness + spacing)
+            if vertical:
+                rect = QRect(int(cross - length / 2), int(offset), int(length), thickness)
+            else:
+                rect = QRect(int(offset), int(cross - length / 2), thickness, int(length))
             if self._state in {"listening", "speaking"}:
-                for halo_width, alpha in ((width + 4, 45), (width + 2, 110)):
+                for grow, alpha in ((thickness + 4, 45), (thickness + 2, 110)):
                     halo_color = QColor(active_color)
                     halo_color.setAlpha(alpha)
                     painter.setBrush(halo_color)
-                    halo = QRect(
-                        int(x - (halo_width - width) / 2),
-                        int(cy - height / 2),
-                        halo_width,
-                        int(height),
-                    )
-                    painter.drawRoundedRect(halo, halo_width / 2, halo_width / 2)
+                    if vertical:
+                        halo = QRect(int(cross - length / 2), int(offset - (grow - thickness) / 2),
+                                     int(length), grow)
+                    else:
+                        halo = QRect(int(offset - (grow - thickness) / 2), int(cross - length / 2),
+                                     grow, int(length))
+                    painter.drawRoundedRect(halo, grow / 2, grow / 2)
                 color = QColor(active_color)
             elif self._state == "processing":
                 wave = max(0.0, 1.0 - abs(index - self._phase) / 3.0)
@@ -252,7 +288,7 @@ class AudioVisualizerWidget(QWidget):
             else:
                 color = self._bar_color(self._state)
             painter.setBrush(color)
-            painter.drawRoundedRect(rect, width / 2, width / 2)
+            painter.drawRoundedRect(rect, thickness / 2, thickness / 2)
 
 
 class NeonSendButton(QPushButton):
@@ -462,6 +498,21 @@ class IslandPanel(QFrame):
             painter.setPen(QPen(rest, 1))
         painter.drawPath(border_path)
 
+    # A casca não trata cliques: ignora tudo para que os eventos propaguem ao
+    # ``SidebarWindow``, que centraliza o arraste com botão direito e o clique
+    # rápido de reset (os botões/inputs filhos continuam consumindo os seus).
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        event.ignore()
+
 
 
 class ClosePopup(QWidget):
@@ -515,8 +566,12 @@ class SidebarWindow(QWidget):
         super().__init__()
         self.config = config_manager
         self.os = os_adapter
-        self._collapsed_width, self._collapsed_height = 270, 50
+        # Dimensões colapsadas: horizontal (270x50) <-> vertical (50x270).
+        self._bar_long = DEFAULT_BAR_LONG
+        self._bar_short = DEFAULT_BAR_SHORT
+        self._collapsed_width, self._collapsed_height = self._bar_long, self._bar_short
         self._expanded_height = 330
+        self._expanded_width = 300
         self._expanded = False
         self._anim: Optional[QPropertyAnimation] = None
         self._stealth_active = bool(self.config.get("stealth_mode", False))
@@ -527,9 +582,18 @@ class SidebarWindow(QWidget):
         # Estado de estilo precisa existir antes de posicionar a janela.
         self._ui_mode = DEFAULT_UI_MODE
         self._dock_edge: Optional[str] = None
+        self._orientation = "horizontal"
+        self._snap_edge: Optional[str] = None
+        self._custom_position: Optional[dict] = None
+        # Estado do arraste com botão direito (clique rápido = reset).
+        self._drag_pending = False
+        self._dragging = False
+        self._drag_press_global = QPoint()
+        self._drag_offset = QPoint()
         self._palette: ThemePalette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self._reload_style()
         self._build_ui()
+        self._apply_layout()
         self._apply_position()
         self.apply_settings()
 
@@ -539,6 +603,10 @@ class SidebarWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
+        # A geometria da janela é sempre definida explicitamente; sem constraint o
+        # layout não "trava" um tamanho mínimo obsoleto ao trocar de orientação.
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        self._root_layout = root
         self._panel = IslandPanel()
         root.addWidget(self._panel)
         layout = QVBoxLayout(self._panel)
@@ -548,6 +616,7 @@ class SidebarWindow(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(8)
+        self._header_layout = header
         self._icon_btn = QPushButton()
         self._icon_btn.setFixedSize(32, 32)
         self._icon_btn.setIconSize(QSize(22, 22))
@@ -632,6 +701,23 @@ class SidebarWindow(QWidget):
         if screen is None:
             return QRect(14, 54, width, height)
         available, full = screen.availableGeometry(), screen.geometry()
+        # Posição livre persistida por arraste: ancora em (x, y), colando na borda
+        # de snap quando houver e sempre dentro da área disponível.
+        if self._custom_position is not None:
+            x = int(self._custom_position["x"])
+            y = int(self._custom_position["y"])
+            edge = self._custom_position.get("dock_edge") or self._dock_edge
+            if edge == "top":
+                y = available.top()
+            elif edge == "bottom":
+                y = available.bottom() - height + 1
+            elif edge == "left":
+                x = available.left()
+            elif edge == "right":
+                x = available.right() - width + 1
+            x = max(available.left(), min(x, available.right() + 1 - width))
+            y = max(available.top(), min(y, available.bottom() + 1 - height))
+            return QRect(x, y, width, height)
         pos = self._resolved_position()
         edge = max(0, int(self.config.get("island_edge_margin", 14)))
 
@@ -651,7 +737,9 @@ class SidebarWindow(QWidget):
             if pos.startswith("top_"):
                 y = top
             elif pos.startswith("middle_"):
-                y = available.top() + (available.height() - self._collapsed_height) // 2
+                # Centraliza pelo eixo maior: usa a altura real no modo coluna.
+                basis = height if self._orientation == "vertical" else self._collapsed_height
+                y = available.top() + (available.height() - basis) // 2
             else:
                 y = bottom - height
             if height > self._collapsed_height and pos.startswith("bottom_"):
@@ -681,12 +769,45 @@ class SidebarWindow(QWidget):
         y = max(available.top(), min(y, available.bottom() + 1 - height))
         return QRect(x, y, width, height)
 
+    def _collapsed_size_for(self, orientation: str) -> tuple[int, int]:
+        """Dimensões colapsadas ``(width, height)`` para a orientação dada."""
+        if orientation == "vertical":
+            return self._bar_short, self._bar_long
+        return self._bar_long, self._bar_short
+
+    def _collapsed_size(self) -> tuple[int, int]:
+        return self._collapsed_size_for(self._orientation)
+
+    def _available_rect(self) -> Rect:
+        """Área disponível (work area) da tela atual, como ``geometry.Rect``."""
+        app = QGuiApplication.instance()
+        screen = (app.screenAt(self.geometry().center()) if app else None) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return Rect(0, 0, 1920, 1080)
+        avail = screen.availableGeometry()
+        return Rect(avail.x(), avail.y(), avail.width(), avail.height())
+
+    def _target_rect(self, expanded: bool) -> QRect:
+        """Geometria alvo (recolhida ou expandida) respeitando a orientação."""
+        width, height = self._collapsed_size()
+        if not expanded:
+            return self._anchor_rect(width, height)
+        collapsed = self._anchor_rect(width, height)
+        if self._orientation == "vertical":
+            geo = Rect(collapsed.x(), collapsed.y(), collapsed.width(), collapsed.height())
+            expanded_geo = compute_expanded_rect(
+                geo, self._available_rect(), "vertical", self._dock_edge,
+                self._expanded_width, collapsed.height(),
+            )
+            return QRect(expanded_geo.x, expanded_geo.y, expanded_geo.width, expanded_geo.height)
+        return self._anchor_rect(width, self._expanded_height)
+
     def _apply_position(self) -> None:
-        self.setGeometry(self._anchor_rect(self._collapsed_width, self._collapsed_height))
+        width, height = self._collapsed_size()
+        self.setGeometry(self._anchor_rect(width, height))
 
     def _animate_geometry(self, expanded: bool) -> None:
-        target_height = self._expanded_height if expanded else self._collapsed_height
-        target = self._anchor_rect(self._collapsed_width, target_height)
+        target = self._target_rect(expanded)
         if self._anim is not None:
             self._anim.stop()
         self._anim = QPropertyAnimation(self, b"geometry", self)
@@ -788,7 +909,7 @@ class SidebarWindow(QWidget):
         self.expand()
 
     def _reload_style(self) -> None:
-        """Recarrega modo (Ilha/Gota), cores e recalcula paleta + borda encostada."""
+        """Recarrega modo (Ilha/Gota), cores, orientação e posição custom."""
         ui_mode = self.config.get("ui_mode", DEFAULT_UI_MODE)
         if ui_mode not in VALID_UI_MODES:
             ui_mode = DEFAULT_UI_MODE
@@ -798,12 +919,46 @@ class SidebarWindow(QWidget):
             self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR),
             ui_mode,
         )
-        self._dock_edge = dock_edge_for_position(self._resolved_position(), ui_mode)
+        # Posição livre (arraste) tem prioridade sobre o preset quando válida.
+        self._custom_position = validate_custom_position(self.config.get("island_custom_position"))
+        if self._custom_position is not None:
+            self._orientation = self._custom_position["orientation"]
+            self._snap_edge = self._custom_position.get("dock_edge")
+            # No Modo Ilha não há borda encostada (casca sempre arredondada).
+            self._dock_edge = self._snap_edge if ui_mode == "drip" else None
+        else:
+            pos = self._resolved_position()
+            self._orientation = orientation_for_position(pos)
+            self._dock_edge = dock_edge_for_position(pos, ui_mode)
+            self._snap_edge = self._dock_edge
+
+    def _apply_layout(self) -> None:
+        """Alterna o layout entre linha (horizontal) e coluna (vertical).
+
+        Reaproveita os MESMOS widgets/botões (sem recriar sinais nem estado):
+        apenas troca a direção do ``QBoxLayout`` do header e do container, e a
+        orientação do ``AudioVisualizerWidget``.
+        """
+        vertical = self._orientation == "vertical"
+        dock_right = vertical and self._dock_edge == "right"
+        side_direction = QBoxLayout.Direction.RightToLeft if dock_right else QBoxLayout.Direction.LeftToRight
+        self._header_layout.setDirection(
+            QBoxLayout.Direction.TopToBottom if vertical else QBoxLayout.Direction.LeftToRight
+        )
+        # Barra + log: empilhados (horizontal) ou lado a lado (vertical).
+        self._panel_layout.setDirection(QBoxLayout.Direction.TopToBottom if not vertical else side_direction)
+        self._root_layout.setDirection(QBoxLayout.Direction.TopToBottom if not vertical else side_direction)
+        self._visualizer.set_orientation(self._orientation)
+        self._apply_panel_padding()
 
     def _apply_panel_padding(self) -> None:
         """Reserva padding extra onde há orelhas/cantos da Gota (nunca corta widgets)."""
-        left = right = 11
-        top = bottom = 7
+        if self._orientation == "vertical":
+            left = right = 4
+            top = bottom = 8
+        else:
+            left = right = 11
+            top = bottom = 7
         if self._dock_edge == "top":
             top += int(self._flare)
         elif self._dock_edge == "bottom":
@@ -842,6 +997,11 @@ class SidebarWindow(QWidget):
     def _update_visuals(self) -> None:
         p = self._palette
         active = getattr(self._visualizer, "_state", "idle") in {"listening", "speaking"}
+        # Ícone menor na coluna vertical (50px de largura) para não ser cortado.
+        icon_size = 28 if self._orientation == "vertical" else 32
+        if self._icon_btn.width() != icon_size:
+            self._icon_btn.setFixedSize(icon_size, icon_size)
+            self._icon_btn.setIconSize(QSize(icon_size - 6, icon_size - 6))
         icon = load_assistant_icon(self.config.get("custom_icon_path", ""), p.foreground)
         self._icon_btn.setIcon(icon)
         accent = p.accent_on_primary
@@ -849,9 +1009,9 @@ class SidebarWindow(QWidget):
         icon_bg = mix_colors(p.primary, "#000000", 0.12) if relative_luminance(p.primary) > 0.5 else p.surface_elevated
         border_width = 2 if active else 1
         self._icon_btn.setStyleSheet(
-            "QPushButton { background:%s; border:%dpx solid %s; border-radius:16px; } "
+            "QPushButton { background:%s; border:%dpx solid %s; border-radius:%dpx; } "
             "QPushButton:hover { background:%s; border-color:%s; }"
-            % (icon_bg, border_width, accent, mix_colors(icon_bg, accent, 0.25), accent)
+            % (icon_bg, border_width, accent, icon_size // 2, mix_colors(icon_bg, accent, 0.25), accent)
         )
         name = self.config.get("assistant_name", "BackseatAI")
         self.setWindowTitle(name)
@@ -865,7 +1025,7 @@ class SidebarWindow(QWidget):
         self._reload_style()
         self._panel.set_dock_edge(self._dock_edge)
         self._panel.apply_theme(self._palette)
-        self._apply_panel_padding()
+        self._apply_layout()
         self._apply_theme_to_widgets()
         self._apply_position()
         flags = self.windowFlags()
@@ -879,3 +1039,161 @@ class SidebarWindow(QWidget):
         for widget in (self._panel, self._visualizer, self._mute_btn, self._close_btn, self._icon_btn):
             widget.update()
         self.show()
+
+    # ------------------------------------------------------------------ #
+    # Hit-test e arraste com botão direito (clique rápido = reset)
+    # ------------------------------------------------------------------ #
+    def is_neutral_drag_target(self, pos) -> bool:
+        """Indica se ``pos`` (coords locais) é área neutra para arrastar.
+
+        Percorre ``childAt(pos)`` e sua cadeia de pais: **rejeita** qualquer
+        ``QAbstractButton`` (ícone, mute, fechar, enviar), ``QLineEdit`` (campo de
+        comando) e ``QTextEdit`` (Log — preserva o menu copiar/colar). **Aceita**
+        fundo do ``IslandPanel``, header vazio, espaçamento e o visualizador.
+        """
+        if hasattr(pos, "toPoint"):
+            pos = pos.toPoint()
+        widget = self.childAt(pos)
+        while widget is not None and widget is not self:
+            if isinstance(widget, (QAbstractButton, QLineEdit, QTextEdit)):
+                return False
+            widget = widget.parentWidget()
+        return True
+
+    def _drag_threshold(self) -> int:
+        """Distância mínima (px) para distinguir clique rápido de arraste longo."""
+        try:
+            return max(6, int(QApplication.startDragDistance()))
+        except Exception:
+            return 6
+
+    def _right_press(self, global_pos: QPoint, local_pos: QPoint) -> bool:
+        """Inicia (talvez) um arraste. Retorna ``False`` se o alvo não é neutro."""
+        if not self.is_neutral_drag_target(local_pos):
+            return False
+        self._drag_pending = True
+        self._dragging = False
+        self._drag_press_global = QPoint(global_pos)
+        self._drag_offset = QPoint(local_pos)
+        return True
+
+    def _right_move(self, global_pos: QPoint) -> bool:
+        """Atualiza o movimento; promove clique->arraste ao passar do limiar."""
+        if not self._drag_pending:
+            return False
+        dx = global_pos.x() - self._drag_press_global.x()
+        dy = global_pos.y() - self._drag_press_global.y()
+        if not self._dragging and max(abs(dx), abs(dy)) >= self._drag_threshold():
+            self._dragging = True
+            # Colapsa o Log ao começar a arrastar (ergonomia).
+            if self._expanded:
+                self.collapse()
+        if self._dragging:
+            self._perform_drag(global_pos)
+        return True
+
+    def _right_release(self) -> bool:
+        """Finaliza: arraste longo persiste; clique rápido volta ao preset."""
+        if not self._drag_pending:
+            return False
+        self._drag_pending = False
+        if self._dragging:
+            self._dragging = False
+            self._persist_custom_position()
+        else:
+            self._reset_to_preset()
+        return True
+
+
+    def _perform_drag(self, global_pos: QPoint) -> None:
+        """Move/reorienta a barra durante o arraste com botão direito."""
+        bounds = self._available_rect()
+        cursor = Point(global_pos.x(), global_pos.y())
+        offset = Point(self._drag_offset.x(), self._drag_offset.y())
+        if self._ui_mode == "drip":
+            # Modo Gota: sempre colada à borda, desliza e troca de borda no canto.
+            edge = self._dock_edge or self._snap_edge or "top"
+            top_left, new_edge, orientation = constrain_drip_drag(
+                cursor, offset, bounds, edge, self._bar_long, self._bar_short
+            )
+            changed = orientation != self._orientation or new_edge != self._dock_edge
+            self._orientation = orientation
+            self._snap_edge = new_edge
+            self._dock_edge = new_edge
+            if changed:
+                self._panel.set_dock_edge(self._dock_edge)
+                self._apply_layout()
+            width, height = self._collapsed_size()
+            self.setGeometry(QRect(top_left.x, top_left.y, width, height))
+            return
+        # Modo Ilha: arraste livre com snap nas 4 bordas + histerese.
+        width, height = self._collapsed_size()
+        x = max(bounds.left, min(global_pos.x() - self._drag_offset.x(), bounds.right - width))
+        y = max(bounds.top, min(global_pos.y() - self._drag_offset.y(), bounds.bottom - height))
+        new_edge, orientation = detect_snap_edge(
+            Rect(x, y, width, height), bounds, self._orientation, self._snap_edge
+        )
+        if orientation != self._orientation:
+            new_w, new_h = self._collapsed_size_for(orientation)
+            top_left = recenter_on_cursor(cursor, new_w, new_h, bounds, new_edge)
+            self._orientation = orientation
+            self._snap_edge = new_edge
+            self._apply_layout()
+            self.setGeometry(QRect(top_left.x, top_left.y, new_w, new_h))
+        else:
+            self._snap_edge = new_edge
+            self.setGeometry(QRect(x, y, width, height))
+
+    def _persist_custom_position(self) -> None:
+        """Grava ``island_custom_position`` (x, y, orientação, borda)."""
+        edge = self._dock_edge if self._ui_mode == "drip" else self._snap_edge
+        geo = self.geometry()
+        payload = make_custom_position(geo.x(), geo.y(), self._orientation, edge)
+        self._custom_position = payload
+        self.config.set("island_custom_position", payload)
+        try:
+            self.config.save()
+        except Exception as exc:  # nunca derruba a UI por falha de I/O
+            print(f"[BackseatAI] Falha ao salvar posição custom da barra: {exc}", flush=True)
+
+    def _reset_to_preset(self) -> None:
+        """Clique rápido: volta à posição preset (limpa a posição custom)."""
+        self._custom_position = None
+        self.config.set("island_custom_position", None)
+        try:
+            self.config.save()
+        except Exception as exc:  # nunca derruba a UI por falha de I/O
+            print(f"[BackseatAI] Falha ao limpar posição custom da barra: {exc}", flush=True)
+        self._reload_style()
+        self._panel.set_dock_edge(self._dock_edge)
+        self._apply_layout()
+        self._apply_position()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            if self._right_press(event.globalPosition().toPoint(), event.position().toPoint()):
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_pending and (event.buttons() & Qt.MouseButton.RightButton):
+            if self._right_move(event.globalPosition().toPoint()):
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton and self._drag_pending:
+            self._right_release()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        # Sem menu fantasma do sistema na área neutra; dentro do Log o QTextEdit
+        # trata o próprio menu de copiar/colar (nunca chega aqui).
+        if self.is_neutral_drag_target(event.pos()):
+            event.accept()
+            return
+        super().contextMenuEvent(event)

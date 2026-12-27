@@ -1,0 +1,573 @@
+"""Testes da v1.3.0 PR#2: modo coluna vertical, snap nas 4 bordas com histerese,
+arraste com botão direito (clique rápido = reset) e abertura do Log na vertical.
+
+Cobrem 100% offline (``QT_QPA_PLATFORM=offscreen``):
+  - a matemática pura de ``core/geometry.py`` (orientação, snap com histerese,
+    recenter, Modo Gota e abertura do Painel de Log);
+  - a retrocompatibilidade/persistência de ``island_custom_position``;
+  - ``SidebarWindow``/``AudioVisualizerWidget`` no modo coluna vertical;
+  - o hit-test e o arraste com botão direito; e a limpeza no ``SettingsDialog``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QPoint
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QBoxLayout
+
+from core.config_manager import ConfigManager, DEFAULT_CONFIG
+from core.geometry import (
+    DEFAULT_BAR_LONG,
+    DEFAULT_BAR_SHORT,
+    SNAP_THRESHOLD_PX,
+    UNSNAP_HYSTERESIS_PX,
+    Point,
+    Rect,
+    compute_expanded_rect,
+    constrain_drip_drag,
+    detect_snap_edge,
+    make_custom_position,
+    orientation_for_edge,
+    orientation_for_position,
+    recenter_on_cursor,
+    validate_custom_position,
+)
+from ui.settings_dialog import SettingsDialog
+from ui.sidebar import AudioVisualizerWidget, SidebarWindow
+
+APP = QApplication.instance() or QApplication([])
+
+# Config “estilo v1.2.0”: NÃO contém ``island_custom_position``.
+V12_CONFIG = {
+    "assistant_name": "Ohana",
+    "wake_word": "hey jarvis",
+    "island_position": "top_center",
+    "island_top_margin": 0,
+    "island_edge_margin": 14,
+    "sidebar_position": "top_center",
+    "always_on_top": True,
+    "games": {},
+    "routines": {"modo foco": []},
+}
+
+
+def _available_rect() -> Rect:
+    """Work area da tela atual, como ``geometry.Rect`` (offscreen = 800x800)."""
+    avail = QGuiApplication.primaryScreen().availableGeometry()
+    return Rect(avail.x(), avail.y(), avail.width(), avail.height())
+
+
+def _make_config(tmp_dir: str, ui_mode: str = "island", position: str = "top_center"):
+    """ConfigManager real (gravável) com modo/posição sobrescritos."""
+    cfg = ConfigManager(str(Path(tmp_dir) / "config.json"))
+    cfg._config = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg._config["ui_mode"] = ui_mode
+    cfg._config["island_position"] = position
+    return cfg
+
+
+class GeometryOrientationTests(unittest.TestCase):
+    """``orientation_for_position`` / ``orientation_for_edge``."""
+
+    def test_orientation_for_position(self):
+        for pos in ("middle_left", "middle_right"):
+            self.assertEqual(orientation_for_position(pos), "vertical", pos)
+        for pos in ("top_left", "top_center", "top_right", "bottom_left", "bottom_right"):
+            self.assertEqual(orientation_for_position(pos), "horizontal", pos)
+        self.assertEqual(orientation_for_position("weird"), "horizontal")
+
+    def test_orientation_for_edge(self):
+        self.assertEqual(orientation_for_edge("left"), "vertical")
+        self.assertEqual(orientation_for_edge("right"), "vertical")
+        self.assertEqual(orientation_for_edge("top"), "horizontal")
+        self.assertEqual(orientation_for_edge("bottom"), "horizontal")
+        self.assertEqual(orientation_for_edge(None), "horizontal")
+
+
+class SnapEdgeTests(unittest.TestCase):
+    """``detect_snap_edge`` nas 4 bordas + histerese anti-flicker."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 1000, 700)
+
+    def test_horizontal_to_vertical_on_left_and_right(self):
+        left = Rect(5, 300, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        self.assertEqual(detect_snap_edge(left, self.bounds, "horizontal"), ("left", "vertical"))
+        right = Rect(1000 - 5 - DEFAULT_BAR_LONG, 300, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        self.assertEqual(detect_snap_edge(right, self.bounds, "horizontal"), ("right", "vertical"))
+
+    def test_vertical_to_horizontal_on_top_and_bottom(self):
+        top = Rect(400, 4, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        self.assertEqual(detect_snap_edge(top, self.bounds, "vertical"), ("top", "horizontal"))
+        bottom = Rect(400, 700 - 4 - DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        self.assertEqual(detect_snap_edge(bottom, self.bounds, "vertical"), ("bottom", "horizontal"))
+
+    def test_far_from_every_edge_keeps_orientation_and_clears_lock(self):
+        mid_h = Rect(400, 300, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        self.assertEqual(detect_snap_edge(mid_h, self.bounds, "horizontal", "top"), (None, "horizontal"))
+        mid_v = Rect(400, 300, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        self.assertEqual(detect_snap_edge(mid_v, self.bounds, "vertical", "left"), (None, "vertical"))
+
+    def test_hysteresis_prevents_flip_loop_at_corner(self):
+        # Barra vertical colada à esquerda E perto do topo: oscilar perto da
+        # lateral NÃO pode gerar flip para horizontal em loop.
+        for x in (0, 10, 3, 30, 8, 45, 1):
+            bar = Rect(x, 6, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+            self.assertEqual(
+                detect_snap_edge(bar, self.bounds, "vertical", "left"), ("left", "vertical"), f"x={x}"
+            )
+
+    def test_hysteresis_releases_after_moving_away_from_side(self):
+        bar = Rect(20 + UNSNAP_HYSTERESIS_PX, 4, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        self.assertEqual(detect_snap_edge(bar, self.bounds, "vertical", "left"), ("top", "horizontal"))
+
+    def test_horizontal_locked_top_stays_until_moving_away(self):
+        glued = Rect(400, 0, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        self.assertEqual(detect_snap_edge(glued, self.bounds, "horizontal", "top"), ("top", "horizontal"))
+        moving = Rect(4, 300, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        self.assertEqual(detect_snap_edge(moving, self.bounds, "horizontal", "top"), ("left", "vertical"))
+
+    def test_threshold_constant_is_small(self):
+        self.assertLessEqual(SNAP_THRESHOLD_PX, 32)
+        self.assertGreater(UNSNAP_HYSTERESIS_PX, SNAP_THRESHOLD_PX)
+
+
+class RecenterTests(unittest.TestCase):
+    """``recenter_on_cursor`` mantém a barra ancorada/colada sem saltos."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 1000, 700)
+
+    def test_recenter_glues_to_locked_edge_and_follows_cursor(self):
+        top_left = recenter_on_cursor(Point(10, 350), 50, 270, self.bounds, "left")
+        self.assertEqual(top_left.x, 0)
+        self.assertEqual(top_left.y, 350 - 135)
+        down = recenter_on_cursor(Point(300, 800), 270, 50, self.bounds, "top")
+        self.assertEqual(down.y, 0)
+        self.assertEqual(down.x, 300 - 135)
+
+    def test_recenter_clamps_inside_bounds(self):
+        self.assertEqual(recenter_on_cursor(Point(0, 0), 50, 270, self.bounds, "left"), Point(0, 0))
+        point = recenter_on_cursor(Point(10000, 10000), 50, 270, self.bounds, "left")
+        self.assertEqual(point.x, 0)
+        self.assertEqual(point.y, 700 - 270)
+
+
+class DripDragTests(unittest.TestCase):
+    """``constrain_drip_drag``: sempre colado à borda e transição de canto."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 1000, 700)
+        self.offset = Point(20, 15)
+
+    def test_top_and_bottom_are_glued_during_drag(self):
+        top_point, top_edge, top_orient = constrain_drip_drag(Point(500, 40), self.offset, self.bounds, "top")
+        self.assertEqual((top_edge, top_orient), ("top", "horizontal"))
+        self.assertEqual(top_point.y, self.bounds.top)
+        bottom_point, bottom_edge, _ = constrain_drip_drag(Point(500, 690), self.offset, self.bounds, "bottom")
+        self.assertEqual(bottom_edge, "bottom")
+        self.assertEqual(bottom_point.y, self.bounds.bottom - DEFAULT_BAR_SHORT + 1)
+
+    def test_left_and_right_are_glued_during_drag(self):
+        left_point, left_edge, left_orient = constrain_drip_drag(Point(30, 400), self.offset, self.bounds, "left")
+        self.assertEqual((left_edge, left_orient), ("left", "vertical"))
+        self.assertEqual(left_point.x, self.bounds.left)
+        right_point, right_edge, _ = constrain_drip_drag(Point(980, 400), self.offset, self.bounds, "right")
+        self.assertEqual(right_edge, "right")
+        self.assertEqual(right_point.x, self.bounds.right - DEFAULT_BAR_SHORT + 1)
+
+    def test_corner_top_to_left_vertical(self):
+        # Cursor no canto superior esquerdo, já afastado da borda do topo.
+        point, edge, orientation = constrain_drip_drag(Point(10, 120), Point(10, 10), self.bounds, "top")
+        self.assertEqual((edge, orientation), ("left", "vertical"))
+        self.assertEqual(point.x, self.bounds.left)
+
+    def test_corner_left_to_bottom_horizontal(self):
+        point, edge, orientation = constrain_drip_drag(Point(120, 690), Point(10, 10), self.bounds, "left")
+        self.assertEqual((edge, orientation), ("bottom", "horizontal"))
+        self.assertEqual(point.y, self.bounds.bottom - DEFAULT_BAR_SHORT + 1)
+
+
+
+class ExpandedRectTests(unittest.TestCase):
+    """``compute_expanded_rect`` abre o Log para dentro da tela, sempre contido."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 1000, 700)
+
+    def _contained(self, rect: Rect) -> bool:
+        return (
+            rect.left >= self.bounds.left and rect.top >= self.bounds.top
+            and rect.right <= self.bounds.right and rect.bottom <= self.bounds.bottom
+        )
+
+    def test_vertical_left_expands_right(self):
+        collapsed = Rect(0, 215, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        expanded = compute_expanded_rect(collapsed, self.bounds, "vertical", "left", 300, collapsed.height)
+        self.assertEqual(expanded.left, collapsed.left)  # borda esquerda fixa
+        self.assertGreater(expanded.width, collapsed.width)  # abriu para a direita
+        self.assertTrue(self._contained(expanded))
+
+    def test_vertical_right_expands_left(self):
+        collapsed = Rect(1000 - DEFAULT_BAR_SHORT, 215, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        expanded = compute_expanded_rect(collapsed, self.bounds, "vertical", "right", 300, collapsed.height)
+        self.assertEqual(expanded.right, collapsed.right)  # borda direita fixa
+        self.assertLess(expanded.left, collapsed.left)  # abriu para a esquerda
+        self.assertTrue(self._contained(expanded))
+
+    def test_horizontal_top_expands_down(self):
+        collapsed = Rect(300, 0, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        expanded = compute_expanded_rect(collapsed, self.bounds, "horizontal", "top", collapsed.width, 280)
+        self.assertEqual(expanded.top, collapsed.top)  # topo fixo
+        self.assertGreater(expanded.bottom, collapsed.bottom)  # abriu para baixo
+        self.assertTrue(self._contained(expanded))
+
+    def test_horizontal_bottom_expands_up(self):
+        collapsed = Rect(300, 700 - DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG, DEFAULT_BAR_SHORT)
+        expanded = compute_expanded_rect(collapsed, self.bounds, "horizontal", "bottom", collapsed.width, 280)
+        self.assertEqual(expanded.bottom, collapsed.bottom)  # base fixa
+        self.assertLess(expanded.top, collapsed.top)  # abriu para cima
+        self.assertTrue(self._contained(expanded))
+
+    def test_expanded_never_exceeds_bounds_even_if_panel_is_huge(self):
+        collapsed = Rect(5, 5, DEFAULT_BAR_SHORT, DEFAULT_BAR_LONG)
+        expanded = compute_expanded_rect(collapsed, self.bounds, "vertical", "left", 5000, 5000)
+        self.assertLessEqual(expanded.width, self.bounds.width)
+        self.assertLessEqual(expanded.height, self.bounds.height)
+        self.assertTrue(self._contained(expanded))
+
+
+class CustomPositionModuleTests(unittest.TestCase):
+    """Validadores puros de ``island_custom_position``."""
+
+    def test_make_and_validate_roundtrip(self):
+        payload = make_custom_position(120, 340, "vertical", "left")
+        self.assertEqual(payload, {"x": 120, "y": 340, "orientation": "vertical", "dock_edge": "left"})
+        self.assertEqual(validate_custom_position(payload), payload)
+
+    def test_validate_rejects_garbage(self):
+        for bad in (None, 5, "x", [], {"y": 1, "orientation": "vertical"},
+                    {"x": 1, "orientation": "vertical"}, {"x": 1, "y": 2},
+                    {"x": 1.5, "y": 2, "orientation": "vertical"},
+                    {"x": True, "y": 2, "orientation": "vertical"},
+                    {"x": 1, "y": 2, "orientation": "diagonal"}):
+            self.assertIsNone(validate_custom_position(bad), repr(bad))
+
+    def test_invalid_dock_edge_is_coerced_to_none(self):
+        payload = validate_custom_position({"x": 1, "y": 2, "orientation": "horizontal", "dock_edge": "diagonal"})
+        self.assertEqual(payload, {"x": 1, "y": 2, "orientation": "horizontal", "dock_edge": None})
+
+
+class ConfigCustomPositionTests(unittest.TestCase):
+    """Retrocompatibilidade e persistência em ``ConfigManager``."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = str(Path(self._tmp.name) / "config.json")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, data) -> None:
+        Path(self.path).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_default_config_has_custom_position_key(self):
+        self.assertIn("island_custom_position", DEFAULT_CONFIG)
+        self.assertIsNone(DEFAULT_CONFIG["island_custom_position"])
+
+    def test_v120_config_defaults_custom_position_to_none(self):
+        self._write(V12_CONFIG)
+        cfg = ConfigManager(self.path)
+        self.assertIsNone(cfg.get("island_custom_position"))
+
+    def test_valid_custom_position_roundtrips(self):
+        data = dict(V12_CONFIG)
+        data["island_custom_position"] = {"x": 42, "y": 99, "orientation": "vertical", "dock_edge": "left"}
+        self._write(data)
+        cfg = ConfigManager(self.path)
+        self.assertEqual(
+            cfg.get("island_custom_position"),
+            {"x": 42, "y": 99, "orientation": "vertical", "dock_edge": "left"},
+        )
+
+    def test_corrupted_custom_position_falls_back_to_none(self):
+        for bad in ({"x": "nope", "y": 1, "orientation": "vertical"},
+                    {"orientation": "vertical"},
+                    {"x": 1, "y": 2, "orientation": 3},
+                    "totally-wrong"):
+            data = dict(V12_CONFIG)
+            data["island_custom_position"] = bad
+            self._write(data)
+            cfg = ConfigManager(self.path)
+            self.assertIsNone(cfg.get("island_custom_position"), repr(bad))
+
+
+
+class SidebarVerticalModeUITests(unittest.TestCase):
+    """``SidebarWindow``/``AudioVisualizerWidget`` em modo coluna (offscreen)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode="island", position="top_center"):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        return cfg, sidebar
+
+    def test_middle_positions_use_vertical_column(self):
+        for position in ("middle_left", "middle_right"):
+            _cfg, sidebar = self._sidebar("island", position)
+            try:
+                self.assertEqual(sidebar._orientation, "vertical", position)
+                self.assertGreater(sidebar.height(), sidebar.width(), position)
+                self.assertEqual(sidebar._header_layout.direction(), QBoxLayout.Direction.TopToBottom)
+                self.assertIsInstance(sidebar._visualizer, AudioVisualizerWidget)
+                self.assertEqual(sidebar._visualizer._orientation, "vertical")
+                self.assertGreater(sidebar._visualizer.height(), sidebar._visualizer.width())
+                # Pintar nas duas orientações sem exceções.
+                sidebar._visualizer.set_state("listening")
+                self.assertFalse(sidebar._visualizer.grab().isNull())
+                sidebar._visualizer.set_state("idle")
+                self.assertFalse(sidebar.grab().isNull())
+            finally:
+                sidebar.close()
+
+    def test_visualizer_set_orientation_resizes(self):
+        viz = AudioVisualizerWidget()
+        viz.set_orientation("vertical")
+        self.assertEqual((viz.width(), viz.height()), (30, 104))
+        viz.set_orientation("horizontal")
+        self.assertEqual((viz.width(), viz.height()), (104, 30))
+
+    def test_expand_log_vertical_stays_inside_screen(self):
+        avail = _available_rect()
+        for position in ("middle_left", "middle_right"):
+            _cfg, sidebar = self._sidebar("island", position)
+            try:
+                target = sidebar._target_rect(True)
+                self.assertGreaterEqual(target.left(), avail.left, position)
+                self.assertGreaterEqual(target.top(), avail.top, position)
+                self.assertLessEqual(target.right(), avail.right, position)
+                self.assertLessEqual(target.bottom(), avail.bottom, position)
+                sidebar.show_log()
+                APP.processEvents()
+                self.assertTrue(sidebar._content.isVisible())
+                sidebar._anim.stop()
+                sidebar.setGeometry(target)
+                geo = sidebar.geometry()
+                self.assertGreaterEqual(geo.left(), avail.left)
+                self.assertLessEqual(geo.right(), avail.right)
+                self.assertLessEqual(geo.bottom(), avail.bottom)
+            finally:
+                sidebar.close()
+
+    def test_switching_back_to_horizontal_restores_row_layout(self):
+        cfg, sidebar = self._sidebar("island", "middle_left")
+        try:
+            self.assertEqual(sidebar._orientation, "vertical")
+            cfg.set("island_position", "top_center")
+            sidebar.apply_settings()
+            self.assertEqual(sidebar._orientation, "horizontal")
+            self.assertLess(sidebar.height(), sidebar.width())
+            self.assertEqual(sidebar._header_layout.direction(), QBoxLayout.Direction.LeftToRight)
+            self.assertEqual(sidebar._visualizer._orientation, "horizontal")
+        finally:
+            sidebar.close()
+
+
+
+class RightClickDragUITests(unittest.TestCase):
+    """Hit-test, arraste longo e clique rápido de reset (offscreen)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode="island", position="top_center", custom=None):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        if custom is not None:
+            cfg._config["island_custom_position"] = custom
+            cfg.save()
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        return cfg, sidebar
+
+    def _neutral_local(self, sidebar):
+        for cand in (QPoint(sidebar.width() // 2, sidebar.height() // 2),
+                     QPoint(sidebar.width() - 8, sidebar.height() - 8),
+                     QPoint(8, sidebar.height() - 8),
+                     QPoint(sidebar.width() - 8, 8)):
+            if sidebar.is_neutral_drag_target(cand):
+                return cand
+        raise AssertionError("nenhum ponto neutro encontrado para arraste")
+
+    def test_hit_test_protects_buttons(self):
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            for button in (sidebar._icon_btn, sidebar._mute_btn, sidebar._close_btn):
+                local = button.mapTo(sidebar, button.rect().center())
+                self.assertFalse(sidebar.is_neutral_drag_target(local))
+                self.assertFalse(sidebar._right_press(button.mapToGlobal(button.rect().center()), local))
+                self.assertFalse(sidebar._drag_pending)
+                self.assertFalse(sidebar._right_release())
+            self.assertTrue(sidebar.is_neutral_drag_target(self._neutral_local(sidebar)))
+        finally:
+            sidebar.close()
+
+    def test_long_drag_island_saves_and_snaps(self):
+        cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            local = self._neutral_local(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            # Arrasta a barra até a lateral esquerda -> vira coluna vertical.
+            sidebar._right_move(QPoint(5 + local.x(), 300 + local.y()))
+            self.assertTrue(sidebar._dragging)
+            self.assertEqual(sidebar._orientation, "vertical")
+            self.assertEqual(sidebar.geometry().x(), avail.left)
+            sidebar._right_release()
+            saved = cfg.get("island_custom_position")
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved["orientation"], "vertical")
+            self.assertEqual(saved["dock_edge"], "left")
+            # Novo arraste até o topo (afastado da lateral) -> volta a horizontal.
+            local = self._neutral_local(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            sidebar._right_move(QPoint(310 + local.x(), local.y()))
+            self.assertEqual(sidebar._orientation, "horizontal")
+            sidebar._right_release()
+            self.assertEqual(cfg.get("island_custom_position")["orientation"], "horizontal")
+        finally:
+            sidebar.close()
+
+    def test_long_drag_drip_stays_glued_and_switches_border(self):
+        cfg, sidebar = self._sidebar("drip", "top_center")
+        try:
+            avail = _available_rect()
+            self.assertEqual(sidebar._dock_edge, "top")
+            local = self._neutral_local(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            # Desliza no topo (longe dos cantos): continua colada no topo.
+            sidebar._right_move(QPoint(600, avail.top))
+            self.assertTrue(sidebar._dragging)
+            self.assertEqual(sidebar.geometry().y(), avail.top)
+            self.assertEqual(sidebar._orientation, "horizontal")
+            # Canto esquerdo: transita para a lateral esquerda (vertical).
+            sidebar._right_move(QPoint(avail.left + 5, 300))
+            self.assertEqual(sidebar._dock_edge, "left")
+            self.assertEqual(sidebar._orientation, "vertical")
+            self.assertEqual(sidebar.geometry().x(), avail.left)
+            # Base: transita para a borda inferior (horizontal), sem descolar.
+            sidebar._right_move(QPoint(300, avail.bottom - 5))
+            self.assertEqual(sidebar._dock_edge, "bottom")
+            self.assertEqual(sidebar._orientation, "horizontal")
+            self.assertEqual(sidebar.geometry().y(), avail.bottom - DEFAULT_BAR_SHORT + 1)
+            sidebar._right_release()
+            self.assertEqual(cfg.get("island_custom_position")["dock_edge"], "bottom")
+        finally:
+            sidebar.close()
+
+    def test_quick_right_click_resets_to_preset(self):
+        custom = {"x": 100, "y": 100, "orientation": "vertical", "dock_edge": "left"}
+        cfg, sidebar = self._sidebar("island", "top_center", custom=custom)
+        try:
+            self.assertEqual(sidebar._orientation, "vertical")
+            local = self._neutral_local(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            sidebar._right_release()  # sem mover = clique rápido
+            self.assertIsNone(cfg.get("island_custom_position"))
+            self.assertEqual(sidebar._orientation, "horizontal")
+            self.assertEqual(sidebar.geometry(), sidebar._anchor_rect(*sidebar._collapsed_size()))
+        finally:
+            sidebar.close()
+
+
+
+class SettingsDialogCustomPositionTests(unittest.TestCase):
+    """Aba Estilo: presets/restaurar limpam a posição; Cancelar preserva."""
+
+    def _dialog(self, cfg):
+        return SettingsDialog(cfg, object())
+
+    def test_selecting_position_clears_custom_position(self):
+        cfg = ConfigManager("/dev/null/backseatai-vscene.json")
+        cfg._config = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg._config["island_custom_position"] = {"x": 10, "y": 20, "orientation": "horizontal", "dock_edge": None}
+        dlg = self._dialog(cfg)
+        try:
+            dlg._set_pos("middle_left")
+            self.assertIsNone(cfg.get("island_custom_position"))
+        finally:
+            dlg.close()
+
+    def test_restore_default_style_clears_custom_position(self):
+        cfg = ConfigManager("/dev/null/backseatai-vscene.json")
+        cfg._config = json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg._config["island_custom_position"] = {"x": 1, "y": 2, "orientation": "vertical", "dock_edge": "left"}
+        dlg = self._dialog(cfg)
+        try:
+            dlg._restore_default_style()
+            self.assertIsNone(cfg.get("island_custom_position"))
+        finally:
+            dlg.close()
+
+    def test_cancel_preserves_previous_custom_position_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "config.json")
+            original = {"x": 55, "y": 66, "orientation": "vertical", "dock_edge": "right"}
+            data = json.loads(json.dumps(DEFAULT_CONFIG))
+            data["island_position"] = "top_center"
+            data["island_custom_position"] = original
+            Path(path).write_text(json.dumps(data), encoding="utf-8")
+            cfg = ConfigManager(path)
+            dlg = self._dialog(cfg)
+            try:
+                dlg._set_pos("bottom_left")
+                self.assertIsNone(cfg.get("island_custom_position"))
+                dlg.reject()
+                self.assertEqual(cfg.get("island_position"), "top_center")
+                self.assertEqual(cfg.get("island_custom_position"), original)
+                # Nada foi gravado em disco: preserva exatamente o valor anterior.
+                reloaded = json.loads(Path(path).read_text(encoding="utf-8"))
+                self.assertEqual(reloaded["island_custom_position"], original)
+                self.assertEqual(reloaded["island_position"], "top_center")
+            finally:
+                dlg.close()
+
+    def test_dialog_exposes_drag_hint(self):
+        cfg = ConfigManager("/dev/null/backseatai-vscene.json")
+        cfg._config = json.loads(json.dumps(DEFAULT_CONFIG))
+        dlg = self._dialog(cfg)
+        try:
+            self.assertIn("botão direito", dlg.lbl_drag_hint.text())
+        finally:
+            dlg.close()
+
+
+class VersionLiteralTests(unittest.TestCase):
+    """O literal ``"1.0.0"`` de ``core/version.py`` segue intacto."""
+
+    def test_version_placeholder_literal_is_intact(self):
+        version_path = Path(__file__).resolve().parent.parent / "core" / "version.py"
+        content = version_path.read_text(encoding="utf-8")
+        self.assertIn('__version__ = "1.0.0"', content)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
