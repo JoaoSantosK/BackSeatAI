@@ -7,6 +7,7 @@ objetivo é que um ``config.json`` editado à mão jamais corrompa a QSS da ilha
 """
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -185,6 +186,60 @@ def _is_dark(hex_color: str) -> bool:
     return relative_luminance(hex_color) < 0.5
 
 
+# Limiar de saturação HLS a partir do qual a cor é considerada "cromática"
+# (i.e., tem matiz a preservar). Abaixo disso tratamos como acromática.
+CHROMATIC_SATURATION = 0.12
+# Extremos de luminosidade usados ao ajustar uma cor cromática (fundo claro ->
+# escurece; fundo escuro -> clareia).
+_ACCENT_DARK_TARGET = 0.05
+_ACCENT_LIGHT_TARGET = 0.95
+
+
+def ensure_visible_accent(
+    primary_hex: str,
+    secondary_hex: str,
+    min_contrast: float = 3.0,
+) -> str:
+    """Devolve um acento legível sobre ``primary_hex`` preservando a **matiz**.
+
+    - Se ``secondary_hex`` já contrasta (>= ``min_contrast``), devolve-o **exatamente**
+      como o usuário escolheu.
+    - Caso contrário, e se a cor for cromática (``s >= 0.12``), mantém a matiz ``h`` e
+      a saturação ``s`` e ajusta apenas a luminosidade ``l`` na direção que aumenta o
+      contraste (escurece em fundo claro, clareia em fundo escuro) via busca binária
+      de 12 passos entre ``l`` e ``0.05``/``0.95``. Assim verde sobre branco vira um
+      verde legível (nunca preto) e azul-marinho sobre preto vira um azul luminoso
+      (nunca branco).
+    - Se a cor for acromática (``s < 0.12``: branco, preto, cinzas) ou o ajuste não
+      atingir ``min_contrast``, cai para :func:`pick_contrasting_foreground`.
+    """
+    primary = normalize_hex_color(primary_hex, fallback=DEFAULT_PRIMARY_COLOR) or DEFAULT_PRIMARY_COLOR
+    secondary = normalize_hex_color(secondary_hex, fallback=DEFAULT_SECONDARY_COLOR) or DEFAULT_SECONDARY_COLOR
+    if contrast_ratio(primary, secondary) >= min_contrast:
+        return secondary
+
+    r, g, b = hex_to_rgb(secondary)
+    hue, lightness, saturation = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    if saturation >= CHROMATIC_SATURATION:
+        target_lightness = _ACCENT_LIGHT_TARGET if _is_dark(primary) else _ACCENT_DARK_TARGET
+        low, high = lightness, target_lightness
+        best: Optional[str] = None
+        for _step in range(12):
+            mid = (low + high) / 2.0
+            mr, mg, mb = colorsys.hls_to_rgb(hue, mid, saturation)
+            candidate = _from_rgb((mr * 255.0, mg * 255.0, mb * 255.0))
+            if contrast_ratio(primary, candidate) >= min_contrast:
+                best = candidate
+                high = mid  # busca o menor desvio possível mantendo o contraste
+            else:
+                low = mid
+        if best is not None:
+            return best
+
+    # Acromática (ou ajuste insuficiente): fallback WCAG automático.
+    return pick_contrasting_foreground(primary)
+
+
 def build_theme_palette(
     primary_hex: str,
     secondary_hex: str,
@@ -218,13 +273,11 @@ def build_theme_palette(
 
     on_secondary = pick_contrasting_foreground(secondary)
 
-    # Acento realmente visível sobre o fundo: respeita a secundária escolhida
-    # quando ela contrasta (>= 3:1); senão cai no foreground (WCAG >= 4.5:1),
-    # garantindo que nenhum controle fique invisível (ex.: branco sobre branco).
-    if contrast_ratio(primary, secondary) >= 3.0:
-        accent_on_primary = secondary
-    else:
-        accent_on_primary = foreground
+    # Acento realmente visível sobre o fundo PRESERVANDO a matiz da secundária:
+    # respeita a cor escolhida quando contrasta; senão ajusta apenas a luminosidade
+    # (verde continua verde, azul-marinho continua azul) e só cai no foreground
+    # branco/preto quando a cor é acromática (branco sobre branco etc.).
+    accent_on_primary = ensure_visible_accent(primary, secondary, 3.0)
     # A borda em repouso usa a MESMA cor-base do acento (o painel aplica alpha),
     # para a cor secundária refletir na casca mesmo quando ociosa.
     border_idle = accent_on_primary

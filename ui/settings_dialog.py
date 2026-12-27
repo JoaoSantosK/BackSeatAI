@@ -531,8 +531,16 @@ class SettingsDialog(QDialog):
         normalized = normalize_hex_color(text)
         if normalized is None:
             if not text.strip():
+                # Campo vazio: volta ao estilo normal e restaura o preview para a cor
+                # válida atual (antes ficava preso no vermelho de "HEX inválido").
                 line.setStyleSheet("")
                 warn.setText("")
+                key = "island_color_secondary" if which == "secondary" else "island_color_primary"
+                current = normalize_hex_color(self.config.get(key, ""))
+                preview.setStyleSheet(
+                    "border:1px solid #454552; border-radius:4px; background:%s;"
+                    % (current or "#000000")
+                )
                 return
             line.setStyleSheet("QLineEdit { border:1.5px solid #EF4444; }")
             preview.setStyleSheet("border:2px solid #EF4444; border-radius:4px; background:#2A1414;")

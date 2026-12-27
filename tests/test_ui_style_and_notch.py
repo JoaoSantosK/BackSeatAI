@@ -29,6 +29,7 @@ from core.theme import (
     VALID_UI_MODES,
     build_theme_palette,
     contrast_ratio,
+    ensure_visible_accent,
     hex_to_rgb,
     is_valid_hex_color,
     mix_colors,
@@ -168,9 +169,47 @@ class ThemeModuleTests(unittest.TestCase):
         self.assertEqual(pal.accent_on_primary, "#09090B")
         self.assertNotEqual(pal.accent_on_primary, pal.primary)
         self.assertGreaterEqual(contrast_ratio(pal.primary, pal.accent_on_primary), 4.5)
+        # Preto sobre preto: cai num claro WCAG.
+        dark = build_theme_palette("#09090B", "#09090B")
+        self.assertEqual(dark.accent_on_primary, "#F4F4F5")
+        self.assertGreaterEqual(contrast_ratio(dark.primary, dark.accent_on_primary), 4.5)
         # E o border_idle acompanha o acento (reflete a secundária/troca ao vivo).
         self.assertEqual(pal.border_idle, pal.accent_on_primary)
         self.assertEqual(build_theme_palette("#F4F4F5", "#EF4444").border_idle, "#EF4444")
+
+    def test_accent_preserves_hue_on_light_background(self):
+        # Verde sobre fundo claro continua VERDE (nunca preto).
+        green = build_theme_palette("#F4F4F5", "#22C55E").accent_on_primary
+        gr, gg, gb = hex_to_rgb(green)
+        self.assertGreaterEqual(contrast_ratio("#F4F4F5", green), 3.0)
+        self.assertGreater(gg, gr)
+        self.assertGreater(gg, gb)
+        self.assertNotEqual(green, "#09090B")
+        # Âmbar sobre fundo claro continua QUENTE/âmbar (nunca preto).
+        amber = build_theme_palette("#F4F4F5", "#F59E0B").accent_on_primary
+        ar, ag, ab = hex_to_rgb(amber)
+        self.assertGreaterEqual(contrast_ratio("#F4F4F5", amber), 3.0)
+        self.assertGreater(ar, ab)
+        self.assertNotEqual(amber, "#09090B")
+
+    def test_accent_preserves_hue_on_dark_background(self):
+        # Azul-marinho sobre fundo preto continua AZUL (nunca branco).
+        for navy in ("#0F172A", "#1E3A8A"):
+            blue = build_theme_palette("#09090B", navy).accent_on_primary
+            br, bg, bb = hex_to_rgb(blue)
+            self.assertGreaterEqual(contrast_ratio("#09090B", blue), 3.0)
+            self.assertGreater(bb, br)
+            self.assertNotEqual(blue, "#F4F4F5")
+
+    def test_ensure_visible_accent_verbatim_and_monotonic(self):
+        # Já visível -> devolve exatamente a cor escolhida.
+        self.assertEqual(ensure_visible_accent("#F4F4F5", "#EF4444"), "#EF4444")
+        self.assertEqual(ensure_visible_accent("#09090B", "#FFFFFF"), "#FFFFFF")
+        # Ajuste de luminosidade atinge o mínimo de contraste.
+        adjusted = ensure_visible_accent("#FFFFFF", "#22C55E", 3.0)
+        self.assertGreaterEqual(contrast_ratio("#FFFFFF", adjusted), 3.0)
+        # Verifica que 12 passos +/- convergem para um contraste próximo do mínimo.
+        self.assertLess(contrast_ratio("#FFFFFF", adjusted), 6.0)
 
     def test_muted_alert_color_always_visible(self):
         for primary in ("#FFFFFF", "#F4F4F5", "#09090B", "#27272A"):
@@ -474,6 +513,40 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             self.assertIn("#8B5CF6", dlg.lbl_primary_preview.styleSheet())
         finally:
             dlg.close()
+
+    def test_secondary_hex_field_live_preview_reaches_sidebar(self):
+        cfg = self._new_config()
+        cfg._config["island_color_primary"] = "#FFFFFF"
+        sidebar = SidebarWindow(cfg, object())
+        dlg = SettingsDialog(cfg, object())
+        emitted = []
+        dlg.style_changed.connect(lambda: emitted.append(1))
+        dlg.style_changed.connect(sidebar.apply_settings)  # igual ao wiring do main.py
+        try:
+            for hexv in ("#22C55E", "#00FFFF", "#1E3A8A"):
+                before = len(emitted)
+                dlg.edt_secondary_color.setText(hexv)
+                self.assertEqual(len(emitted), before + 1)               # dispara style_changed
+                self.assertEqual(cfg.get("island_color_secondary"), hexv)
+                self.assertEqual(dlg.edt_secondary_color.text(), hexv)   # campo não sobrescrito
+                accent = sidebar._palette.accent_on_primary
+                self.assertGreaterEqual(contrast_ratio("#FFFFFF", accent), 3.0)
+                self.assertNotEqual(accent.upper(), "#FFFFFF")
+            # A matiz chega à barra: verde continua verde no acento aplicado.
+            dlg.edt_secondary_color.setText("#22C55E")
+            gr, gg, gb = hex_to_rgb(sidebar._palette.accent_on_primary)
+            self.assertGreater(gg, gr)
+            self.assertGreater(gg, gb)
+            # Consistência com a primária: o '#' é opcional nos dois campos.
+            dlg.edt_primary_color.setText("22C55E")
+            self.assertEqual(cfg.get("island_color_primary"), "#22C55E")
+            # Limpar o campo restaura o preview (não fica preso no vermelho de inválido).
+            dlg.edt_secondary_color.setText("")
+            self.assertEqual(dlg.lbl_secondary_warn.text(), "")
+            self.assertNotIn("#2A1414", dlg.lbl_secondary_preview.styleSheet())
+        finally:
+            dlg.close()
+            sidebar.close()
 
     def test_restore_default_style(self):
         cfg = self._new_config()
