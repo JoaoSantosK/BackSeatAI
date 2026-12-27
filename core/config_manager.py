@@ -13,6 +13,7 @@ from core.theme import (
     VALID_UI_MODES,
     normalize_hex_color,
 )
+from core.geometry import validate_custom_position
 
 
 def get_app_dir() -> str:
@@ -77,6 +78,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "island_position": "top_center",
     "island_top_margin": 14,
     "island_edge_margin": 14,
+    # Posição livre persistida por arraste (botão direito). None = o preset
+    # `island_position` manda. Quando preenchida, é um dict validado:
+    # {"x": int, "y": int, "orientation": "horizontal"|"vertical",
+    #  "dock_edge": "top"|"bottom"|"left"|"right"|None}.
+    "island_custom_position": None,
     # Formato visual da barra: "island" (ilha flutuante) ou "drip" (gota/notch).
     "ui_mode": "island",
     # Cores do tema (validadas no load; sempre #RRGGBB maiúsculo).
@@ -193,6 +199,11 @@ class ConfigManager:
             "top_left", "top_center", "top_right", "middle_left", "middle_right", "bottom_left", "bottom_right"
         }:
             self._config["island_position"] = "top_center"
+        # Posição livre persistida por arraste: valida e cai com segurança para
+        # None (preset) quando corrompida/incompatível com a v1.2.0.
+        self._config["island_custom_position"] = validate_custom_position(
+            self._config.get("island_custom_position")
+        )
         # Formato visual: apenas "island" ou "drip"; qualquer outro valor cai
         # para "island" (retrocompatível com config.json da v1.2.0).
         if self._config.get("ui_mode") not in VALID_UI_MODES:

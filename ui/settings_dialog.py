@@ -131,6 +131,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config_manager
         self.os = os_adapter
+        # Enquanto True, o carregamento inicial não deve limpar a posição custom.
+        self._loading = False
         self._hotkey_pending = normalize_hotkey_string(
             self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
         )
@@ -144,6 +146,8 @@ class SettingsDialog(QDialog):
         self._original_secondary_color = normalize_hex_color(
             self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
         )
+        # Posição livre (arraste) anterior: preservada no Cancelar (rollback).
+        self._original_custom_position = self.config.get("island_custom_position")
         self._saved_device_index = self.config.get("input_device_index", None)
         self.save_finished.connect(self._finish_save)
         self.input_devices_loaded.connect(self._populate_input_devices)
@@ -456,6 +460,13 @@ class SettingsDialog(QDialog):
         self.lbl_margin_note.setWordWrap(True)
         self.lbl_margin_note.setStyleSheet("color:#A1A1AA; font-size:11px; padding-left:2px;")
         f.addRow(self.lbl_margin_note)
+        self.lbl_drag_hint = QLabel(
+            "Dica: segure o botão direito na barra para arrastar; clique rápido com o "
+            "botão direito volta à posição padrão."
+        )
+        self.lbl_drag_hint.setWordWrap(True)
+        self.lbl_drag_hint.setStyleSheet("color:#A1A1AA; font-size:11px; padding-left:2px;")
+        f.addRow(self.lbl_drag_hint)
         v.addWidget(grp_pos)
 
         self._build_estilo_colors(v)
@@ -590,6 +601,9 @@ class SettingsDialog(QDialog):
         self._set_ui_mode(DEFAULT_UI_MODE)
         self._apply_color("primary", DEFAULT_PRIMARY_COLOR)
         self._apply_color("secondary", DEFAULT_SECONDARY_COLOR)
+        # Restaurar o estilo também descarta a posição livre e volta aos presets.
+        self.config.set("island_custom_position", None)
+        self.position_changed.emit()
 
     def _create_file_picker_row(self, line_edit: QLineEdit, browse_cb, clear_cb=None,
                                 clear_text: str = "Limpar", browse_text: str = "Escolher...") -> QWidget:
@@ -680,6 +694,9 @@ class SettingsDialog(QDialog):
         for key, button in self.position_buttons.items():
             button.setChecked(key == pos)
         self.config.set("island_position", pos)
+        # Selecionar um preset explícito volta a mandar na posição.
+        if not self._loading:
+            self.config.set("island_custom_position", None)
         self.position_changed.emit()
 
     def _update_live_margin(self, value: int) -> None:
@@ -893,6 +910,7 @@ class SettingsDialog(QDialog):
     # Carregar dados do config.json nos campos
     # ------------------------------------------------------------------ #
     def _load_into_ui(self) -> None:
+        self._loading = True
         self.edt_name.setText(self.config.get("assistant_name", "BackseatAI"))
         self.edt_icon.setText(self.config.get("custom_icon_path", ""))
         self._update_icon_preview(self.config.get("custom_icon_path", ""))
@@ -962,6 +980,7 @@ class SettingsDialog(QDialog):
         self.edt_apps.setPlainText(json.dumps(self.config.get("apps", {}), indent=2, ensure_ascii=False))
         self.edt_workspaces.setPlainText(json.dumps(self.config.get("workspaces", {}), indent=2, ensure_ascii=False))
         self.edt_routines.setPlainText(json.dumps(self.config.get("routines", {}), indent=2, ensure_ascii=False))
+        self._loading = False
 
     # ------------------------------------------------------------------ #
     # Salvar (com validacao de JSON)
@@ -1010,6 +1029,8 @@ class SettingsDialog(QDialog):
         self._original_secondary_color = normalize_hex_color(
             self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
         )
+        # A posição livre persistida (se houver) passa a ser o novo baseline.
+        self._original_custom_position = self.config.get("island_custom_position")
         self.config.set("tts_profile", self.combo_voice_profile.currentData() or "male_natural")
         self.config.set("tts_voice", self.edt_voice.text().strip() or "pt-BR-AntonioNeural")
         self.config.set("tts_voice_en", self.edt_voice_en.text().strip() or "en-US-AndrewNeural")
@@ -1087,6 +1108,8 @@ class SettingsDialog(QDialog):
         self.config.set("ui_mode", self._original_ui_mode)
         self.config.set("island_color_primary", self._original_primary_color)
         self.config.set("island_color_secondary", self._original_secondary_color)
+        # Rollback da posição livre (não perde o arraste anterior ao cancelar).
+        self.config.set("island_custom_position", self._original_custom_position)
         self._set_ui_mode(self._original_ui_mode)
         self._apply_color("primary", self._original_primary_color)
         self._apply_color("secondary", self._original_secondary_color)

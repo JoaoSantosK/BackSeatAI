@@ -82,9 +82,15 @@ def redirect_standard_streams() -> Optional[IO[str]]:
     return stream
 
 
-def install_excepthook(log_stream: Optional[IO[str]] = None) -> None:
-    """Instala um ``sys.excepthook`` que loga e, no Windows, mostra um dialog."""
-    if not is_frozen():
+def install_excepthook(log_stream: Optional[IO[str]] = None, *, force: bool = False) -> None:
+    """Instala um ``sys.excepthook`` que loga e, no Windows, mostra um dialog.
+
+    O parâmetro ``force`` (opcional, default ``False``) permite instalar o hook
+    mesmo fora de build congelado — usado pela blindagem de desenvolvimento em
+    ``main.py``. Com o default o comportamento é idêntico ao histórico (no-op
+    quando ``not is_frozen()``), preservando 100% dos contratos existentes.
+    """
+    if not is_frozen() and not force:
         return
 
     def _hook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001

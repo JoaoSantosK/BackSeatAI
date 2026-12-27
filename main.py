@@ -37,6 +37,69 @@ from core.updater import (
 FOLLOW_UP_COOLDOWN_MS = 400
 
 
+def _save_config_safe(config) -> None:
+    """``config.save()`` a partir de thread daemon sem derrubá-la por falha de I/O.
+
+    Usado como ``target`` de ``threading.Thread``: qualquer exceção (disco cheio,
+    diretório somente leitura, etc.) é logada e jamais escapa, evitando que a
+    thread morra silenciosamente sem aviso.
+    """
+    try:
+        config.save()
+    except Exception as exc:  # noqa: BLE001 - best effort, nunca mata a thread
+        print(f"[BackseatAI] Falha ao salvar config.json: {exc}", flush=True)
+
+
+def _enable_faulthandler() -> None:
+    """Habilita o ``faulthandler`` (stack trace de segfault C++/Qt no stderr/log).
+
+    Best-effort: nunca quebra o boot se o stream não tiver ``fileno`` ou estiver
+    indisponível.
+    """
+    try:
+        import faulthandler
+
+        faulthandler.enable()
+    except Exception as exc:  # noqa: BLE001 - diagnóstico nunca pode derrubar o boot
+        try:
+            print(f"[BackseatAI] faulthandler indisponível: {exc}", flush=True)
+        except Exception:
+            pass
+
+
+def _install_dev_excepthook() -> None:
+    """Blindagem de dev (não congelado): stderr + ``logs/backseatai.log``.
+
+    Instala um ``sys.excepthook`` leve que imprime o traceback normalmente no
+    ``stderr`` e tenta registrá-lo no log persistente. Tudo é best-effort: uma
+    falha de I/O no diretório de log nunca quebra o startup nem esconde o erro
+    original do console. Em build congelado é no-op (o ``win_runtime`` já cuida).
+    """
+    if getattr(sys, "frozen", False):
+        return
+
+    def _dev_excepthook(exc_type, exc_value, exc_tb) -> None:  # noqa: ANN001
+        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        try:
+            stream = sys.stderr if sys.stderr is not None else sys.__stderr__
+            if stream is not None:
+                stream.write(text)
+                stream.flush()
+        except Exception:  # noqa: BLE001 - nunca engolir o erro por falha de stream
+            pass
+        try:
+            from core import win_runtime
+
+            path = win_runtime.log_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8", errors="replace") as handle:
+                handle.write(text + "\n")
+        except Exception:  # noqa: BLE001 - diretório indisponível: segue sem log
+            pass
+
+    sys.excepthook = _dev_excepthook
+
+
 def should_show_log(command: str = "", response: str = "", informative_tool: bool = False, typed_command: bool = False) -> bool:
     """Decide se a interação exige leitura visual ou foi solicitada manualmente."""
     if typed_command or informative_tool:
@@ -276,7 +339,9 @@ class BackseatController(QObject):
         self.config.set("stealth_mode", bool(checked))
         if checked:
             self.audio.cancel_tts()
-        threading.Thread(target=self.config.save, daemon=True, name="BackseatConfigSave").start()
+        threading.Thread(
+            target=_save_config_safe, args=(self.config,), daemon=True, name="BackseatConfigSave"
+        ).start()
         # Atualiza o botão da bandeja se estiver checkable
         if self.tray.act_stealth is not None:
             self.tray.act_stealth.setChecked(bool(checked))
@@ -621,7 +686,9 @@ class BackseatController(QObject):
         self.config.set("stealth_mode", checked)
         if checked:
             self.audio.cancel_tts()
-        threading.Thread(target=self.config.save, daemon=True, name="BackseatConfigSave").start()
+        threading.Thread(
+            target=_save_config_safe, args=(self.config,), daemon=True, name="BackseatConfigSave"
+        ).start()
 
     # ------------------------------------------------------------------ #
     # Aplicacao de configuracoes (salvo no SettingsDialog)
@@ -723,7 +790,7 @@ class BackseatController(QObject):
     def _skip_update(self, version: str) -> None:
         self.config.set("skipped_update_version", version)
         threading.Thread(
-            target=self.config.save, daemon=True, name="BackseatConfigSave"
+            target=_save_config_safe, args=(self.config,), daemon=True, name="BackseatConfigSave"
         ).start()
         self._log(f"Atualização v{version} ignorada pelo usuário.")
 
@@ -855,8 +922,14 @@ def main() -> None:
     # Build ``--windowed``: sem console, ``stdout``/``stderr`` vêm None; redireciona
     # para um log persistente (evita ``print`` em stream fechado).
     log_stream = win_runtime.redirect_standard_streams()
+    # Diagnóstico de crash: um segfault C++/Qt futuro imprime o stack completo no
+    # stderr (ou no log em ``--windowed``) em vez de morrer silenciosamente.
+    _enable_faulthandler()
     # Exceções não tratadas: log + aviso nativo (apenas quando congelado).
     win_runtime.install_excepthook(log_stream)
+    # Blindagem de dev: em modo não congelado instala um hook leve que imprime o
+    # traceback no stderr e tenta registrá-lo em ``logs/backseatai.log``.
+    _install_dev_excepthook()
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
