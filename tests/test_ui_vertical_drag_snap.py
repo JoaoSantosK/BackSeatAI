@@ -18,7 +18,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QRectF
+from PySide6.QtCore import QPoint, QPointF, QRectF
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QBoxLayout
 
@@ -44,7 +44,7 @@ from core.geometry import (
     validate_custom_position,
 )
 from ui.settings_dialog import SettingsDialog
-from ui.sidebar import AudioVisualizerWidget, SidebarWindow
+from ui.sidebar import AudioVisualizerWidget, SidebarWindow, build_panel_path
 
 APP = QApplication.instance() or QApplication([])
 
@@ -98,6 +98,45 @@ def _widget_center_in(panel, widget):
 
 
 _CONTROL_NAMES = ("_icon_btn", "_visualizer", "_mute_btn", "_close_btn")
+
+
+def _panel_path(sidebar):
+    """``QPainterPath`` do ``IslandPanel`` no estado atual (mesma lógica do paint)."""
+    panel = sidebar._panel
+    rect = QRectF(panel.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+    dock = sidebar._dock_edge
+    if dock == "top":
+        rect.setTop(0.0)
+    elif dock == "bottom":
+        rect.setBottom(float(panel.height()))
+    elif dock == "left":
+        rect.setLeft(0.0)
+    elif dock == "right":
+        rect.setRight(float(panel.width()))
+    return build_panel_path(rect, dock, panel._radius, panel._flare)
+
+
+def _corner_points_in_panel(panel, widget, radius):
+    """Pontos críticos do ``widget`` (cantos retos + 45 graus + meio das arestas).
+
+    Retornados em coordenadas do ``panel`` para checar contenção no
+    ``build_panel_path`` (prova de zero vazamento pela curva arredondada).
+    """
+    tl = widget.mapTo(panel, QPoint(0, 0))
+    w, h = widget.width(), widget.height()
+    offset = radius * (1.0 - 0.70710678)
+    points = []
+    for cx, cy, sx, sy in ((0, 0, 1, 1), (w, 0, -1, 1), (0, h, 1, -1), (w, h, -1, -1)):
+        points.append(QPointF(tl.x() + cx, tl.y() + cy))                       # canto reto
+        points.append(QPointF(tl.x() + cx - sx * offset, tl.y() + cy - sy * offset))  # 45 graus
+    points += [
+        QPointF(tl.x() + w / 2.0, tl.y()),
+        QPointF(tl.x() + w / 2.0, tl.y() + h),
+        QPointF(tl.x(), tl.y() + h / 2.0),
+        QPointF(tl.x() + w, tl.y() + h / 2.0),
+    ]
+    return points
+
 
 
 class GeometryOrientationTests(unittest.TestCase):
@@ -1034,6 +1073,99 @@ class ClosePopupBoundsTests(unittest.TestCase):
                     self.assertLessEqual(rect.bottom(), bar.top(), f"{ui_mode}/{position}")
                 finally:
                     sidebar.close()
+
+
+
+class ExpandedLogContainmentTests(unittest.TestCase):
+    """O Painel de Log expandido fica 100% DENTRO da curva do ``IslandPanel``.
+
+    Prova matemática via ``QPainterPath.contains()`` dos pontos críticos do
+    ``_response`` (cantos retos, ponto de 45 graus do arredondado e meio das
+    arestas), do campo de input e do ``NeonSendButton`` — zero vazamento pela
+    curva de raio 24 px, em Ilha e Notch (vertical e horizontal).
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _expanded(self, ui_mode, position):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        sidebar.expand()
+        sidebar._anim.stop()
+        sidebar.setGeometry(sidebar._target_rect(True))
+        APP.processEvents()
+        APP.processEvents()
+        return sidebar
+
+    def _assert_no_leak(self, sidebar, label):
+        path = _panel_path(sidebar)
+        panel = sidebar._panel
+        targets = (("_response", sidebar._response, 12),
+                   ("_input", sidebar._input, 17),
+                   ("_send_button", sidebar._send_button, 17))
+        for name, widget, radius in targets:
+            self.assertTrue(widget.isVisible(), f"{label}: {name} invisível")
+            for point in _corner_points_in_panel(panel, widget, radius):
+                self.assertTrue(
+                    path.contains(point),
+                    f"{label}: {name} vaza da curva em ({point.x():.1f}, {point.y():.1f})",
+                )
+        scrollbar = sidebar._response.verticalScrollBar()
+        if scrollbar is not None and scrollbar.isVisible():
+            for point in _corner_points_in_panel(panel, scrollbar, 3):
+                self.assertTrue(path.contains(point), f"{label}: scrollbar vaza em {point}")
+
+    def test_expanded_log_inside_panel_vertical(self):
+        for ui_mode in ("island", "drip"):
+            for position in ("middle_left", "middle_right"):
+                sidebar = self._expanded(ui_mode, position)
+                try:
+                    self._assert_no_leak(sidebar, f"{ui_mode}/{position}")
+                finally:
+                    sidebar.close()
+
+    def test_expanded_log_inside_panel_horizontal(self):
+        for ui_mode, position in (("island", "top_center"), ("island", "bottom_right"),
+                                  ("drip", "top_center"), ("drip", "bottom_right")):
+            sidebar = self._expanded(ui_mode, position)
+            try:
+                self._assert_no_leak(sidebar, f"{ui_mode}/{position}")
+            finally:
+                sidebar.close()
+
+    def test_content_is_inset_on_the_outer_side_in_vertical(self):
+        for ui_mode in ("island", "drip"):
+            for position in ("middle_left", "middle_right"):
+                sidebar = self._expanded(ui_mode, position)
+                try:
+                    margins = sidebar._content_layout.contentsMargins()
+                    if sidebar._header_on_right():
+                        self.assertGreaterEqual(margins.left(), 12, f"{ui_mode}/{position}")
+                        self.assertLessEqual(margins.right(), 6, f"{ui_mode}/{position}")
+                    else:
+                        self.assertGreaterEqual(margins.right(), 12, f"{ui_mode}/{position}")
+                        self.assertLessEqual(margins.left(), 6, f"{ui_mode}/{position}")
+                finally:
+                    sidebar.close()
+
+    def test_horizontal_content_margins_unchanged(self):
+        for ui_mode, position in (("island", "top_center"), ("drip", "bottom_left")):
+            cfg = _make_config(self._tmp.name, ui_mode, position)
+            sidebar = SidebarWindow(cfg, object())
+            sidebar.show()
+            APP.processEvents()
+            try:
+                margins = sidebar._content_layout.contentsMargins()
+                self.assertEqual((margins.left(), margins.top(), margins.right(), margins.bottom()),
+                                 (1, 0, 1, 0), f"{ui_mode}/{position}")
+            finally:
+                sidebar.close()
 
 
 

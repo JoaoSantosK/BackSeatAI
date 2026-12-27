@@ -45,6 +45,13 @@ from ui.tray import load_assistant_icon
 # Limite máximo de um QWidget (equivale a ``QWIDGETSIZE_MAX`` do Qt).
 _QWIDGETSIZE_MAX = 16777215
 
+#: Recesso (px) dos cantos do Painel de Log dentro da curva do ``IslandPanel``.
+#: Com ``radius = 24`` e ``border-radius`` 12 no ``_response``, 13 px mantém os
+#: cantos concêntricos (24 - 13 = 11 <= 12) sem vazar para fora do arredondado.
+_CONTENT_CORNER_INSET = 13
+#: Respiro (px) entre a coluna de 50 px e o Painel de Log no modo vertical.
+_CONTENT_INNER_GAP = 5
+
 
 # --------------------------------------------------------------------------- #
 # Geometria da barra (funções puras — testáveis sem instanciar a UI)
@@ -663,6 +670,7 @@ class SidebarWindow(QWidget):
         content_layout = QVBoxLayout(self._content)
         content_layout.setContentsMargins(1, 0, 1, 0)
         content_layout.setSpacing(6)
+        self._content_layout = content_layout
         self._response = QTextEdit()
         self._response.setReadOnly(True)
         self._response.document().setMaximumBlockCount(240)
@@ -964,6 +972,14 @@ class SidebarWindow(QWidget):
             self._dock_edge = dock_edge_for_position(pos, ui_mode)
             self._snap_edge = self._dock_edge
 
+    def _header_on_right(self) -> bool:
+        """True quando a coluna da barra fica no lado DIREITO (vertical Notch).
+
+        Usado tanto por ``_apply_layout`` quanto por ``_apply_content_padding``
+        para que o "lado externo" do Log siga sempre o lado real da barra.
+        """
+        return self._orientation == "vertical" and self._dock_edge == "right"
+
     def _apply_layout(self) -> None:
         """Alterna o layout entre linha (horizontal) e coluna (vertical).
 
@@ -972,8 +988,7 @@ class SidebarWindow(QWidget):
         orientação do ``AudioVisualizerWidget``.
         """
         vertical = self._orientation == "vertical"
-        dock_right = vertical and self._dock_edge == "right"
-        side_direction = QBoxLayout.Direction.RightToLeft if dock_right else QBoxLayout.Direction.LeftToRight
+        side_direction = QBoxLayout.Direction.RightToLeft if self._header_on_right() else QBoxLayout.Direction.LeftToRight
         self._header_layout.setDirection(
             QBoxLayout.Direction.TopToBottom if vertical else QBoxLayout.Direction.LeftToRight
         )
@@ -983,6 +998,7 @@ class SidebarWindow(QWidget):
         self._visualizer.set_orientation(self._orientation)
         self._center_header(vertical)
         self._apply_panel_padding()
+        self._apply_content_padding()
 
     def _center_header(self, vertical: bool) -> None:
         """Reseta constraints e alinha os 4 widgets no eixo perpendicular.
@@ -1007,6 +1023,20 @@ class SidebarWindow(QWidget):
         for widget in (self._icon_btn, self._visualizer, self._mute_btn, self._close_btn):
             self._header_layout.setAlignment(widget, alignment)
 
+    def _panel_margins(self) -> tuple[int, int, int, int]:
+        """Margens ``(left, top, right, bottom)`` do layout do ``IslandPanel``."""
+        if self._orientation == "vertical":
+            left = right = 0
+            top = bottom = 6
+            if self._dock_edge in ("left", "right"):
+                top += int(self._flare)
+                bottom += int(self._flare)
+        else:
+            # margem simétrica em X (>= flare) para as orelhas das pontas.
+            left = right = max(11, int(self._flare))
+            top = bottom = 7
+        return left, top, right, bottom
+
     def _apply_panel_padding(self) -> None:
         """Padding da casca — simétrico por eixo (nunca descentraliza).
 
@@ -1018,17 +1048,33 @@ class SidebarWindow(QWidget):
           em Y (topo/base); reservamos flare simétrico em Y (``top == bottom``) e
           o X fica simétrico (0, pois a coluna ocupa toda a largura do painel).
         """
-        if self._orientation == "vertical":
-            left = right = 0
-            top = bottom = 6
-            if self._dock_edge in ("left", "right"):
-                top += int(self._flare)
-                bottom += int(self._flare)
-        else:
-            # margem simétrica em X (>= flare) para as orelhas das pontas.
-            left = right = max(11, int(self._flare))
-            top = bottom = 7
+        left, top, right, bottom = self._panel_margins()
         self._panel_layout.setContentsMargins(left, top, right, bottom)
+
+    def _apply_content_padding(self) -> None:
+        """Recolhe o ``_content`` para DENTRO da curva arredondada do panel.
+
+        No modo vertical o Painel de Log fica ao lado da coluna de 50 px e ocupa
+        quase toda a altura do painel; sem inset os 4 cantos do ``_response`` (e a
+        barra de rolagem / input) vazam para fora da curva de raio 24 do
+        ``IslandPanel``. Reservamos ``_CONTENT_CORNER_INSET`` px no lado EXTERNO e
+        no topo/base (descontando o que o próprio ``_panel`` já reserva), e um
+        respiro pequeno no lado INTERNO (junto à coluna). O modo horizontal fica
+        exatamente como antes (as margens do painel já contêm os cantos).
+        """
+        if self._orientation != "vertical":
+            self._content_layout.setContentsMargins(1, 0, 1, 0)
+            return
+        _pleft, ptop, _pright, pbottom = self._panel_margins()
+        header_on_right = self._header_on_right()
+        outer = _CONTENT_CORNER_INSET
+        inner = _CONTENT_INNER_GAP
+        # Lado interno = junto à coluna de 50 px; lado externo = borda arredondada.
+        left = outer if header_on_right else inner
+        right = inner if header_on_right else outer
+        top = max(0, outer - ptop)
+        bottom = max(0, outer - pbottom)
+        self._content_layout.setContentsMargins(left, top, right, bottom)
 
     def _apply_theme_to_widgets(self) -> None:
         """Aplica a paleta em todos os subwidgets (visível em fundo claro ou escuro)."""
@@ -1038,7 +1084,7 @@ class SidebarWindow(QWidget):
         self._mute_btn.setIcon(self._microphone_icon(bool(getattr(self, "_muted", False))))
         self._mute_btn.setStyleSheet(self._mute_button_style())
         self._response.setStyleSheet(
-            "QTextEdit { background:%s; color:%s; border:1px solid %s; border-radius:10px; padding:8px; "
+            "QTextEdit { background:%s; color:%s; border:1px solid %s; border-radius:12px; padding:8px; "
             "selection-background-color:%s; selection-color:%s; } "
             "QScrollBar:vertical { background:%s; width:7px; margin:2px; } "
             "QScrollBar::handle:vertical { background:%s; border-radius:3px; min-height:20px; } "
