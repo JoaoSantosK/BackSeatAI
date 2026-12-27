@@ -156,6 +156,12 @@ class ThemePalette:
     ui_mode: str
     # Cor de texto/ícone garantidamente legível sobre ``secondary`` (botão de envio).
     on_secondary: str
+    # Acento visível sobre ``primary``: a própria ``secondary`` quando contrasta
+    # (>= 3:1) e, caso contrário, o ``foreground`` (WCAG >= 4.5:1). Nunca "some".
+    accent_on_primary: str
+    # Cor base da borda em repouso (deriva de ``accent_on_primary``) para que a
+    # troca da cor secundária fique perceptível na casca mesmo quando ociosa.
+    border_idle: str
 
 
 def _to_rgb(hex_color: str) -> Tuple[int, int, int]:
@@ -212,6 +218,17 @@ def build_theme_palette(
 
     on_secondary = pick_contrasting_foreground(secondary)
 
+    # Acento realmente visível sobre o fundo: respeita a secundária escolhida
+    # quando ela contrasta (>= 3:1); senão cai no foreground (WCAG >= 4.5:1),
+    # garantindo que nenhum controle fique invisível (ex.: branco sobre branco).
+    if contrast_ratio(primary, secondary) >= 3.0:
+        accent_on_primary = secondary
+    else:
+        accent_on_primary = foreground
+    # A borda em repouso usa a MESMA cor-base do acento (o painel aplica alpha),
+    # para a cor secundária refletir na casca mesmo quando ociosa.
+    border_idle = accent_on_primary
+
     return ThemePalette(
         primary=primary,
         secondary=secondary,
@@ -221,5 +238,27 @@ def build_theme_palette(
         surface_elevated=surface_elevated,
         ui_mode=mode,
         on_secondary=on_secondary,
+        accent_on_primary=accent_on_primary,
+        border_idle=border_idle,
     )
+
+
+# Cor de alerta do microfone mutado, sempre com contraste garantido em ``primary``.
+MUTED_ALERT_COLOR = "#EF4444"
+MUTED_ALERT_DARK = "#B91C1C"  # variação escura para fundos claros
+MUTED_ALERT_LIGHT = "#FCA5A5"  # variação clara para fundos escuros/vermelhos
+
+
+def muted_alert_color(primary_hex: str) -> str:
+    """Cor de alerta (mic mutado) legível sobre ``primary_hex``.
+
+    Usa ``#EF4444`` quando contrasta (>= 3:1); senão ``#B91C1C`` sobre fundo
+    claro ou ``#FCA5A5`` sobre fundo escuro/vermelho.
+    """
+    primary = normalize_hex_color(primary_hex, fallback=DEFAULT_PRIMARY_COLOR) or DEFAULT_PRIMARY_COLOR
+    if contrast_ratio(primary, MUTED_ALERT_COLOR) >= 3.0:
+        return MUTED_ALERT_COLOR
+    # Fundo claro -> vermelho escuro; fundo escuro/vermelho -> vermelho claro.
+    return MUTED_ALERT_LIGHT if _is_dark(primary) else MUTED_ALERT_DARK
+
 

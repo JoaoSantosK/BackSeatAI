@@ -17,6 +17,9 @@ from core.theme import (
     ThemePalette,
     build_theme_palette,
     mix_colors,
+    muted_alert_color,
+    pick_contrasting_foreground,
+    relative_luminance,
 )
 from ui.tray import load_assistant_icon
 
@@ -169,9 +172,24 @@ class AudioVisualizerWidget(QWidget):
         self.setFixedSize(104, 30)
 
     def apply_theme(self, palette: ThemePalette) -> None:
-        """Aplica a paleta atual (barras em escuta/fala usam ``secondary``)."""
+        """Aplica a paleta atual (barras seguem o acento visível sobre o fundo)."""
         self._palette = palette
         self.update()
+
+    def _bar_color(self, state: str) -> QColor:
+        """Cor de uma barra para o estado dado (fonte única usada no paintEvent).
+
+        Ativo (``listening``/``speaking``/``processing``): acento opaco (alpha 255).
+        Repouso (``idle``/``muted``): acento com alpha reduzido (~135), garantindo
+        visibilidade tanto em fundo escuro quanto branco e reagindo ao vivo à
+        troca da cor secundária.
+        """
+        accent = QColor(self._palette.accent_on_primary)
+        if state in {"listening", "speaking", "processing"}:
+            accent.setAlpha(255)
+            return accent
+        accent.setAlpha(135 if state == "idle" else 120)
+        return accent
 
     def set_state(self, state: str) -> None:
         self._state = state if state in {"idle", "muted", "listening", "processing", "speaking"} else "idle"
@@ -210,16 +228,14 @@ class AudioVisualizerWidget(QWidget):
         start = (self.width() - total) / 2
         cy = self.height() / 2
         painter.setPen(Qt.PenStyle.NoPen)
-        secondary = QColor(self._palette.secondary)
-        idle = QColor(self._palette.muted_foreground)
-        muted_color = QColor(mix_colors(self._palette.muted_foreground, self._palette.primary, 0.55))
+        active_color = self._bar_color("listening")
         for index, height in enumerate(self._heights):
             height = max(3.0, min(self.height() - 2.0, height))
             x = start + index * (width + spacing)
             rect = QRect(int(x), int(cy - height / 2), width, int(height))
             if self._state in {"listening", "speaking"}:
                 for halo_width, alpha in ((width + 4, 45), (width + 2, 110)):
-                    halo_color = QColor(secondary)
+                    halo_color = QColor(active_color)
                     halo_color.setAlpha(alpha)
                     painter.setBrush(halo_color)
                     halo = QRect(
@@ -229,14 +245,12 @@ class AudioVisualizerWidget(QWidget):
                         int(height),
                     )
                     painter.drawRoundedRect(halo, halo_width / 2, halo_width / 2)
-                color = QColor(secondary)
+                color = QColor(active_color)
             elif self._state == "processing":
                 wave = max(0.0, 1.0 - abs(index - self._phase) / 3.0)
-                color = QColor(secondary).lighter(100 + int(35 * wave))
-            elif self._state == "muted":
-                color = muted_color
+                color = self._bar_color("processing").lighter(100 + int(35 * wave))
             else:
-                color = idle
+                color = self._bar_color(self._state)
             painter.setBrush(color)
             painter.drawRoundedRect(rect, width / 2, width / 2)
 
@@ -278,21 +292,21 @@ class NeonSendButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         bounds = self.rect().adjusted(3, 3, -3, -3)
-        secondary = QColor(self._palette.secondary)
-        on_secondary = QColor(self._palette.on_secondary)
+        accent = QColor(self._palette.accent_on_primary)
+        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
         if self._ready:
             glow_alpha = 90 if self._hovered else 55
             for inset, alpha in ((-2, glow_alpha), (0, glow_alpha + 35)):
                 halo = bounds.adjusted(inset, inset, -inset, -inset)
                 painter.setPen(Qt.PenStyle.NoPen)
-                halo_color = QColor(secondary)
+                halo_color = QColor(accent)
                 halo_color.setAlpha(min(190, alpha))
                 painter.setBrush(halo_color)
                 painter.drawEllipse(halo)
-            fill = secondary.lighter(120) if self.isDown() else secondary
-            icon = on_secondary
+            fill = accent.lighter(120) if self.isDown() else accent
+            icon = on_accent
             button_bounds = bounds.adjusted(3, 3, -3, -3)
-            pen = QPen(secondary, 1)
+            pen = QPen(accent, 1)
         else:
             fill = QColor(self._palette.surface_elevated)
             icon = QColor(self._palette.muted_foreground)
@@ -348,24 +362,24 @@ class CircularCloseButton(QPushButton):
         radius = diameter / 2.0
         bounds = QRectF(cx - radius, cy - radius, diameter, diameter)
         pressed = self.isDown()
-        secondary = QColor(self._palette.secondary)
+        accent = QColor(self._palette.accent_on_primary)
+        accent_soft = QColor(accent)
+        accent_soft.setAlpha(150)
+        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
         surface = QColor(self._palette.surface_elevated)
-        border_inactive = QColor(self._palette.border_inactive)
         foreground = QColor(self._palette.foreground)
-        muted = QColor(self._palette.muted_foreground)
-        on_secondary = QColor(self._palette.on_secondary)
         if pressed:
-            fill, border, icon = secondary, secondary, on_secondary
+            fill, border, icon = accent, accent, on_accent
         elif self._hovered:
-            fill = QColor(mix_colors(self._palette.surface_elevated, self._palette.secondary, 0.35))
-            border, icon = secondary, foreground
+            fill = QColor(mix_colors(self._palette.surface_elevated, self._palette.accent_on_primary, 0.35))
+            border, icon = accent, foreground
             painter.setPen(Qt.PenStyle.NoPen)
-            halo = QColor(secondary)
+            halo = QColor(accent)
             halo.setAlpha(95)
             painter.setBrush(halo)
             painter.drawEllipse(bounds.adjusted(-1, -1, 1, 1))
         else:
-            fill, border, icon = surface, border_inactive, muted
+            fill, border, icon = surface, accent_soft, foreground
         painter.setPen(QPen(border, 1))
         painter.setBrush(fill)
         painter.drawEllipse(bounds)
@@ -433,14 +447,19 @@ class IslandPanel(QFrame):
 
         border_path = build_panel_border_path(rect, self._dock_edge, self._radius, self._flare)
         painter.setBrush(Qt.BrushStyle.NoBrush)
+        accent = QColor(self._palette.accent_on_primary)
         if self._active:
-            glow = QColor(self._palette.secondary)
-            glow.setAlpha(70)
+            glow = QColor(accent)
+            glow.setAlpha(80)
             painter.setPen(QPen(glow, 4))
             painter.drawPath(border_path)
-            painter.setPen(QPen(QColor(self._palette.secondary), 2))
+            painter.setPen(QPen(accent, 2))
         else:
-            painter.setPen(QPen(QColor(self._palette.border_inactive), 1))
+            # Repouso: acento visível (alpha ~160) para a cor secundária refletir
+            # na casca mesmo quando ociosa.
+            rest = QColor(self._palette.border_idle)
+            rest.setAlpha(160)
+            painter.setPen(QPen(rest, 1))
         painter.drawPath(border_path)
 
 
@@ -712,18 +731,31 @@ class SidebarWindow(QWidget):
         if muted or self._visualizer._state == "muted":
             self._visualizer.set_state("muted" if muted else "idle")
 
+    def _mute_icon_color(self, muted: bool) -> str:
+        """Cor do ícone do microfone, com contraste garantido sobre ``primary``.
+
+        Desmutado: acento visível (a secundária quando contrasta; senão o
+        fallback WCAG ``foreground``). Mutado: cor de alerta com contraste
+        garantido (nunca desaparece em fundo branco).
+        """
+        if muted:
+            return muted_alert_color(self._palette.primary)
+        return self._palette.accent_on_primary
+
     def _mute_button_style(self) -> str:
+        """Estilo do botão de mute derivado SEMPRE da paleta atual (sem hardcode)."""
         p = self._palette
         if self._muted:
+            muted = muted_alert_color(p.primary)
             return (
-                "QPushButton { color:%s; background:%s; border:1px solid %s; "
-                "border-radius:15px; font-size:16px; }"
-                % (p.muted_foreground, p.surface_elevated, p.border_inactive)
+                "QPushButton { background:%s; border:1px solid %s; border-radius:15px; } "
+                "QPushButton:hover { border-color:%s; }"
+                % (p.surface_elevated, muted, muted)
             )
         return (
-            "QPushButton { color:%s; background:transparent; border:1px solid transparent; "
-            "border-radius:15px; font-size:16px; } QPushButton:hover { background:%s; }"
-            % (p.foreground, p.surface_elevated)
+            "QPushButton { background:transparent; border:1px solid transparent; border-radius:15px; } "
+            "QPushButton:hover { background:%s; border-color:%s; }"
+            % (p.surface_elevated, p.accent_on_primary)
         )
 
     def _microphone_icon(self, muted: bool) -> QIcon:
@@ -731,7 +763,7 @@ class SidebarWindow(QWidget):
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QColor(self._palette.muted_foreground if muted else self._palette.foreground))
+        painter.setPen(QColor(self._mute_icon_color(muted)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRect(12, 5, 8, 15), 4, 4)
         painter.drawArc(QRect(8, 10, 16, 15), 180 * 16, 180 * 16)
@@ -785,6 +817,9 @@ class SidebarWindow(QWidget):
     def _apply_theme_to_widgets(self) -> None:
         """Aplica a paleta em todos os subwidgets (visível em fundo claro ou escuro)."""
         p = self._palette
+        # Regenera o ícone do microfone com a paleta ATUAL. Corrige o bug do ícone
+        # herdado (claro) que sumia ao trocar para fundo claro/branco em tempo real.
+        self._mute_btn.setIcon(self._microphone_icon(bool(getattr(self, "_muted", False))))
         self._mute_btn.setStyleSheet(self._mute_button_style())
         self._response.setStyleSheet(
             "QTextEdit { background:%s; color:%s; border:1px solid %s; border-radius:10px; padding:8px; "
@@ -798,7 +833,7 @@ class SidebarWindow(QWidget):
         self._input.setStyleSheet(
             "QLineEdit { background:%s; color:%s; border:1px solid %s; border-radius:17px; padding:0 12px; } "
             "QLineEdit:focus { border:1.5px solid %s; }"
-            % (p.surface_elevated, p.foreground, p.border_inactive, p.secondary)
+            % (p.surface_elevated, p.foreground, p.border_inactive, p.accent_on_primary)
         )
         self._send_button.apply_theme(p)
         self._close_btn.apply_theme(p)
@@ -807,20 +842,17 @@ class SidebarWindow(QWidget):
     def _update_visuals(self) -> None:
         p = self._palette
         active = getattr(self._visualizer, "_state", "idle") in {"listening", "speaking"}
-        icon = load_assistant_icon(self.config.get("custom_icon_path", ""), p.on_secondary if active else p.muted_foreground)
+        icon = load_assistant_icon(self.config.get("custom_icon_path", ""), p.foreground)
         self._icon_btn.setIcon(icon)
-        if active:
-            self._icon_btn.setStyleSheet(
-                "QPushButton { background:%s; border:1px solid %s; border-radius:16px; } "
-                "QPushButton:hover { background:%s; border-color:%s; }"
-                % (p.secondary, p.secondary, p.secondary, p.secondary)
-            )
-        else:
-            self._icon_btn.setStyleSheet(
-                "QPushButton { background:%s; border:1px solid %s; border-radius:16px; } "
-                "QPushButton:hover { background:%s; }"
-                % (p.surface_elevated, p.border_inactive, mix_colors(p.surface_elevated, p.secondary, 0.25))
-            )
+        accent = p.accent_on_primary
+        # Fundo claro: "pill" sutil atrás do ícone para ele não apagar em branco.
+        icon_bg = mix_colors(p.primary, "#000000", 0.12) if relative_luminance(p.primary) > 0.5 else p.surface_elevated
+        border_width = 2 if active else 1
+        self._icon_btn.setStyleSheet(
+            "QPushButton { background:%s; border:%dpx solid %s; border-radius:16px; } "
+            "QPushButton:hover { background:%s; border-color:%s; }"
+            % (icon_bg, border_width, accent, mix_colors(icon_bg, accent, 0.25), accent)
+        )
         name = self.config.get("assistant_name", "BackseatAI")
         self.setWindowTitle(name)
 
@@ -843,4 +875,7 @@ class SidebarWindow(QWidget):
             flags &= ~Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self._update_visuals()
+        # Repaint imediato garantido em todos os controles (hot-reload visível).
+        for widget in (self._panel, self._visualizer, self._mute_btn, self._close_btn, self._icon_btn):
+            widget.update()
         self.show()

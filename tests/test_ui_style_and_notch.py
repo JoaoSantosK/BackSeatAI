@@ -32,6 +32,7 @@ from core.theme import (
     hex_to_rgb,
     is_valid_hex_color,
     mix_colors,
+    muted_alert_color,
     normalize_hex_color,
     pick_contrasting_foreground,
     relative_luminance,
@@ -154,6 +155,30 @@ class ThemeModuleTests(unittest.TestCase):
         self.assertEqual(mix_colors("#000000", "#FFFFFF", 0.5), "#808080")
         self.assertEqual(mix_colors("#000000", "#FFFFFF", -5.0), "#000000")
         self.assertEqual(mix_colors("x", "y", 2.0), DEFAULT_SECONDARY_COLOR)
+
+    def test_accent_on_primary_respects_visible_secondary(self):
+        # Secundária com contraste suficiente é usada exatamente como escolhida.
+        self.assertEqual(build_theme_palette("#F4F4F5", "#EF4444").accent_on_primary, "#EF4444")
+        self.assertEqual(build_theme_palette("#F4F4F5", "#09090B").accent_on_primary, "#09090B")
+        self.assertEqual(build_theme_palette("#09090B", "#3B82F6").accent_on_primary, "#3B82F6")
+
+    def test_accent_on_primary_falls_back_when_invisible(self):
+        # Branco sobre branco: nunca fica invisível -> cai num escuro WCAG.
+        pal = build_theme_palette("#FFFFFF", "#FFFFFF")
+        self.assertEqual(pal.accent_on_primary, "#09090B")
+        self.assertNotEqual(pal.accent_on_primary, pal.primary)
+        self.assertGreaterEqual(contrast_ratio(pal.primary, pal.accent_on_primary), 4.5)
+        # E o border_idle acompanha o acento (reflete a secundária/troca ao vivo).
+        self.assertEqual(pal.border_idle, pal.accent_on_primary)
+        self.assertEqual(build_theme_palette("#F4F4F5", "#EF4444").border_idle, "#EF4444")
+
+    def test_muted_alert_color_always_visible(self):
+        for primary in ("#FFFFFF", "#F4F4F5", "#09090B", "#27272A"):
+            color = muted_alert_color(primary)
+            self.assertNotEqual(color.upper(), primary.upper())
+            self.assertGreaterEqual(contrast_ratio(primary, color), 3.0)
+        # Fundo vermelho (secundária vermelha): usa a variação clara, não o mesmo vermelho.
+        self.assertEqual(muted_alert_color("#EF4444").upper(), "#FCA5A5")
 
 
 class ConfigRetrocompatTests(unittest.TestCase):
@@ -515,6 +540,56 @@ class SettingsDialogStyleUITests(unittest.TestCase):
                 self.assertEqual(reloaded.get("island_color_secondary"), "#FFFFFF")
             finally:
                 dlg.close()
+
+
+class AccentVisibilityUITests(unittest.TestCase):
+    """Garante que a cor secundária fica visível em tempo real (repouso incluso)."""
+
+    def tearDown(self):
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None:
+            sidebar.close()
+
+    def test_mic_visualizer_and_border_follow_secondary_on_white(self):
+        _config, self.sidebar = _make_sidebar("island", "top_center", "#FFFFFF", "#EF4444")
+        sidebar = self.sidebar
+        self.assertEqual(sidebar._palette.accent_on_primary, "#EF4444")
+        # Microfone DESMUTADO: ícone realmente desenhado no acento (vermelho).
+        sidebar.set_muted(False)
+        self.assertEqual(sidebar._mute_icon_color(False), "#EF4444")
+        img = sidebar._microphone_icon(False).pixmap(32, 32).toImage()
+        sample = img.pixelColor(12, 12)
+        self.assertNotEqual(sample.alpha(), 0)          # não é transparente/apagado
+        self.assertGreater(sample.red(), sample.blue())  # vermelho dominante
+        # Microfone MUTADO: alerta com contraste garantido (nunca branco sobre branco).
+        sidebar.set_muted(True)
+        muted = sidebar._mute_icon_color(True)
+        self.assertNotEqual(muted.upper(), "#FFFFFF")
+        self.assertGreaterEqual(contrast_ratio("#FFFFFF", muted), 3.0)
+        # Sanfona: repouso usa o acento (alpha ~135); ativo em alpha 255.
+        sidebar.set_state("idle")
+        self.assertEqual(sidebar._visualizer._bar_color("idle").name().upper(), "#EF4444")
+        self.assertEqual(sidebar._visualizer._bar_color("idle").alpha(), 135)
+        self.assertEqual(sidebar._visualizer._bar_color("listening").alpha(), 255)
+        # Borda em repouso da casca reflete o acento (troca visível sem falar).
+        self.assertEqual(sidebar._palette.border_idle.upper(), "#EF4444")
+
+    def test_switching_secondary_to_white_never_matches_background(self):
+        config, self.sidebar = _make_sidebar("island", "top_center", "#FFFFFF", "#EF4444")
+        sidebar = self.sidebar
+        red_icon = sidebar._microphone_icon(False).pixmap(32, 32).toImage()
+        # Secundária branca sobre primária branca -> fallback automático escuro.
+        config.set("island_color_secondary", "#FFFFFF")
+        sidebar.set_muted(False)
+        sidebar.apply_settings()
+        self.assertEqual(sidebar._palette.accent_on_primary, "#09090B")
+        self.assertNotEqual(sidebar._mute_icon_color(False).upper(), "#FFFFFF")
+        self.assertNotEqual(sidebar._visualizer._bar_color("idle").name().upper(), "#FFFFFF")
+        self.assertEqual(sidebar._visualizer._bar_color("idle").alpha(), 135)
+        self.assertNotEqual(sidebar._palette.border_idle.upper(), "#FFFFFF")
+        # O ícone do microfone é REGERADO no hot-reload (não fica com a cor antiga).
+        dark_icon = sidebar._microphone_icon(False).pixmap(32, 32).toImage()
+        self.assertNotEqual(red_icon, dark_icon)
 
 
 class VersionLiteralTests(unittest.TestCase):
