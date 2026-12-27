@@ -430,11 +430,17 @@ class LaunchInstallerTests(unittest.TestCase):
                     "/SUPPRESSMSGBOXES",
                     "/NORESTART",
                     "/CLOSEAPPLICATIONS",
+                    "/FORCECLOSEAPPLICATIONS",
+                    "/SP-",
                     f"/LOG={log_file}",
                 ],
             )
             self.assertEqual(kwargs["creationflags"], 0x8 | 0x200)
             self.assertTrue(kwargs["close_fds"])
+            # Env sanitizado (anti-herança do bootloader PyInstaller antigo).
+            self.assertIn("env", kwargs)
+            self.assertNotIn("_MEIPASS", kwargs["env"])
+            self.assertNotIn("_MEIPASS2", kwargs["env"])
 
     def test_windows_explicit_log_path_argument(self):
         with tempfile.TemporaryDirectory() as tmp:

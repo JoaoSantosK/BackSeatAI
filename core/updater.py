@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -53,6 +54,15 @@ TRUSTED_HOST_SUFFIX = ".githubusercontent.com"
 INSTALLER_NAME = "BackSeatAI-Setup.exe"
 SUMS_NAME = "SHA256SUMS.txt"
 UPDATE_DIR_NAME = "BackSeatAI-Updater"
+#: Nome do executável do bundle PyInstaller ``--onedir`` (Windows).
+WINDOWS_EXE_NAME = "BackseatAI.exe"
+#: Subdiretório do bundle ``--onedir`` que precisa existir na pasta validada.
+WINDOWS_INTERNAL_DIRNAME = "_internal"
+#: Log estruturado do auto-updater (``%APPDATA%\\BackseatAI\\logs\\update.log``).
+UPDATE_LOG_NAME = "update.log"
+#: Tentativas automáticas toleradas para a MESMA versão-alvo antes de o popup
+#: automático ser suspenso e a UI oferecer apenas a página da Release.
+MAX_UPDATE_ATTEMPTS = 2
 # Asset Linux (mesmo nome contratual de build.py/CI). Importado de
 # ``core.updater_linux`` para manter uma única fonte de verdade, com fallback
 # defensivo caso o módulo não possa ser importado.
@@ -447,6 +457,53 @@ def download_and_verify_installer(
 # --------------------------------------------------------------------------- #
 # Execução do instalador (Windows)
 # --------------------------------------------------------------------------- #
+def windows_install_dir(executable: str | Path | None = None) -> Path:
+    """Diretório do bundle congelado no Windows: pasta do executável atual.
+
+    Espelha :func:`core.updater_linux.detect_linux_install_dir` — o alvo do
+    instalador passa a ser, por construção, a pasta do binário que está rodando
+    (via ``/DIR=``) e não ``DefaultDirName``/``UsePreviousAppDir``, impedindo
+    que o update seja aplicado em uma cópia paralela e o app reabra na versão
+    antiga (loop de atualização).
+    """
+    target = executable if executable is not None else sys.executable
+    return Path(target).resolve().parent
+
+
+def validate_windows_install_dir(install_dir: Path) -> tuple[bool, Optional[str]]:
+    """Valida que ``install_dir`` é um bundle BackSeatAI gravável (Windows).
+
+    Devolve ``(True, None)`` ou ``(False, reason)`` com os mesmos códigos
+    estáveis consumidos pela UI no fluxo Linux (``ui/update_dialog.py``):
+
+    - ``"invalid_install_dir"``: não é diretório, não contém o executável
+      ``BackseatAI.exe`` (comparação case-insensitive) ou não tem a pasta
+      ``_internal``.
+    - ``"no_write_permission"``: sem permissão real de escrita (probe real de
+      criação/remoção de arquivo, nunca ``os.access``).
+    """
+    directory = Path(install_dir)
+    if not directory.is_dir():
+        return (False, "invalid_install_dir")
+    expected_exe = WINDOWS_EXE_NAME.lower()
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return (False, "invalid_install_dir")
+    has_exe = any(
+        entry.is_file() and entry.name.lower() == expected_exe for entry in entries
+    )
+    if not has_exe:
+        return (False, "invalid_install_dir")
+    if not (directory / WINDOWS_INTERNAL_DIRNAME).is_dir():
+        return (False, "invalid_install_dir")
+    from core import updater_linux  # noqa: PLC0415 - reutiliza o probe de escrita real
+
+    if not updater_linux._probe_write(directory):  # noqa: SLF001 - helper compartilhado
+        return (False, "no_write_permission")
+    return (True, None)
+
+
 def installer_log_path() -> Optional[Path]:
     """Caminho do log do Inno Setup para diagnóstico (best-effort).
 
@@ -465,14 +522,206 @@ def installer_log_path() -> Optional[Path]:
         return None
 
 
-def launch_silent_installer(installer_path, log_path=None) -> bool:
+def update_log_path() -> Optional[Path]:
+    """Caminho do log estruturado do auto-updater (best-effort).
+
+    ``<config_dir>/logs/update.log`` (no Windows congelado:
+    ``%APPDATA%\\BackseatAI\\logs\\update.log``). Devolve ``None`` fora do
+    pacote congelado (dev/testes — mantém a suíte hermética) ou quando o
+    diretório não pode ser criado. Nunca bloqueia o update.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    try:
+        from core.config_manager import get_config_dir  # noqa: PLC0415
+
+        directory = Path(get_config_dir()) / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / UPDATE_LOG_NAME
+    except Exception:  # noqa: BLE001 - log opcional
+        return None
+
+
+def log_update_event(message: str, *, path: Optional[Path] = None) -> None:
+    """Anexa uma linha timestampada ao ``update.log`` (best-effort, nunca levanta)."""
+    target = Path(path) if path is not None else update_log_path()
+    if target is None:
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "a", encoding="utf-8", errors="replace") as handle:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            handle.write(f"[{stamp}] {message}\n")
+    except (OSError, ValueError):
+        pass
+
+
+def update_logs_dir(
+    platform_name: Optional[str] = None, log_path=None
+) -> Optional[Path]:
+    """Pasta de logs do auto-update (alvo do botão "Abrir pasta de logs").
+
+    - Windows: pasta de :func:`installer_log_path`
+      (``%APPDATA%\\BackseatAI\\logs``).
+    - Linux/outros: pasta do ``log_path`` informado; na falta dele, o
+      :func:`update_dir` (``%TEMP%/BackSeatAI-Updater``), onde o helper grava
+      ``linux-updater.log``.
+
+    Garante a criação do diretório em best-effort e devolve ``None`` quando não
+    é possível resolver/criar a pasta (nunca levanta).
+    """
+    resolved = (platform_name or sys.platform).lower()
+    candidate: Optional[Path] = None
+    if resolved == "win32":
+        installer_log = installer_log_path()
+        if installer_log is not None:
+            candidate = Path(installer_log).parent
+    elif log_path:
+        raw = Path(log_path)
+        try:
+            candidate = raw if raw.is_dir() else raw.parent
+        except OSError:
+            candidate = raw.parent
+    else:
+        try:
+            candidate = update_dir()
+        except (OSError, ValueError):
+            candidate = None
+    if candidate is None:
+        return None
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return candidate
+
+
+def _install_dir_argument(install_dir) -> str:
+    """Normaliza a pasta para ``/DIR=`` (sem aspas literais embutidas).
+
+    Remove barras finais (``C:\\App\\`` -> ``C:\\App``) preservando a raiz de
+    drive (``C:`` -> ``C:\\``). O quoting padrão do ``subprocess.Popen`` no
+    Windows cuida de espaços e caracteres especiais.
+    """
+    text = str(install_dir).strip()
+    cleaned = text.rstrip("\\/")
+    if len(cleaned) == 2 and cleaned[1] == ":":
+        return cleaned + "\\"
+    if not cleaned:
+        return text
+    return cleaned
+
+
+def build_installer_args(
+    installer_path,
+    *,
+    install_dir: Optional[Path] = None,
+    log_path: Optional[Path] = None,
+) -> list[str]:
+    """Monta a linha de comando do Inno Setup silencioso (função pura).
+
+    Flags fixas: ``/SILENT``, ``/SUPPRESSMSGBOXES``, ``/NORESTART``,
+    ``/CLOSEAPPLICATIONS``, ``/FORCECLOSEAPPLICATIONS``, ``/SP-``.
+    ``/DIR=`` fixa o alvo na pasta do executável em execução (nunca em uma
+    cópia paralela) e ``/LOG=`` aponta o log do Inno para diagnóstico. Os
+    valores vão SEM aspas literais: o ``subprocess`` faz o quoting do Windows.
+    """
+    args = [
+        str(installer_path),
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NORESTART",
+        "/CLOSEAPPLICATIONS",
+        "/FORCECLOSEAPPLICATIONS",
+        "/SP-",
+    ]
+    if install_dir is not None:
+        args.append(f"/DIR={_install_dir_argument(install_dir)}")
+    if log_path:
+        args.append(f"/LOG={log_path}")
+    return args
+
+
+def _sanitized_installer_env(env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """``env`` limpo para o Setup: remove ``_MEIPASS*``/``PYTHON*`` herdados.
+
+    Reutiliza :func:`core.updater_linux.build_clean_restart_env` (mesmo
+    sanitizador do helper Linux) para que o Setup e o ``[Run]`` do Inno não
+    herdem variáveis do bootloader PyInstaller antigo. Em falha do import,
+    devolve o ambiente original.
+    """
+    source = dict(os.environ if env is None else env)
+    try:
+        from core.updater_linux import build_clean_restart_env  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - nunca impede o update
+        return source
+    return build_clean_restart_env(source)
+
+
+_INSTALLER_FAILURE_KEYWORDS = (
+    "error",
+    "failed",
+    "failure",
+    "abort",
+    "cancel",
+    "unable",
+    "cannot",
+    "could not",
+)
+
+
+def _read_text_tolerant(path: Path) -> str:
+    """Lê texto tolerando ``utf-8`` e ``cp1252`` (log do Inno no Windows)."""
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def summarize_installer_log(log_path) -> tuple[str, str]:
+    """Resume o log do Inno Setup em ``("succeeded"|"failed"|"missing", detalhe)``.
+
+    - ``("missing", "")``: caminho ausente, vazio ou ilegível.
+    - ``("succeeded", "")``: o log contém ``Installation process succeeded.``.
+    - ``("failed", resumo)``: última linha com indício de erro/abort (ou a
+      última linha não-vazia, quando o Setup morreu antes de concluir).
+    """
+    if not log_path:
+        return ("missing", "")
+    path = Path(log_path)
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return ("missing", "")
+        text = _read_text_tolerant(path)
+    except OSError:
+        return ("missing", "")
+    if not text.strip():
+        return ("missing", "")
+    if "Installation process succeeded." in text:
+        return ("succeeded", "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    summary = ""
+    for line in lines:
+        lowered = line.lower()
+        if any(keyword in lowered for keyword in _INSTALLER_FAILURE_KEYWORDS):
+            summary = line
+    if not summary:
+        summary = lines[-1] if lines else ""
+    return ("failed", summary[:300])
+
+
+def launch_silent_installer(
+    installer_path, log_path=None, install_dir: Optional[Path] = None
+) -> bool:
     """Executa o instalador Inno Setup em modo silencioso (somente Windows).
 
     Nunca copia o instalador para ``{appdir}`` nem passa ``/DMyAppVersion`` em
     runtime: o processo é desacoplado para o app encerrar limpo enquanto o
-    instalador inicia. Quando um caminho de log está disponível (por padrão
-    :func:`installer_log_path`), passa ``/LOG=<caminho>`` para diagnóstico real
-    de qualquer falha do Inno Setup.
+    instalador inicia. ``install_dir`` vira ``/DIR=<pasta>`` (alvo = pasta do
+    executável em execução) e ``log_path`` (por padrão
+    :func:`installer_log_path`) vira ``/LOG=<caminho>``. O ambiente é sanitizado
+    antes do ``Popen`` e cada lançamento é registrado no ``update.log``.
     """
     if sys.platform != "win32":
         raise RuntimeError(
@@ -484,18 +733,19 @@ def launch_silent_installer(installer_path, log_path=None) -> bool:
     creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0
     )
-    args = [
-        str(path),
-        "/SILENT",
-        "/SUPPRESSMSGBOXES",
-        "/NORESTART",
-        "/CLOSEAPPLICATIONS",
-    ]
     if log_path is None:
         log_path = installer_log_path()
-    if log_path:
-        args.append(f"/LOG={log_path}")
-    subprocess.Popen(args, creationflags=creationflags, close_fds=True)
+    args = build_installer_args(path, install_dir=install_dir, log_path=log_path)
+    env = _sanitized_installer_env()
+    meipass_stripped = "_MEIPASS" not in env
+    target_dir = (
+        _install_dir_argument(install_dir) if install_dir is not None else "default"
+    )
+    log_update_event(
+        f"launch installer: {' '.join(args)} | install_dir={target_dir}"
+        f" | _MEIPASS_stripped={meipass_stripped}"
+    )
+    subprocess.Popen(args, creationflags=creationflags, close_fds=True, env=env)
     return True
 
 
@@ -519,14 +769,22 @@ def can_apply_in_place_update(
       pasta sem permissão real de escrita.
     - ``"unsupported_os"``: SO sem fluxo de aplicação definido.
 
-    Windows congela o comportamento histórico (``(True, None)`` quando frozen).
+    No Windows valida o bundle da pasta do executável atual (paridade com o
+    Linux): sem ``BackseatAI.exe``/``_internal`` graváveis o update de 1 clique
+    é recusado em favor do link da Release, em vez de instalar em outra pasta e
+    deixar o app preso na versão antiga.
     """
     resolved_platform = (platform_name or sys.platform).lower()
     is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
     if not is_frozen:
         return (False, "dev_mode")
     if resolved_platform == "win32":
-        return (True, None)
+        target = (
+            Path(install_dir)
+            if install_dir is not None
+            else windows_install_dir()
+        )
+        return validate_windows_install_dir(target)
     if resolved_platform.startswith("linux"):
         from core import updater_linux  # noqa: PLC0415 - import preguiçoso
 
@@ -541,23 +799,131 @@ def can_apply_in_place_update(
     return (False, "unsupported_os")
 
 
-def apply_downloaded_update_asset(asset_path, log_path=None):
+def apply_downloaded_update_asset(asset_path, log_path=None, install_dir=None):
     """Aplica um asset já baixado e verificado, despachando por plataforma.
 
-    - Windows: dispara o Inno Setup silencioso (:func:`launch_silent_installer`).
+    - Windows: dispara o Inno Setup silencioso (:func:`launch_silent_installer`)
+      com ``/DIR=`` apontando para ``install_dir`` (pasta do executável em
+      execução) — paridade com o alvo do helper Linux.
     - Linux: extrai e dispara o helper POSIX desacoplado que espera o PID atual
-      encerrar e faz a troca atômica do bundle.
+      encerrar e faz a troca atômica do bundle (o alvo é sempre detectado do
+      próprio executável, ``core.updater_linux.detect_linux_install_dir``).
     - Outros SOs: ``RuntimeError``.
     """
     path = Path(asset_path)
     if sys.platform == "win32":
-        return launch_silent_installer(path, log_path=log_path)
+        return launch_silent_installer(
+            path, log_path=log_path, install_dir=install_dir
+        )
     if sys.platform.startswith("linux"):
         from core import updater_linux  # noqa: PLC0415 - import preguiçoso
 
         return updater_linux.launch_linux_updater_helper(path, log_file=log_path)
     raise RuntimeError(
         "A atualização automática de 1 clique não é suportada neste sistema."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Anti-loop / diagnóstico das tentativas (puro, testável offline)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class UpdateBlock:
+    """Diagnóstico da última tentativa de atualização (trava anti-loop)."""
+
+    blocked: bool = False
+    message: str = ""
+    should_notify: bool = False
+
+
+def _strip_version(value: str) -> str:
+    """Normaliza texto de versão: sem espaços e sem prefixo ``v``/``V``."""
+    return str(value or "").strip().lstrip("vV")
+
+
+def version_reached(current: str, target: str) -> bool:
+    """True quando ``current`` já é >= ``target`` (comparação numérica)."""
+    try:
+        return parse_semver(current) >= parse_semver(target)
+    except (TypeError, ValueError):
+        return False
+
+
+def pending_attempts(config) -> int:
+    """Número de tentativas consecutivas registradas (nunca negativo)."""
+    try:
+        return max(0, int(config.get("update_attempts", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def next_update_attempts(config, target: str) -> int:
+    """Nº de tentativas para ``target``: 1 ao trocar de versão-alvo.
+
+    O contador só cresce quando a MESMA versão-alvo falha de novo; ao oferecer
+    uma versão-alvo diferente (ex.: ``1.3.2`` depois de falhar na ``1.3.1``) o
+    contador reinicia em 1 — falhas antigas nunca penalizam a versão nova.
+    """
+    pending = config.get("pending_update")
+    previous_target = ""
+    if isinstance(pending, dict):
+        previous_target = _strip_version(pending.get("target") or "")
+    normalized = _strip_version(target)
+    if normalized and normalized == previous_target:
+        return pending_attempts(config) + 1
+    return 1
+
+
+def pending_update_block(
+    config, release_version: str, current_version: str
+) -> UpdateBlock:
+    """Detecta tentativa de update que NÃO mudou a versão (trava anti-loop).
+
+    Existe ``pending_update`` gravado antes de encerrar para o Setup (ver
+    ``main.py::_apply_downloaded_update``). Se o app reabriu na MESMA versão de
+    origem ainda havendo uma versão-alvo igual à ofertada, o update falhou
+    silenciosamente: o popup automático não pode reabrir (loop infinito).
+    Nesse caso devolve ``UpdateBlock(blocked=True, message=..., should_notify=)``
+    com resumo do log do Inno; caso contrário ``UpdateBlock()``.
+    """
+    pending = config.get("pending_update")
+    if not isinstance(pending, dict):
+        return UpdateBlock()
+    target = _strip_version(pending.get("target"))
+    expected = _strip_version(release_version)
+    if not target or not expected or target != expected:
+        return UpdateBlock()
+    if version_reached(current_version, target):
+        return UpdateBlock()
+    attempts = pending_attempts(config)
+    status, detail = summarize_installer_log(pending.get("log_path") or None)
+    parts = [
+        "A atualização para v" + target + " não foi concluída: o BackSeatAI "
+        "continua na v" + _strip_version(current_version) + ".",
+        f"Tentativas automáticas: {attempts}/{MAX_UPDATE_ATTEMPTS}.",
+    ]
+    if status == "succeeded":
+        parts.append(
+            "O instalador informou sucesso, mas a versão em execução não mudou — "
+            "provavelmente o atalho aponta para outra cópia do BackSeatAI."
+        )
+    elif status == "failed":
+        parts.append(f"Log do instalador: {detail or 'falha sem detalhe registrado.'}")
+    else:
+        parts.append("O instalador não registrou log (installer-update.log ausente).")
+    if attempts >= MAX_UPDATE_ATTEMPTS:
+        parts.append(
+            "Limite de tentativas automáticas atingido: baixe a versão nova "
+            "manualmente pela página da Release."
+        )
+    parts.append(
+        "Logs em %APPDATA%\\BackseatAI\\logs\\ "
+        "(installer-update.log e update.log)."
+    )
+    return UpdateBlock(
+        blocked=True,
+        message=" ".join(parts),
+        should_notify=not bool(pending.get("notified")),
     )
 
 
@@ -570,6 +936,9 @@ class UpdateManager(QObject):
     update_available = Signal(object, bool)  # (ReleaseInfo, manual)
     up_to_date = Signal(str, bool)           # (current_version, manual)
     check_failed = Signal(str, bool)         # (message, manual)
+    # (ReleaseInfo, message, manual): tentativa anterior não mudou a versão
+    # (trava anti-loop) — a UI mostra erro acionável em vez de reabrir o popup.
+    update_blocked = Signal(object, str, bool)
     download_progress = Signal(int, int)     # (downloaded_bytes, total_bytes)
     download_finished = Signal(str)          # (installer_path)
     download_failed = Signal(str)            # (message)
@@ -604,6 +973,7 @@ class UpdateManager(QObject):
 
     def _check_worker(self, manual: bool) -> None:
         try:
+            self._reconcile_pending_update()
             if not manual and not bool(self.config.get("auto_check_updates", True)):
                 return
             try:
@@ -614,6 +984,18 @@ class UpdateManager(QObject):
 
             if not is_newer_version(release.version, CURRENT_VERSION):
                 self.up_to_date.emit(CURRENT_VERSION, manual)
+                return
+
+            # Trava anti-loop: já houve tentativa para ESTA versão-alvo que não
+            # mudou a versão em execução? Então nunca reabre o popup automático;
+            # emite um diagnóstico acionável (uma única notificação por tentativa).
+            block = pending_update_block(self.config, release.version, CURRENT_VERSION)
+            if block.blocked:
+                if block.should_notify:
+                    self._mark_update_notified()
+                if manual or block.should_notify:
+                    log_update_event(f"update blocked: {block.message}")
+                    self.update_blocked.emit(release, block.message, manual)
                 return
 
             if not manual:
@@ -628,6 +1010,38 @@ class UpdateManager(QObject):
         finally:
             with self._lock:
                 self._checking = False
+
+    # ------------------------------------------------------------------ #
+    # Estado anti-loop persistido no config
+    # ------------------------------------------------------------------ #
+    def _reconcile_pending_update(self) -> None:
+        """Limpa o estado anti-loop quando a versão em execução alcançou o alvo."""
+        pending = self.config.get("pending_update")
+        if not isinstance(pending, dict):
+            return
+        target = _strip_version(pending.get("target") or "")
+        if target and not version_reached(CURRENT_VERSION, target):
+            return
+        self.config.set("pending_update", None)
+        self.config.set("update_attempts", 0)
+        log_update_event("pending_update reconciled: versão atual já alcançou o alvo.")
+        try:
+            self.config.save()
+        except Exception:  # noqa: BLE001 - best effort, nunca derruba a checagem
+            pass
+
+    def _mark_update_notified(self) -> None:
+        """Marca ``notified`` no ``pending_update`` (notifica só uma vez)."""
+        pending = self.config.get("pending_update")
+        if not isinstance(pending, dict):
+            return
+        updated = dict(pending)
+        updated["notified"] = True
+        self.config.set("pending_update", updated)
+        try:
+            self.config.save()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
 
     # ------------------------------------------------------------------ #
     # Download

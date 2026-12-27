@@ -433,8 +433,25 @@ class CanApplyTests(unittest.TestCase):
         self.assertEqual(u.can_apply_in_place_update(frozen=False), (False, "dev_mode"))
 
     def test_windows_frozen(self):
+        bundle = self.tmp / "win_bundle"
+        bundle.mkdir()
+        (bundle / "BackseatAI.exe").write_bytes(b"x")
+        (bundle / "_internal").mkdir()
         self.assertEqual(
-            u.can_apply_in_place_update(platform_name="win32", frozen=True), (True, None)
+            u.can_apply_in_place_update(
+                platform_name="win32", frozen=True, install_dir=bundle
+            ),
+            (True, None),
+        )
+
+    def test_windows_invalid_dir(self):
+        not_bundle = self.tmp / "not_bundle"
+        not_bundle.mkdir()
+        self.assertEqual(
+            u.can_apply_in_place_update(
+                platform_name="win32", frozen=True, install_dir=not_bundle
+            ),
+            (False, "invalid_install_dir"),
         )
 
     def test_linux_valid(self):

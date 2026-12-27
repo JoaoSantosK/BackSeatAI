@@ -17,6 +17,10 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\Programs\BackSeatAI
+; Explicito (default do Inno): reutiliza a pasta da instalacao anterior da mesma
+; AppId. O auto-updater tambem passa /DIR=<pasta do executavel em execucao> para
+; que o alvo seja sempre o binario que esta rodando, nunca uma copia paralela.
+UsePreviousAppDir=yes
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -74,21 +78,30 @@ Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent
 
 [Code]
 // Encerra qualquer instância residual do BackseatAI.exe ANTES da checagem de
-// arquivos em uso e da extração. Isso garante que até usuários migrando da
-// v1.0.0 (com o auto-updater antigo, que pode deixar o processo vivo segurando
-// arquivos) atualizem em 1 clique, sem travas de "arquivo em uso".
-// Exec é 100% Pascal Script válido no Inno Setup 6: aguarda o taskkill terminar
-// (ewWaitUntilTerminated) e um curto Sleep libera os handles antes da cópia.
+// arquivos em uso e da extração. Isso garante que até usuários migrando de
+// versões antigas (com auto-updater legado, que pode deixar o processo vivo
+// segurando arquivos) atualizem em 1 clique, sem travas de "arquivo em uso".
+//
+// IMPORTANTE: o taskkill vai SEM /T de propósito. No auto-update o Setup é
+// filho do BackseatAI.exe (Popen feito pelo próprio app); /T mataria a árvore
+// do app — incluindo o processo de instalação que está rodando este código —
+// abortando a atualização no meio.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Result := '';
+  // Dá tempo ao processo pai (BackSeatAI.exe) encerrar limpo após o
+  // QApplication.quit() disparado pelo auto-updater antes de forçar o kill.
+  Sleep(1200);
   Exec(
     ExpandConstant('{sys}\taskkill.exe'),
-    '/F /T /IM {#MyAppExeName}',
+    '/F /IM {#MyAppExeName}',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode
   );
+  // ResultCode 128 = processo já encerrado (taskkill não encontrou a imagem):
+  // caminho normal do auto-update, nunca deve abortar a instalação.
+  // Exec usa ewWaitUntilTerminated; os handles levam um instante para soltar.
   Sleep(500);
 end;
 

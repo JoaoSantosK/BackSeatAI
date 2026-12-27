@@ -56,6 +56,14 @@ _RESTART_ENV_VARS = (
 )
 _MEIPASS_VARS = ("_MEIPASS", "_MEIPASS2")
 
+# Variáveis que só são RESTAURADAS quando existe ``<VAR>_ORIG`` não-vazia (nunca
+# removidas quando o par não existe). ``PATH`` entra aqui — e não em
+# ``_RESTART_ENV_VARS`` — para preservar 100% o comportamento histórico do Linux
+# (onde o bootloader não altera ``PATH``) e ainda permitir que o instalador
+# Windows herde o ``PATH`` original quando o bootloader PyInstaller o tiver
+# reescrito (``PATH_ORIG``).
+_PATH_RESTORE_VARS = ("PATH",)
+
 
 class LinuxUpdateError(RuntimeError):
     """Erro amigável e específico do fluxo de atualização Linux."""
@@ -224,7 +232,9 @@ def build_clean_restart_env(env: Mapping[str, str] | None = None) -> dict[str, s
     - Remove ``_MEIPASS``/``_MEIPASS2``.
 
     Aplicado a ``LD_LIBRARY_PATH``, variáveis de plugins Qt, ``PYTHONHOME`` e
-    ``PYTHONPATH``.
+    ``PYTHONPATH``. ``PATH`` só é tocado quando existe ``PATH_ORIG`` não-vazia
+    (restauração), para não alterar o comportamento histórico do Linux e ainda
+    sanear o ``env`` herdado pelo Setup no Windows.
     """
     clean: dict[str, str] = dict(os.environ if env is None else env)
     for var in _RESTART_ENV_VARS:
@@ -233,6 +243,10 @@ def build_clean_restart_env(env: Mapping[str, str] | None = None) -> dict[str, s
             clean[var] = original
         else:
             clean.pop(var, None)
+    for var in _PATH_RESTORE_VARS:
+        original = clean.pop(f"{var}_ORIG", None)
+        if isinstance(original, str) and original:
+            clean[var] = original
     for var in _MEIPASS_VARS:
         clean.pop(var, None)
     return clean
