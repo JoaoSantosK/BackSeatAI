@@ -17,7 +17,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication, QPainterPath
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from core.config_manager import ConfigManager, DEFAULT_CONFIG
@@ -279,6 +281,51 @@ class ConfigRetrocompatTests(unittest.TestCase):
         self.assertIn("island_color_primary", DEFAULT_CONFIG)
         self.assertIn("island_color_secondary", DEFAULT_CONFIG)
         self.assertIn(DEFAULT_CONFIG["ui_mode"], VALID_UI_MODES)
+
+    def test_custom_color_slots_default_to_three_nones(self):
+        # config.json da v1.3.0 NÃO tem as chaves novas: caem nas 3 posições vazias.
+        self._write(V12_CONFIG)
+        cfg = ConfigManager(self.path)
+        self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
+        self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+
+    def test_custom_color_slots_normalize_valid_invalid_and_length(self):
+        data = dict(V12_CONFIG)
+        data["custom_primary_colors"] = ["#ff0000", "not-hex", None]
+        data["custom_secondary_colors"] = ["#0a0b0c"]  # curta demais
+        self._write(data)
+        cfg = ConfigManager(self.path)
+        self.assertEqual(cfg.get("custom_primary_colors"), ["#FF0000", None, None])
+        self.assertEqual(cfg.get("custom_secondary_colors"), ["#0A0B0C", None, None])
+
+    def test_custom_color_slots_wrong_type_falls_back_to_three_nones(self):
+        data = dict(V12_CONFIG)
+        data["custom_primary_colors"] = "nope"
+        data["custom_secondary_colors"] = {"a": 1}
+        self._write(data)
+        cfg = ConfigManager(self.path)
+        self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
+        self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+
+    def test_custom_color_slots_truncate_extra_and_persist(self):
+        data = dict(V12_CONFIG)
+        data["custom_primary_colors"] = ["#111111", "#222222", "#333333", "#444444"]
+        self._write(data)
+        cfg = ConfigManager(self.path)
+        self.assertEqual(cfg.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
+        cfg.set("custom_secondary_colors", ["#ABCDEF", None, "#123456"])
+        cfg.save()
+        reloaded = ConfigManager(self.path)
+        self.assertEqual(reloaded.get("custom_secondary_colors"), ["#ABCDEF", None, "#123456"])
+        self.assertEqual(reloaded.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
+
+    def test_load_never_mutates_default_config_slots(self):
+        self._write(V12_CONFIG)
+        cfg = ConfigManager(self.path)
+        cfg._config["custom_primary_colors"][0] = "#FF0000"
+        cfg._config["custom_secondary_colors"][1] = "#00FF00"
+        self.assertEqual(DEFAULT_CONFIG["custom_primary_colors"], [None, None, None])
+        self.assertEqual(DEFAULT_CONFIG["custom_secondary_colors"], [None, None, None])
 
 
 def _make_sidebar(ui_mode: str, position: str, primary: str = "#09090B", secondary: str = "#FFFFFF"):
@@ -613,6 +660,190 @@ class SettingsDialogStyleUITests(unittest.TestCase):
                 self.assertEqual(reloaded.get("island_color_secondary"), "#FFFFFF")
             finally:
                 dlg.close()
+    # ------------------------------------------------------------------ #
+    # 6 bloquinhos customizáveis (3 primária + 3 secundária)
+    # ------------------------------------------------------------------ #
+    def _dialog_with_sidebar(self, **config_overrides):
+        cfg = self._new_config()
+        for key, value in config_overrides.items():
+            cfg._config[key] = value
+        sidebar = SidebarWindow(cfg, object())
+        dlg = SettingsDialog(cfg, object())
+        dlg.style_changed.connect(sidebar.apply_settings)
+        dlg.position_changed.connect(sidebar.apply_settings)
+        return cfg, dlg, sidebar
+
+    def test_dialog_exposes_six_custom_slots(self):
+        dlg = SettingsDialog(self._new_config(), object())
+        try:
+            self.assertEqual(len(dlg.custom_primary_slots), 3)
+            self.assertEqual(len(dlg.custom_secondary_slots), 3)
+            for slot in dlg.custom_primary_slots + dlg.custom_secondary_slots:
+                self.assertEqual((slot.width(), slot.height()), (26, 26))
+                self.assertTrue(slot.isCheckable())
+        finally:
+            dlg.close()
+
+    def test_empty_slot_selects_without_changing_active_color(self):
+        cfg = self._new_config()
+        before = cfg.get("island_color_primary")
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg._on_slot_clicked("primary", 1)
+            self.assertEqual(dlg._selected_custom_slot["primary"], 1)
+            self.assertTrue(dlg.custom_primary_slots[1].isChecked())
+            self.assertEqual(cfg.get("island_color_primary"), before)
+        finally:
+            dlg.close()
+
+    def test_hex_text_with_selected_slot_updates_slot_and_bar(self):
+        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_primary_colors=["#111111", None, None])
+        try:
+            dlg._on_slot_clicked("primary", 0)
+            dlg.edt_primary_color.setText("#22c55e")
+            self.assertEqual(cfg.get("custom_primary_colors")[0], "#22C55E")
+            self.assertEqual(cfg.get("island_color_primary"), "#22C55E")
+            self.assertEqual(sidebar._palette.primary, "#22C55E")
+            self.assertTrue(dlg.custom_primary_slots[0].isChecked())
+            self.assertIn("#22C55E", dlg.custom_primary_slots[0].styleSheet())
+        finally:
+            dlg.close()
+            sidebar.close()
+
+    def test_partial_invalid_text_does_not_wipe_selected_slot(self):
+        cfg, dlg, extra_sidebar = self._dialog_with_sidebar(custom_primary_colors=["#22C55E", None, None])
+        try:
+            dlg._on_slot_clicked("primary", 0)
+            dlg.edt_primary_color.setText("#22")  # parcial/inválido
+            self.assertEqual(cfg.get("custom_primary_colors")[0], "#22C55E")
+            self.assertEqual(dlg.lbl_primary_warn.text(), "HEX inválido")
+        finally:
+            dlg.close()
+            extra_sidebar.close()
+
+
+    def test_return_in_hex_does_not_close_dialog_and_fills_first_empty_slot(self):
+        cfg = self._new_config()
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg.show()
+            APP.processEvents()
+            dlg.edt_primary_color.setText("#123456")
+            QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
+            APP.processEvents()
+            self.assertTrue(dlg.isVisible())   # Enter NÃO fechou o diálogo
+            self.assertEqual(dlg.result(), 0)  # não foi aceito
+            self.assertEqual(cfg.get("custom_primary_colors"), ["#123456", None, None])
+            self.assertEqual(dlg._selected_custom_slot["primary"], 0)
+            self.assertTrue(dlg.custom_primary_slots[0].isChecked())
+        finally:
+            dlg.close()
+
+    def test_return_selects_existing_slot_without_duplication(self):
+        cfg = self._new_config()
+        cfg._config["custom_primary_colors"] = ["#22C55E", None, None]
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg.show()
+            APP.processEvents()
+            dlg.edt_primary_color.setText("#22c55e")
+            QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
+            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", None, None])
+            self.assertEqual(dlg._selected_custom_slot["primary"], 0)
+        finally:
+            dlg.close()
+
+    def test_return_when_all_slots_full_shows_hint_without_overwrite(self):
+        cfg = self._new_config()
+        cfg._config["custom_primary_colors"] = ["#111111", "#222222", "#333333"]
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg.show()
+            APP.processEvents()
+            dlg.edt_primary_color.setText("#ABCDEF")
+            QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
+            self.assertEqual(cfg.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
+            self.assertEqual(dlg.lbl_primary_warn.text(), "Clique em um bloquinho para substituir")
+            self.assertTrue(dlg.isVisible())
+        finally:
+            dlg.close()
+
+    def test_clicking_filled_slot_applies_color_to_sidebar(self):
+        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_secondary_colors=["#EC4899", None, None])
+        try:
+            dlg._on_slot_clicked("secondary", 0)
+            self.assertEqual(cfg.get("island_color_secondary"), "#EC4899")
+            self.assertEqual(dlg.edt_secondary_color.text(), "#EC4899")
+            self.assertIn("#EC4899", dlg.lbl_secondary_preview.styleSheet())
+            self.assertEqual(sidebar._palette.secondary, "#EC4899")
+            self.assertTrue(dlg.custom_secondary_slots[0].isChecked())
+        finally:
+            dlg.close()
+            sidebar.close()
+
+    def test_preset_click_unchecks_slot_without_overwriting(self):
+        cfg = self._new_config()
+        cfg._config["custom_primary_colors"] = ["#22C55E", None, None]
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg._on_slot_clicked("primary", 0)
+            self.assertEqual(dlg._selected_custom_slot["primary"], 0)
+            dlg._on_preset_clicked("primary", "#3B82F6")
+            self.assertIsNone(dlg._selected_custom_slot["primary"])
+            self.assertFalse(dlg.custom_primary_slots[0].isChecked())
+            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", None, None])
+            self.assertEqual(cfg.get("island_color_primary"), "#3B82F6")
+        finally:
+            dlg.close()
+
+    def test_right_click_clears_slot_to_empty(self):
+        cfg = self._new_config()
+        cfg._config["custom_secondary_colors"] = ["#EC4899", None, None]
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg._clear_custom_slot("secondary", 0)
+            self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+            self.assertIn("#1E1E24", dlg.custom_secondary_slots[0].styleSheet())
+        finally:
+            dlg.close()
+
+    def test_reject_rolls_back_slots_without_persisting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "config.json")
+            Path(path).write_text(json.dumps(dict(DEFAULT_CONFIG)), encoding="utf-8")
+            cfg = ConfigManager(path)
+            dlg = SettingsDialog(cfg, object())
+            try:
+                dlg.edt_primary_color.setText("#123456")
+                QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
+                self.assertEqual(cfg.get("custom_primary_colors"), ["#123456", None, None])
+                dlg.reject()
+                self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
+                reloaded = ConfigManager(path)
+                self.assertEqual(reloaded.get("custom_primary_colors"), [None, None, None])
+            finally:
+                dlg.close()
+
+    def test_restore_default_style_preserves_slots(self):
+        cfg = self._new_config()
+        cfg._config["custom_primary_colors"] = ["#22C55E", "#3B82F6", None]
+        cfg._config["custom_secondary_colors"] = ["#EF4444", None, None]
+        cfg._config["ui_mode"] = "drip"
+        cfg._config["island_color_primary"] = "#EF4444"
+        dlg = SettingsDialog(cfg, object())
+        try:
+            dlg._on_slot_clicked("primary", 0)
+            dlg._restore_default_style()
+            self.assertEqual(cfg.get("ui_mode"), "island")
+            self.assertEqual(cfg.get("island_color_primary"), "#09090B")
+            self.assertEqual(cfg.get("island_color_secondary"), "#FFFFFF")
+            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", "#3B82F6", None])
+            self.assertEqual(cfg.get("custom_secondary_colors"), ["#EF4444", None, None])
+            self.assertIsNone(dlg._selected_custom_slot["primary"])
+        finally:
+            dlg.close()
+
+
 
 
 class AccentVisibilityUITests(unittest.TestCase):
