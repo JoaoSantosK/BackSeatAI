@@ -300,6 +300,12 @@ class BackseatController(QObject):
             # Se ja existe e esta visivel, traz para frente
             if self._settings_dialog is not None:
                 print("[BackseatAI] _open_settings: dialog ja existe, trazendo para frente.", flush=True)
+                # A instância é REUTILIZADA: recarrega o estado persistido (e o
+                # baseline de rollback) antes de exibir. Sem isto, um Cancelar
+                # na reabertura reverteria, em memória, slots/cores salvos na
+                # sessão anterior - e o próximo ``config.save()`` de outra
+                # origem apagaria de vez os bloquinhos salvos.
+                self._settings_dialog.reload_from_config()
                 self._settings_dialog.show()
                 self._settings_dialog.raise_()
                 self._settings_dialog.activateWindow()
