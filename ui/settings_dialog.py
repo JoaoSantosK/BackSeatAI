@@ -139,22 +139,11 @@ class SettingsDialog(QDialog):
             self.config.get("manual_listen_hotkey", "<ctrl>+<space>")
         )
         self._hotkey_recording_original = self._hotkey_pending
-        self._original_island_position = self.config.get("island_position", self.config.get("sidebar_position", "top_center"))
-        self._original_island_margin = int(self.config.get("island_top_margin", 14))
-        self._original_ui_mode = self.config.get("ui_mode", DEFAULT_UI_MODE)
-        self._original_primary_color = normalize_hex_color(
-            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR), fallback=DEFAULT_PRIMARY_COLOR
-        )
-        self._original_secondary_color = normalize_hex_color(
-            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
-        )
-        # Posição livre (arraste) anterior: preservada no Cancelar (rollback).
-        self._original_custom_position = self.config.get("island_custom_position")
-        # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção):
-        # baseline do rollback no Cancelar e índice do slot selecionado.
-        self._original_custom_primary = self._custom_slots("primary")
-        self._original_custom_secondary = self._custom_slots("secondary")
+        # Índice do slot de cor customizada selecionado em cada seção.
         self._selected_custom_slot = {"primary": None, "secondary": None}
+        # Baseline de rollback (Cancelar / Esc / botão X) da aba Estilo:
+        # SEMPRE cópias NOVAS, nunca referências compartilhadas com ``config``.
+        self._snapshot_originals()
         self._saved_device_index = self.config.get("input_device_index", None)
         self.save_finished.connect(self._finish_save)
         self.input_devices_loaded.connect(self._populate_input_devices)
@@ -163,6 +152,44 @@ class SettingsDialog(QDialog):
         self.setStyleSheet("QDialog { background:#09090B; color:#E4E4E7; } QTabWidget::pane { border:1px solid #2B2B33; background:#16161A; } QTabBar::tab { background:#1E1E24; color:#A1A1AA; padding:8px 16px; margin-right:4px; border-top-left-radius:6px; border-top-right-radius:6px; } QTabBar::tab:selected { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QGroupBox { border:1px solid #2B2B33; border-radius:8px; margin-top:12px; padding-top:8px; } QGroupBox::title { color:#E4E4E7; font-weight:bold; } QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox, QSpinBox { background:#141418; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:4px; } QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus { border:1.5px solid #FFFFFF; } QPushButton { background:#24242B; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:6px 12px; } QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; } QPushButton:checked { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QCheckBox { color:#E4E4E7; }")
         self._build_ui()
         self._load_into_ui()
+
+    # ------------------------------------------------------------------ #
+    # Baseline de rollback da aba Estilo
+    # ------------------------------------------------------------------ #
+    def _snapshot_originals(self) -> None:
+        """Captura o baseline de rollback a partir do ``config`` ATUAL.
+
+        Todo valor é uma cópia NOVA (``list(...)`` / ``dict(...)``), jamais uma
+        referência ao que está dentro de ``config``: sem isso o rollback de
+        ``reject()`` compartilharia a mesma lista e o Cancelar viraria no-op.
+
+        Deve ser chamado no ``__init__``, ao final de ``_on_save()`` (o estado
+        recém-salvo vira a nova linha de base) e em ``reload_from_config()``.
+        """
+        self._original_island_position = self.config.get(
+            "island_position", self.config.get("sidebar_position", "top_center")
+        )
+        self._original_sidebar_position = self.config.get(
+            "sidebar_position", self._original_island_position
+        )
+        self._original_island_margin = int(self.config.get("island_top_margin", 14))
+        ui_mode = self.config.get("ui_mode", DEFAULT_UI_MODE)
+        self._original_ui_mode = ui_mode if ui_mode in VALID_UI_MODES else DEFAULT_UI_MODE
+        self._original_primary_color = normalize_hex_color(
+            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR), fallback=DEFAULT_PRIMARY_COLOR
+        )
+        self._original_secondary_color = normalize_hex_color(
+            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
+        )
+        # Posição livre (arraste) anterior: preservada no Cancelar (rollback).
+        custom_position = self.config.get("island_custom_position")
+        self._original_custom_position = (
+            dict(custom_position) if isinstance(custom_position, dict) else None
+        )
+        # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção):
+        # ``_custom_slots`` já devolve uma lista nova e normalizada.
+        self._original_custom_primary = self._custom_slots("primary")
+        self._original_custom_secondary = self._custom_slots("secondary")
 
     # ------------------------------------------------------------------ #
     # Construcao da UI
@@ -1152,16 +1179,8 @@ class SettingsDialog(QDialog):
         self.edt_icon.setText(self.config.get("custom_icon_path", ""))
         self._update_icon_preview(self.config.get("custom_icon_path", ""))
         self.edt_wake.setText(self.config.get("wake_word", "backseat"))
-        self._set_pos(self.config.get("island_position", self.config.get("sidebar_position", "top_center")))
-        self.spin_island_margin.blockSignals(True)
-        self.spin_island_margin.setValue(int(self.config.get("island_top_margin", 14)))
-        self.spin_island_margin.blockSignals(False)
-        self._set_ui_mode(self._original_ui_mode)
-        self._apply_color("primary", self._original_primary_color)
-        self._apply_color("secondary", self._original_secondary_color)
-        # Reflete os slots salvos do usuário nos bloquinhos (nenhum selecionado).
-        self._refresh_custom_slots("primary")
-        self._refresh_custom_slots("secondary")
+        # Controles da aba Estilo (modo, posição, margem, cores e bloquinhos).
+        self._reload_style_controls()
 
         saved_voice = self.config.get("tts_voice", "pt-BR-AntonioNeural")
         saved_profile = self.config.get("tts_profile")
@@ -1223,6 +1242,42 @@ class SettingsDialog(QDialog):
         self.edt_routines.setPlainText(json.dumps(self.config.get("routines", {}), indent=2, ensure_ascii=False))
         self._loading = False
 
+    def _reload_style_controls(self) -> None:
+        """Repõe os controles da aba Estilo a partir do baseline ``_original_*``.
+
+        Cobre modo (Ilha/Gota), posição preset, margem superior, inputs ``#HEX``,
+        previews/swatches e os bloquinhos de cor customizada. Deve ser chamado
+        com ``self._loading = True`` (para ``_set_pos`` não limpar a posição
+        livre) e desmarca qualquer bloquinho selecionado.
+        """
+        self._selected_custom_slot = {"primary": None, "secondary": None}
+        self._set_pos(self._original_island_position)
+        self.spin_island_margin.blockSignals(True)
+        self.spin_island_margin.setValue(self._original_island_margin)
+        self.spin_island_margin.blockSignals(False)
+        self._set_ui_mode(self._original_ui_mode)
+        self._apply_color("primary", self._original_primary_color)
+        self._apply_color("secondary", self._original_secondary_color)
+        self._refresh_custom_slots("primary")
+        self._refresh_custom_slots("secondary")
+
+    def reload_from_config(self) -> None:
+        """Recarrega o diálogo (aba Estilo inclusa) a partir do ``config`` atual.
+
+        Chamado por ``main.BackseatAI._open_settings()`` sempre que o diálogo é
+        REABERTO (a instância é reutilizada, nunca recriada). Renova o baseline
+        de rollback para que o que foi salvo na sessão anterior — ou alterado
+        fora do diálogo (ex.: arrastar a barra gravando
+        ``island_custom_position``) — nunca seja desfeito por um Cancelar
+        posterior, e para que a UI mostre sempre o estado persistido.
+        """
+        self._loading = True
+        try:
+            self._snapshot_originals()
+            self._reload_style_controls()
+        finally:
+            self._loading = False
+
     # ------------------------------------------------------------------ #
     # Salvar (com validacao de JSON)
     # ------------------------------------------------------------------ #
@@ -1249,8 +1304,6 @@ class SettingsDialog(QDialog):
         self.config.set("island_position", selected_position)
         self.config.set("sidebar_position", selected_position)
         self.config.set("island_top_margin", self.spin_island_margin.value())
-        self._original_island_position = selected_position
-        self._original_island_margin = self.spin_island_margin.value()
         # --- Aba Estilo: formato (Ilha/Gota) e cores do tema ---
         ui_mode = "drip" if self.btn_mode_drip.isChecked() else "island"
         if ui_mode not in VALID_UI_MODES:
@@ -1263,15 +1316,10 @@ class SettingsDialog(QDialog):
             # Hex inválido é ignorado: mantém-se o último valor válido (config atual).
             normalized_input = normalize_hex_color(field.text())
             self.config.set(key, normalized_input or normalize_hex_color(self.config.get(key, default), fallback=default))
-        self._original_ui_mode = ui_mode
-        self._original_primary_color = normalize_hex_color(
-            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR), fallback=DEFAULT_PRIMARY_COLOR
-        )
-        self._original_secondary_color = normalize_hex_color(
-            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
-        )
-        # A posição livre persistida (se houver) passa a ser o novo baseline.
-        self._original_custom_position = self.config.get("island_custom_position")
+        # Slots de cor customizados: garante em ``config`` a lista canônica
+        # (``CUSTOM_COLOR_SLOTS_COUNT`` itens) que o snapshot persistido leva.
+        self._store_custom_slots("primary", self._custom_slots("primary"))
+        self._store_custom_slots("secondary", self._custom_slots("secondary"))
         self.config.set("tts_profile", self.combo_voice_profile.currentData() or "male_natural")
         self.config.set("tts_voice", self.edt_voice.text().strip() or "pt-BR-AntonioNeural")
         self.config.set("tts_voice_en", self.edt_voice_en.text().strip() or "en-US-AndrewNeural")
@@ -1327,6 +1375,14 @@ class SettingsDialog(QDialog):
 
         threading.Thread(target=persist_settings, daemon=True, name="BackseatSettingsSave").start()
 
+        # O estado recém-salvo passa a ser a NOVA linha de base de rollback.
+        # Sem isto, o diálogo reutilizado (``main._open_settings``) manteria o
+        # baseline da PRIMEIRA abertura e um Cancelar posterior reverteria — em
+        # memória — slots/cores que já estão gravados no disco; o próximo
+        # ``config.save()`` de qualquer outra origem (ex.: arrastar a barra)
+        # apagaria de vez os bloquinhos salvos.
+        self._snapshot_originals()
+
     def _finish_save(self, error: str) -> None:
         self.setEnabled(True)
         if error:
@@ -1340,26 +1396,38 @@ class SettingsDialog(QDialog):
         self.lbl_update_status.setText(text or "")
 
     def reject(self) -> None:
+        """Cancelar / Esc / botão X: rollback da aba Estilo SOMENTE em memória.
+
+        NUNCA grava em disco (``config.save()`` é proibido aqui): o rollback é
+        puramente em memória e cada valor recebe uma cópia NOVA (``list(...)`` /
+        ``dict(...)``), jamais a mesma referência usada por outra origem.
+        """
         if self.edt_hotkey.is_recording():
             self.edt_hotkey.stop_recording()
             self._hotkey_pending = self._hotkey_recording_original
         self.config.set("island_position", self._original_island_position)
+        self.config.set("sidebar_position", self._original_sidebar_position)
         self.config.set("island_top_margin", self._original_island_margin)
         # Restaura o estilo salvo (modo + cores) e reaplica a preview na barra.
         self.config.set("ui_mode", self._original_ui_mode)
         self.config.set("island_color_primary", self._original_primary_color)
         self.config.set("island_color_secondary", self._original_secondary_color)
         # Rollback da posição livre (não perde o arraste anterior ao cancelar).
-        self.config.set("island_custom_position", self._original_custom_position)
-        self._set_ui_mode(self._original_ui_mode)
-        self._apply_color("primary", self._original_primary_color)
-        self._apply_color("secondary", self._original_secondary_color)
-        # Rollback completo dos 6 slots salvos (sem gravar em disco).
+        self.config.set(
+            "island_custom_position",
+            dict(self._original_custom_position) if self._original_custom_position else None,
+        )
+        # Rollback completo dos slots customizados (sem gravar em disco).
         self.config.set("custom_primary_colors", list(self._original_custom_primary))
         self.config.set("custom_secondary_colors", list(self._original_custom_secondary))
-        self._selected_custom_slot = {"primary": None, "secondary": None}
-        self._refresh_custom_slots("primary")
-        self._refresh_custom_slots("secondary")
+        # Repõe os controles da aba Estilo a partir do baseline restaurado e
+        # desmarca qualquer bloquinho selecionado (emite ``style_changed`` via
+        # ``_set_ui_mode``/``_apply_color`` e ``position_changed`` no fim).
+        self._loading = True
+        try:
+            self._reload_style_controls()
+        finally:
+            self._loading = False
         self.position_changed.emit()
         super().reject()
 

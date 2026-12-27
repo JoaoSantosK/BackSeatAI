@@ -647,6 +647,9 @@ class SidebarWindow(QWidget):
         self._expanded_width = 300
         self._expanded = False
         self._anim: Optional[QPropertyAnimation] = None
+        # Geração da animação de geometria: um callback ``finished`` de uma
+        # animação já parada/substituída é ignorado (nunca mexe em ``_content``).
+        self._anim_generation = 0
         self._stealth_active = bool(self.config.get("stealth_mode", False))
         self._muted = False
         self._history: list[tuple[str, str]] = []
@@ -779,6 +782,57 @@ class SidebarWindow(QWidget):
             pos = "top_center"
         return pos
 
+    def _custom_position_is_reachable(self, x: int, y: int, width: int, height: int) -> bool:
+        """``True`` se o retângulo salvo em ``(x, y, w, h)`` tocar um monitor ATIVO.
+
+        A checagem é a INTERSEÇÃO real contra ``availableGeometry()`` de todas as
+        telas de ``QGuiApplication.screens()`` — nunca um limite ``x >= 0``: assim
+        coordenadas negativas legítimas (monitores à esquerda/acima do primário)
+        continuam válidas e o multi-monitor real não quebra.
+
+        Sem nenhuma tela disponível (ex.: contexto sem ``QGuiApplication``) o
+        valor é considerado alcançável: não há como verificar, então não descarta.
+        """
+        app = QGuiApplication.instance()
+        screens = list(app.screens()) if app is not None else []
+        if not screens:
+            return True
+        candidate = QRect(int(x), int(y), int(width), int(height))
+        for screen in screens:
+            try:
+                if candidate.intersects(screen.availableGeometry()):
+                    return True
+            except RuntimeError:  # tela removida durante a iteração
+                continue
+        return False
+
+    def _resolved_custom_position(
+        self, width: Optional[int] = None, height: Optional[int] = None
+    ) -> Optional[dict]:
+        """Posição livre válida E alcançável; ``None`` quando está órfã.
+
+        Um ``island_custom_position`` salvo num monitor secundário que foi
+        desconectado (ou cuja resolução diminuiu) fica 100% fora de todos os
+        monitores ativos — ex.: ``x=5000`` ou ``x=-5000``. Nesse caso a posição é
+        ignorada e ``_anchor_rect`` cai no preset (``island_position``), mantendo
+        a barra sempre visível em vez de ancorar numa coordenada fantasma.
+        """
+        custom = self._custom_position
+        if custom is None:
+            return None
+        if width is None or height is None:
+            # Usa a orientação DA PRÓPRIA posição salva: este método também roda
+            # em ``_reload_style()``, antes de ``self._orientation`` refletir o
+            # valor persistido.
+            width, height = self._collapsed_size_for(
+                custom.get("orientation", "horizontal")
+            )
+        if self._custom_position_is_reachable(
+            int(custom["x"]), int(custom["y"]), width, height
+        ):
+            return custom
+        return None
+
     def _anchor_rect(self, width: int, height: int) -> QRect:
         from PySide6.QtGui import QGuiApplication
 
@@ -788,11 +842,15 @@ class SidebarWindow(QWidget):
             return QRect(14, 54, width, height)
         available, full = screen.availableGeometry(), screen.geometry()
         # Posição livre persistida por arraste: ancora em (x, y), colando na borda
-        # de snap quando houver e sempre dentro da área disponível.
-        if self._custom_position is not None:
-            x = int(self._custom_position["x"])
-            y = int(self._custom_position["y"])
-            edge = self._custom_position.get("dock_edge") or self._dock_edge
+        # de snap quando houver e sempre dentro da área disponível. Se o retângulo
+        # salvo estiver 100% fora de TODOS os monitores ativos (ex.: monitor
+        # secundário desconectado), ``_resolved_custom_position`` devolve ``None``
+        # e o preset assume — a barra nunca fica numa coordenada órfã.
+        custom = self._resolved_custom_position(width, height)
+        if custom is not None:
+            x = int(custom["x"])
+            y = int(custom["y"])
+            edge = custom.get("dock_edge") or self._dock_edge
             if edge == "top":
                 y = available.top()
             elif edge == "bottom":
@@ -894,14 +952,39 @@ class SidebarWindow(QWidget):
         Chamado antes de qualquer ``setGeometry()`` direto (fora de
         ``_animate_geometry``) para impedir que a animação assíncrona de 220 ms
         continue sobrescrevendo a geometria durante o arraste com botão direito.
+
+        Incrementa a geração e desconecta o sinal ``finished`` ANTES de parar:
+        um callback atrasado de uma animação já substituída (ex.: ``collapse()``
+        interrompido por ``apply_settings()``/``expand()``) nunca mais toca em
+        ``_content`` nem na geometria.
         """
+        self._anim_generation += 1
         anim = self._anim
         self._anim = None
-        if anim is not None:
-            try:
-                anim.stop()
-            except RuntimeError:  # objeto C++ já deletado
-                pass
+        if anim is None:
+            return
+        try:
+            anim.finished.disconnect()
+        except (RuntimeError, TypeError):
+            # RuntimeError: objeto C++ já deletado / sem conexões; TypeError: assinatura.
+            pass
+        try:
+            anim.stop()
+        except RuntimeError:  # objeto C++ já deletado
+            pass
+
+    def _on_geometry_animation_finished(self, generation: int) -> None:
+        """``finished`` da animação de geometria, validado por GERAÇÃO.
+
+        Só a geração corrente libera ``self._anim``. ``_expanded`` e a
+        visibilidade de ``_content`` são definidos de forma SÍNCRONA em
+        ``expand()``/``collapse()``/``_apply_position()`` — este callback nunca
+        esconde nem mostra o Log, então um ``finished`` atrasado não consegue
+        desfazer um ``apply_settings()``/``expand()``.
+        """
+        if generation != self._anim_generation:
+            return  # animação obsoleta: ignora silenciosamente
+        self._anim = None
 
     def _reset_drag_state(self) -> None:
         """Zera o estado de arraste (nunca deixa a janela travada arrastando)."""
@@ -980,12 +1063,20 @@ class SidebarWindow(QWidget):
             self.setGeometry(target)
             return
         self._stop_animation()
-        self._anim = QPropertyAnimation(self, b"geometry", self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.setStartValue(self.geometry())
-        self._anim.setEndValue(target)
-        self._anim.start()
+        generation = self._anim_generation
+        anim = QPropertyAnimation(self, b"geometry", self)
+        anim.setDuration(220)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self.geometry())
+        anim.setEndValue(target)
+        # Callback validado por geração: se ``_stop_animation()`` for chamado
+        # antes do fim (``apply_settings()``/``expand()``/arraste), a geração
+        # muda e este callback é ignorado — nunca altera ``_content``.
+        anim.finished.connect(
+            lambda gen=generation: self._on_geometry_animation_finished(gen)
+        )
+        self._anim = anim
+        anim.start()
 
     def expand(self) -> None:
         self.show()
@@ -1105,8 +1196,13 @@ class SidebarWindow(QWidget):
             self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR),
             ui_mode,
         )
-        # Posição livre (arraste) tem prioridade sobre o preset quando válida.
+        # Posição livre (arraste) tem prioridade sobre o preset quando válida E
+        # alcançável: se o monitor onde ela foi salva não está mais ativo (ou a
+        # resolução diminuiu), a posição órfã é descartada e o preset
+        # ``island_position`` assume — a barra nunca fica fora da tela.
         self._custom_position = validate_custom_position(self.config.get("island_custom_position"))
+        if self._resolved_custom_position() is None:
+            self._custom_position = None
         if self._custom_position is not None:
             self._orientation = self._custom_position["orientation"]
             self._snap_edge = self._custom_position.get("dock_edge")
@@ -1289,20 +1385,26 @@ class SidebarWindow(QWidget):
         self._panel.apply_theme(self._palette)
         self._apply_layout()
         self._apply_theme_to_widgets()
-        # Preserva o Painel de Log aberto AO VIVO: sincroniza a visibilidade de
-        # ``_content`` com ``_expanded`` e aplica a geometria COERENTE — expandida
-        # recalculada para o novo modo (Ilha/Notch) e orientação (horizontal/
-        # vertical), ou colapsada. ``_apply_position`` faz exatamente isso; sem
-        # essa coerência, trocar Ilha<->Notch/posição/cor (ou OK/Cancelar) com o
-        # Log aberto colapsava a janela para 50px esmagando o header.
-        self._content.setVisible(self._expanded)
-        self._apply_position()
         flags = self.windowFlags()
         if self.config.get("always_on_top", True):
             flags |= Qt.WindowType.WindowStaysOnTopHint
         else:
             flags &= ~Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
+        # Preserva o Painel de Log aberto AO VIVO: sincroniza a visibilidade de
+        # ``_content`` com ``_expanded`` e aplica a geometria COERENTE — expandida
+        # recalculada para o novo modo (Ilha/Notch) e orientação (horizontal/
+        # vertical), ou colapsada. ``_apply_position`` faz exatamente isso; sem
+        # essa coerência, trocar Ilha<->Notch/posição/cor (ou OK/Cancelar) com o
+        # Log aberto colapsava a janela para 50px esmagando o header.
+        #
+        # Roda DEPOIS do ``setWindowFlags`` porque trocar as flags recria a janela
+        # nativa e pode reaplicar geometria/visibilidade: a última palavra sobre
+        # ``_expanded``, ``_content.isVisible()`` e ``geometry()`` é daqui (e o
+        # ``_apply_position`` ainda para qualquer animação de geometria em voo,
+        # invalidando o callback ``finished`` dela por geração).
+        self._content.setVisible(self._expanded)
+        self._apply_position()
         self._update_visuals()
         # Repaint imediato garantido em todos os controles (hot-reload visível).
         for widget in (self._panel, self._visualizer, self._mute_btn, self._close_btn, self._icon_btn):
