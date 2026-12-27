@@ -1168,6 +1168,65 @@ class ExpandedLogContainmentTests(unittest.TestCase):
                 sidebar.close()
 
 
+    def test_island_middle_right_keeps_header_on_right(self):
+        """Modo Ilha `middle_right` expandido: coluna à DIREITA e Log à esquerda."""
+        sidebar = self._expanded("island", "middle_right")
+        try:
+            self.assertTrue(sidebar._header_on_right())
+            panel = sidebar._panel
+            header_x = sidebar._header_container.mapTo(panel, QPoint(0, 0)).x()
+            content_x = sidebar._content.mapTo(panel, QPoint(0, 0)).x()
+            self.assertGreater(header_x, content_x, "coluna deve ficar à direita do Log")
+            margins = sidebar._content_layout.contentsMargins()
+            self.assertGreaterEqual(margins.left(), 12)   # inset externo à esquerda
+            self.assertLessEqual(margins.right(), 6)      # respiro interno à direita
+            self._assert_no_leak(sidebar, "island/middle_right")
+        finally:
+            sidebar.close()
+
+    def test_island_middle_left_keeps_header_on_left(self):
+        sidebar = self._expanded("island", "middle_left")
+        try:
+            self.assertFalse(sidebar._header_on_right())
+            panel = sidebar._panel
+            self.assertLess(sidebar._header_container.mapTo(panel, QPoint(0, 0)).x(),
+                            sidebar._content.mapTo(panel, QPoint(0, 0)).x())
+            margins = sidebar._content_layout.contentsMargins()
+            self.assertGreaterEqual(margins.right(), 12)
+            self.assertLessEqual(margins.left(), 6)
+            self._assert_no_leak(sidebar, "island/middle_left")
+        finally:
+            sidebar.close()
+
+    def test_dragged_bar_on_right_half_places_header_on_right(self):
+        """Barra arrastada para a metade/borda direita (modo Ilha) -> coluna à direita."""
+        custom = {
+            "x": _available_rect().right - 60,
+            "y": 200,
+            "orientation": "vertical",
+            "dock_edge": None,
+        }
+        cfg = _make_config(self._tmp.name, "island", "top_center")
+        cfg._config["island_custom_position"] = custom
+        cfg.save()
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        try:
+            sidebar.expand()
+            sidebar._anim.stop()
+            sidebar.setGeometry(sidebar._target_rect(True))
+            APP.processEvents()
+            self.assertTrue(sidebar._header_on_right())
+            panel = sidebar._panel
+            self.assertGreater(sidebar._header_container.mapTo(panel, QPoint(0, 0)).x(),
+                               sidebar._content.mapTo(panel, QPoint(0, 0)).x())
+            self._assert_no_leak(sidebar, "island/custom-right")
+        finally:
+            sidebar.close()
+
+
+
 
 class VersionLiteralTests(unittest.TestCase):
     """O literal ``"1.0.0"`` de ``core/version.py`` segue intacto."""

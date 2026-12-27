@@ -973,12 +973,19 @@ class SidebarWindow(QWidget):
             self._snap_edge = self._dock_edge
 
     def _header_on_right(self) -> bool:
-        """True quando a coluna da barra fica no lado DIREITO (vertical Notch).
+        """True quando a coluna da barra fica no lado DIREITO do painel (vertical).
 
-        Usado tanto por ``_apply_layout`` quanto por ``_apply_content_padding``
-        para que o "lado externo" do Log siga sempre o lado real da barra.
+        Cobre os três casos: Notch ``dock_edge == "right"``, Ilha ``middle_right``
+        (preset) e a barra ARRASTADA para a metade/borda direita. Decide pela
+        posição REAL da barra colapsada via ``_anchor_rect`` — que já resolve o
+        preset, a ``island_custom_position`` (arraste) e a colagem de borda do
+        Notch. Usado por ``_apply_layout`` e ``_apply_content_padding`` para que o
+        Log continue abrindo para DENTRO da tela (espelhamento à esquerda).
         """
-        return self._orientation == "vertical" and self._dock_edge == "right"
+        if self._orientation != "vertical":
+            return False
+        bar = self._anchor_rect(*self._collapsed_size())
+        return bar.center().x() > self._available_rect().center_x
 
     def _apply_layout(self) -> None:
         """Alterna o layout entre linha (horizontal) e coluna (vertical).
@@ -1217,6 +1224,8 @@ class SidebarWindow(QWidget):
         if self._dragging:
             self._dragging = False
             self._persist_custom_position()
+            # A posição livre mudou de lado: reavalia o espelhamento da coluna/Log.
+            self._apply_layout()
         else:
             self._reset_to_preset()
         return True
