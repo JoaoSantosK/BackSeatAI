@@ -3,17 +3,158 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QPropertyAnimation, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QTextEdit, QVBoxLayout, QWidget,
 )
 
+from core.theme import (
+    DEFAULT_PRIMARY_COLOR,
+    DEFAULT_SECONDARY_COLOR,
+    DEFAULT_UI_MODE,
+    VALID_UI_MODES,
+    ThemePalette,
+    build_theme_palette,
+    mix_colors,
+    muted_alert_color,
+    pick_contrasting_foreground,
+    relative_luminance,
+)
 from ui.tray import load_assistant_icon
 
 
+# --------------------------------------------------------------------------- #
+# Geometria da barra (funções puras — testáveis sem instanciar a UI)
+# --------------------------------------------------------------------------- #
+def dock_edge_for_position(position: str, ui_mode: str) -> Optional[str]:
+    """Determina a borda encostada da "Gota" para uma posição + modo.
+
+    - Modo Ilha (``ui_mode != "drip"``): nunca encosta -> ``None``.
+    - Modo Gota (``drip``): cola em **uma única** borda:
+        * ``top_*`` -> ``"top"`` (top_left/top_right mantêm margem lateral);
+        * ``bottom_left``/``bottom_right`` -> ``"bottom"``;
+        * ``middle_left`` -> ``"left"``; ``middle_right`` -> ``"right"``.
+    """
+    if ui_mode != "drip":
+        return None
+    return {
+        "top_left": "top",
+        "top_center": "top",
+        "top_right": "top",
+        "bottom_left": "bottom",
+        "bottom_right": "bottom",
+        "middle_left": "left",
+        "middle_right": "right",
+    }.get(position)
+
+
+def _clamp_flare_radius(width: float, height: float, radius: float, flare: float):
+    radius = max(0.0, min(float(radius), width / 2.0, height / 2.0))
+    flare = max(0.0, min(float(flare), width / 4.0, height / 4.0))
+    return radius, flare
+
+
+def _canonical_dock_path(width: float, height: float, radius: float, flare: float) -> QPainterPath:
+    """Forma canônica encostada no TOPO de uma caixa (origem no canto superior).
+
+    Topo reto (para encostar na tela), "orelhas" suaves de ``flare`` px nos
+    cantos superiores e os dois cantos inferiores arredondados (``radius``).
+    """
+    width = max(1.0, float(width))
+    height = max(1.0, float(height))
+    radius, flare = _clamp_flare_radius(width, height, radius, flare)
+    path = QPainterPath()
+    path.moveTo(0.0, height - radius)
+    path.lineTo(0.0, flare)
+    path.quadTo(0.0, 0.0, flare, 0.0)
+    path.lineTo(width - flare, 0.0)
+    path.quadTo(width, 0.0, width, flare)
+    path.lineTo(width, height - radius)
+    if radius > 0.01:
+        path.arcTo(width - 2 * radius, height - 2 * radius, 2 * radius, 2 * radius, 0.0, -90.0)
+        path.lineTo(radius, height)
+        path.arcTo(0.0, height - 2 * radius, 2 * radius, 2 * radius, 270.0, -90.0)
+    else:
+        path.lineTo(width, height)
+        path.lineTo(0.0, height)
+    path.closeSubpath()
+    return path
+
+
+def _canonical_dock_border_path(width: float, height: float, radius: float, flare: float) -> QPainterPath:
+    """Contorno aberto da forma canônica, **sem** a aresta reta encostada."""
+    width = max(1.0, float(width))
+    height = max(1.0, float(height))
+    radius, flare = _clamp_flare_radius(width, height, radius, flare)
+    path = QPainterPath()
+    path.moveTo(flare, 0.0)
+    path.quadTo(0.0, 0.0, 0.0, flare)
+    path.lineTo(0.0, height - radius)
+    if radius > 0.01:
+        path.arcTo(0.0, height - 2 * radius, 2 * radius, 2 * radius, 180.0, 90.0)
+        path.lineTo(width - radius, height)
+        path.arcTo(width - 2 * radius, height - 2 * radius, 2 * radius, 2 * radius, 270.0, 90.0)
+    else:
+        path.lineTo(0.0, height)
+        path.lineTo(width, height)
+    path.lineTo(width, flare)
+    path.quadTo(width, 0.0, width - flare, 0.0)
+    return path
+
+
+def _dock_transform(rect: QRectF, dock_edge: str) -> QTransform:
+    """Mapeia a forma canônica (topo) para a borda encostada dentro de ``rect``."""
+    if dock_edge == "top":
+        return QTransform(1.0, 0.0, 0.0, 1.0, rect.x(), rect.y())
+    if dock_edge == "bottom":
+        return QTransform(1.0, 0.0, 0.0, -1.0, rect.x(), rect.y() + rect.height())
+    if dock_edge == "left":
+        # (x, y) -> (rect.x + y, rect.y + x)
+        return QTransform(0.0, 1.0, 1.0, 0.0, rect.x(), rect.y())
+    # right: (x, y) -> (rect.right - y, rect.y + x)
+    return QTransform(0.0, 1.0, -1.0, 0.0, rect.right(), rect.y())
+
+
+def _canonical_dims(rect: QRectF, dock_edge: str):
+    """Dimensões (largura, altura) da caixa canônica para cada borda."""
+    if dock_edge in ("top", "bottom"):
+        return rect.width(), rect.height()
+    return rect.height(), rect.width()
+
+
+def build_panel_path(rect, dock_edge: Optional[str] = None, radius: float = 24.0, flare: float = 10.0) -> QPainterPath:
+    """Constrói o ``QPainterPath`` de preenchimento da casca da barra.
+
+    - ``dock_edge is None`` (Modo Ilha): retângulo de 4 cantos arredondados.
+    - ``dock_edge == "top"`` (Gota no topo): topo reto colado na tela + orelhas
+      suaves + cantos inferiores arredondados.
+    - ``"bottom"``/``"left"``/``"right"``: mesmo princípio, simétrico.
+    """
+    rect = QRectF(rect)
+    if dock_edge is None:
+        r = min(radius, rect.width() / 2.0, rect.height() / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, r, r)
+        return path
+    width, height = _canonical_dims(rect, dock_edge)
+    return _dock_transform(rect, dock_edge).map(_canonical_dock_path(width, height, radius, flare))
+
+
+def build_panel_border_path(rect, dock_edge: Optional[str] = None, radius: float = 24.0, flare: float = 10.0) -> QPainterPath:
+    """Contorno (traço) da casca — sem a aresta encostada no Modo Gota."""
+    rect = QRectF(rect)
+    if dock_edge is None:
+        r = min(radius, rect.width() / 2.0, rect.height() / 2.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, r, r)
+        return path
+    width, height = _canonical_dims(rect, dock_edge)
+    return _dock_transform(rect, dock_edge).map(_canonical_dock_border_path(width, height, radius, flare))
+
+
 class AudioVisualizerWidget(QWidget):
-    """Visualizador monocromático de onze barras simétricas."""
+    """Visualizador monocromático de onze barras simétricas (tematizável)."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -24,10 +165,31 @@ class AudioVisualizerWidget(QWidget):
         self._heights = [6.0] * 11
         self._phase = 0
         self._pulse = 0
+        self._palette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self._timer = QTimer(self)
         self._timer.setInterval(35)
         self._timer.timeout.connect(self._animate)
         self.setFixedSize(104, 30)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        """Aplica a paleta atual (barras seguem o acento visível sobre o fundo)."""
+        self._palette = palette
+        self.update()
+
+    def _bar_color(self, state: str) -> QColor:
+        """Cor de uma barra para o estado dado (fonte única usada no paintEvent).
+
+        Ativo (``listening``/``speaking``/``processing``): acento opaco (alpha 255).
+        Repouso (``idle``/``muted``): acento com alpha reduzido (~135), garantindo
+        visibilidade tanto em fundo escuro quanto branco e reagindo ao vivo à
+        troca da cor secundária.
+        """
+        accent = QColor(self._palette.accent_on_primary)
+        if state in {"listening", "speaking", "processing"}:
+            accent.setAlpha(255)
+            return accent
+        accent.setAlpha(135 if state == "idle" else 120)
+        return accent
 
     def set_state(self, state: str) -> None:
         self._state = state if state in {"idle", "muted", "listening", "processing", "speaking"} else "idle"
@@ -66,13 +228,16 @@ class AudioVisualizerWidget(QWidget):
         start = (self.width() - total) / 2
         cy = self.height() / 2
         painter.setPen(Qt.PenStyle.NoPen)
+        active_color = self._bar_color("listening")
         for index, height in enumerate(self._heights):
             height = max(3.0, min(self.height() - 2.0, height))
             x = start + index * (width + spacing)
             rect = QRect(int(x), int(cy - height / 2), width, int(height))
             if self._state in {"listening", "speaking"}:
                 for halo_width, alpha in ((width + 4, 45), (width + 2, 110)):
-                    painter.setBrush(QColor(255, 255, 255, alpha))
+                    halo_color = QColor(active_color)
+                    halo_color.setAlpha(alpha)
+                    painter.setBrush(halo_color)
                     halo = QRect(
                         int(x - (halo_width - width) / 2),
                         int(cy - height / 2),
@@ -80,15 +245,12 @@ class AudioVisualizerWidget(QWidget):
                         int(height),
                     )
                     painter.drawRoundedRect(halo, halo_width / 2, halo_width / 2)
-                color = QColor("#FFFFFF")
+                color = QColor(active_color)
             elif self._state == "processing":
                 wave = max(0.0, 1.0 - abs(index - self._phase) / 3.0)
-                shade = round(228 + 27 * wave)
-                color = QColor(shade, shade, min(255, shade + 3))
-            elif self._state == "muted":
-                color = QColor("#3F3F46")
+                color = self._bar_color("processing").lighter(100 + int(35 * wave))
             else:
-                color = QColor("#8A8A96")
+                color = self._bar_color(self._state)
             painter.setBrush(color)
             painter.drawRoundedRect(rect, width / 2, width / 2)
 
@@ -100,10 +262,15 @@ class NeonSendButton(QPushButton):
         super().__init__(parent)
         self._ready = False
         self._hovered = False
+        self._palette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self.setFixedSize(34, 34)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName("Enviar comando")
         self.setToolTip("Enviar comando")
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.update()
 
     def set_ready(self, ready: bool) -> None:
         ready = bool(ready)
@@ -125,21 +292,27 @@ class NeonSendButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         bounds = self.rect().adjusted(3, 3, -3, -3)
+        accent = QColor(self._palette.accent_on_primary)
+        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
         if self._ready:
             glow_alpha = 90 if self._hovered else 55
             for inset, alpha in ((-2, glow_alpha), (0, glow_alpha + 35)):
                 halo = bounds.adjusted(inset, inset, -inset, -inset)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(255, 255, 255, min(190, alpha)))
+                halo_color = QColor(accent)
+                halo_color.setAlpha(min(190, alpha))
+                painter.setBrush(halo_color)
                 painter.drawEllipse(halo)
-            fill = QColor("#D4D4D8") if self.isDown() else QColor("#FFFFFF")
-            icon = QColor("#09090B")
+            fill = accent.lighter(120) if self.isDown() else accent
+            icon = on_accent
             button_bounds = bounds.adjusted(3, 3, -3, -3)
+            pen = QPen(accent, 1)
         else:
-            fill = QColor("#23232B")
-            icon = QColor("#A1A1AA")
+            fill = QColor(self._palette.surface_elevated)
+            icon = QColor(self._palette.muted_foreground)
             button_bounds = bounds
-        painter.setPen(QPen(QColor("#FFFFFF") if self._ready else QColor("#454552"), 1))
+            pen = QPen(QColor(self._palette.border_inactive), 1)
+        painter.setPen(pen)
         painter.setBrush(fill)
         painter.drawEllipse(button_bounds)
 
@@ -159,11 +332,16 @@ class CircularCloseButton(QPushButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._hovered = False
+        self._palette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self.setFixedSize(self.DIAMETER, self.DIAMETER)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName("Fechar BackseatAI")
         self.setToolTip("Fechar BackseatAI")
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.update()
 
     def enterEvent(self, event) -> None:
         self._hovered = True
@@ -184,15 +362,24 @@ class CircularCloseButton(QPushButton):
         radius = diameter / 2.0
         bounds = QRectF(cx - radius, cy - radius, diameter, diameter)
         pressed = self.isDown()
+        accent = QColor(self._palette.accent_on_primary)
+        accent_soft = QColor(accent)
+        accent_soft.setAlpha(150)
+        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
+        surface = QColor(self._palette.surface_elevated)
+        foreground = QColor(self._palette.foreground)
         if pressed:
-            fill, border, icon = QColor("#FFFFFF"), QColor("#FFFFFF"), QColor("#09090B")
+            fill, border, icon = accent, accent, on_accent
         elif self._hovered:
-            fill, border, icon = QColor("#272730"), QColor("#FFFFFF"), QColor("#FFFFFF")
+            fill = QColor(mix_colors(self._palette.surface_elevated, self._palette.accent_on_primary, 0.35))
+            border, icon = accent, foreground
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 95))
+            halo = QColor(accent)
+            halo.setAlpha(95)
+            painter.setBrush(halo)
             painter.drawEllipse(bounds.adjusted(-1, -1, 1, 1))
         else:
-            fill, border, icon = QColor("#1B1B21"), QColor("#2E2E38"), QColor("#A1A1AA")
+            fill, border, icon = surface, accent_soft, foreground
         painter.setPen(QPen(border, 1))
         painter.setBrush(fill)
         painter.drawEllipse(bounds)
@@ -206,12 +393,22 @@ class CircularCloseButton(QPushButton):
 
 
 class IslandPanel(QFrame):
-    """Painel com contorno branco e halo pintados no próprio widget."""
+    """Casca da ilha/gota desenhada 100% via ``QPainterPath`` (zero conflito de QSS).
+
+    A borda encostada (Modo Gota) chega até a borda da janela e **não** recebe
+    traço, para a barra ficar literalmente colada à extremidade da tela.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._active = False
+        self._dock_edge: Optional[str] = None
+        self._palette: ThemePalette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
+        self._radius = 24.0
+        self._flare = 10.0
         self.setObjectName("island")
+        # Sem fundo/borda no QSS: tudo é pintado no paintEvent (evita conflito).
+        self.setStyleSheet("#island { background: transparent; border: none; }")
 
     def set_active(self, active: bool) -> None:
         active = bool(active)
@@ -219,15 +416,52 @@ class IslandPanel(QFrame):
             self._active = active
             self.update()
 
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if not self._active:
-            return
+    def set_dock_edge(self, dock_edge: Optional[str]) -> None:
+        if self._dock_edge != dock_edge:
+            self._dock_edge = dock_edge
+            self.update()
+
+    def apply_theme(self, palette: ThemePalette) -> None:
+        self._palette = palette
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ARG002
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+        # No Modo Gota a aresta encostada alcança a borda real da tela.
+        if self._dock_edge == "top":
+            rect.setTop(0.0)
+        elif self._dock_edge == "bottom":
+            rect.setBottom(float(self.height()))
+        elif self._dock_edge == "left":
+            rect.setLeft(0.0)
+        elif self._dock_edge == "right":
+            rect.setRight(float(self.width()))
+
+        fill = QColor(self._palette.primary)
+        fill.setAlpha(246)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill)
+        painter.drawPath(build_panel_path(rect, self._dock_edge, self._radius, self._flare))
+
+        border_path = build_panel_border_path(rect, self._dock_edge, self._radius, self._flare)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 90), 2))
-        painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 24, 24)
+        accent = QColor(self._palette.accent_on_primary)
+        if self._active:
+            glow = QColor(accent)
+            glow.setAlpha(80)
+            painter.setPen(QPen(glow, 4))
+            painter.drawPath(border_path)
+            painter.setPen(QPen(accent, 2))
+        else:
+            # Repouso: acento visível (alpha ~160) para a cor secundária refletir
+            # na casca mesmo quando ociosa.
+            rest = QColor(self._palette.border_idle)
+            rest.setAlpha(160)
+            painter.setPen(QPen(rest, 1))
+        painter.drawPath(border_path)
+
 
 
 class ClosePopup(QWidget):
@@ -286,7 +520,15 @@ class SidebarWindow(QWidget):
         self._expanded = False
         self._anim: Optional[QPropertyAnimation] = None
         self._stealth_active = bool(self.config.get("stealth_mode", False))
+        self._muted = False
         self._history: list[tuple[str, str]] = []
+        self._radius = 24.0
+        self._flare = 10.0
+        # Estado de estilo precisa existir antes de posicionar a janela.
+        self._ui_mode = DEFAULT_UI_MODE
+        self._dock_edge: Optional[str] = None
+        self._palette: ThemePalette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
+        self._reload_style()
         self._build_ui()
         self._apply_position()
         self.apply_settings()
@@ -298,11 +540,11 @@ class SidebarWindow(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         self._panel = IslandPanel()
-        self._panel.setStyleSheet("#island { background:rgba(9,9,11,246); border:1px solid #2C2C34; border-radius:25px; }")
         root.addWidget(self._panel)
         layout = QVBoxLayout(self._panel)
         layout.setContentsMargins(11, 7, 11, 7)
         layout.setSpacing(7)
+        self._panel_layout = layout
 
         header = QHBoxLayout()
         header.setSpacing(8)
@@ -311,7 +553,6 @@ class SidebarWindow(QWidget):
         self._icon_btn.setIconSize(QSize(22, 22))
         self._icon_btn.setToolTip("Clique para expandir ou recolher o log")
         self._icon_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._icon_btn.setStyleSheet("QPushButton { background:#1E1E24; border:1px solid #2B2B33; border-radius:16px; } QPushButton:hover { background:#32323C; }")
         self._icon_btn.clicked.connect(self.toggle_expanded)
         header.addWidget(self._icon_btn)
         self._visualizer = AudioVisualizerWidget()
@@ -338,13 +579,11 @@ class SidebarWindow(QWidget):
         self._response.setReadOnly(True)
         self._response.document().setMaximumBlockCount(240)
         self._response.setMinimumHeight(150)
-        self._response.setStyleSheet("QTextEdit { background:#16161A; color:#E4E4E7; border:1px solid #2B2B33; border-radius:10px; padding:8px; selection-background-color:#454552; } QScrollBar:vertical { background:#16161A; width:7px; margin:2px; } QScrollBar::handle:vertical { background:#454552; border-radius:3px; min-height:20px; } QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height:0; }")
         content_layout.addWidget(self._response)
         input_row = QHBoxLayout()
         self._input = QLineEdit()
         self._input.setPlaceholderText("Digite um comando...")
         self._input.setFixedHeight(34)
-        self._input.setStyleSheet("QLineEdit { background:#141418; color:#FFFFFF; border:1px solid #2E2E38; border-radius:17px; padding:0 12px; } QLineEdit:focus { border:1.5px solid #FFFFFF; }")
         self._input.installEventFilter(self)
         input_row.addWidget(self._input, 1)
         input_row.setContentsMargins(4, 4, 4, 4)
@@ -375,8 +614,15 @@ class SidebarWindow(QWidget):
         self._history.append((who, text))
         if len(self._history) > 60:
             del self._history[:-60]
-        self._response.append(f"<b style='color:#A1A1AA'>{who}</b><br>{text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace(chr(10), '<br>')}<br>")
+        self._response.append(f"<b style='color:{self._palette.muted_foreground}'>{who}</b><br>{text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace(chr(10), '<br>')}<br>")
         self._response.verticalScrollBar().setValue(self._response.verticalScrollBar().maximum())
+
+    def _resolved_position(self) -> str:
+        raw = self.config.get("island_position", self.config.get("sidebar_position", "top_center"))
+        pos = self.POSITION_MIGRATION.get(raw, raw)
+        if pos not in self.POSITIONS:
+            pos = "top_center"
+        return pos
 
     def _anchor_rect(self, width: int, height: int) -> QRect:
         from PySide6.QtGui import QGuiApplication
@@ -386,29 +632,51 @@ class SidebarWindow(QWidget):
         if screen is None:
             return QRect(14, 54, width, height)
         available, full = screen.availableGeometry(), screen.geometry()
-        pos = self.POSITION_MIGRATION.get(self.config.get("island_position", self.config.get("sidebar_position", "top_center")), self.config.get("island_position", self.config.get("sidebar_position", "top_center")))
-        if pos not in self.POSITIONS:
-            pos = "top_center"
+        pos = self._resolved_position()
         edge = max(0, int(self.config.get("island_edge_margin", 14)))
-        top_extra = max(0, min(120, int(self.config.get("island_top_margin", 14))))
-        top = available.top() + top_extra
-        if available.top() == full.top():
-            top += 40
-        right, bottom = available.right() + 1 - edge, available.bottom() + 1 - edge
-        if pos.endswith("left"):
+
+        if self._dock_edge is None:
+            # Modo Ilha: preserva integralmente a heurística da v1.2.0.
+            top_extra = max(0, min(120, int(self.config.get("island_top_margin", 14))))
+            top = available.top() + top_extra
+            if available.top() == full.top():
+                top += 40
+            right, bottom = available.right() + 1 - edge, available.bottom() + 1 - edge
+            if pos.endswith("left"):
+                x = available.left() + edge
+            elif pos.endswith("right"):
+                x = right - width
+            else:
+                x = available.left() + (available.width() - width) // 2
+            if pos.startswith("top_"):
+                y = top
+            elif pos.startswith("middle_"):
+                y = available.top() + (available.height() - self._collapsed_height) // 2
+            else:
+                y = bottom - height
+            if height > self._collapsed_height and pos.startswith("bottom_"):
+                y = max(top, bottom - height)
+            x = max(available.left(), min(x, available.right() + 1 - width))
+            y = max(available.top(), min(y, available.bottom() + 1 - height))
+            return QRect(x, y, width, height)
+
+        # Modo Gota (drip): colada em UMA borda, SEM margem superior extra.
+        if self._dock_edge == "top":
+            y = available.top()
+        elif self._dock_edge == "bottom":
+            y = available.bottom() - height + 1
+        else:
+            y = available.top() + (available.height() - height) // 2
+        if self._dock_edge == "left":
+            x = available.left()
+        elif self._dock_edge == "right":
+            x = available.right() - width + 1
+        elif pos.endswith("left"):
             x = available.left() + edge
         elif pos.endswith("right"):
-            x = right - width
+            x = available.right() + 1 - width - edge
         else:
             x = available.left() + (available.width() - width) // 2
-        if pos.startswith("top_"):
-            y = top
-        elif pos.startswith("middle_"):
-            y = available.top() + (available.height() - self._collapsed_height) // 2
-        else:
-            y = bottom - height
-        if height > self._collapsed_height and pos.startswith("bottom_"):
-            y = max(top, bottom - height)
         x = max(available.left(), min(x, available.right() + 1 - width))
         y = max(available.top(), min(y, available.bottom() + 1 - height))
         return QRect(x, y, width, height)
@@ -453,28 +721,49 @@ class SidebarWindow(QWidget):
         self._visualizer.set_state(state)
         active = state in {"listening", "speaking"}
         self._panel.set_active(active)
-        self._panel.setStyleSheet(
-            "#island { background:rgba(9,9,11,246); border:1px solid #FFFFFF; border-radius:25px; }"
-            if active else
-            "#island { background:rgba(9,9,11,246); border:1px solid #2C2C34; border-radius:25px; }"
-        )
         self._update_visuals()
 
     def set_muted(self, muted: bool) -> None:
         self._muted = bool(muted)
         self._mute_btn.setIcon(self._microphone_icon(muted))
         self._mute_btn.setToolTip("Desmutar microfone" if muted else "Mutar microfone")
-        self._mute_btn.setStyleSheet("QPushButton { color:#71717A; background:#26262E; border:1px solid #2B2B33; border-radius:15px; font-size:16px; }" if muted else "QPushButton { color:#D4D4D8; background:transparent; border:1px solid transparent; border-radius:15px; font-size:16px; } QPushButton:hover { background:#24242B; }")
+        self._mute_btn.setStyleSheet(self._mute_button_style())
         if muted or self._visualizer._state == "muted":
             self._visualizer.set_state("muted" if muted else "idle")
 
-    @staticmethod
-    def _microphone_icon(muted: bool) -> QIcon:
+    def _mute_icon_color(self, muted: bool) -> str:
+        """Cor do ícone do microfone, com contraste garantido sobre ``primary``.
+
+        Desmutado: acento visível (a secundária quando contrasta; senão o
+        fallback WCAG ``foreground``). Mutado: cor de alerta com contraste
+        garantido (nunca desaparece em fundo branco).
+        """
+        if muted:
+            return muted_alert_color(self._palette.primary)
+        return self._palette.accent_on_primary
+
+    def _mute_button_style(self) -> str:
+        """Estilo do botão de mute derivado SEMPRE da paleta atual (sem hardcode)."""
+        p = self._palette
+        if self._muted:
+            muted = muted_alert_color(p.primary)
+            return (
+                "QPushButton { background:%s; border:1px solid %s; border-radius:15px; } "
+                "QPushButton:hover { border-color:%s; }"
+                % (p.surface_elevated, muted, muted)
+            )
+        return (
+            "QPushButton { background:transparent; border:1px solid transparent; border-radius:15px; } "
+            "QPushButton:hover { background:%s; border-color:%s; }"
+            % (p.surface_elevated, p.accent_on_primary)
+        )
+
+    def _microphone_icon(self, muted: bool) -> QIcon:
         pixmap = QPixmap(32, 32)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QColor("#71717A" if muted else "#D4D4D8"))
+        painter.setPen(QColor(self._mute_icon_color(muted)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(QRect(12, 5, 8, 15), 4, 4)
         painter.drawArc(QRect(8, 10, 16, 15), 180 * 16, 180 * 16)
@@ -495,19 +784,74 @@ class SidebarWindow(QWidget):
         self._response.clear()
         for who, text in self._history:
             safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "<br>")
-            self._response.append(f"<b style='color:#A1A1AA'>{who}</b><br>{safe}<br>")
+            self._response.append(f"<b style='color:{self._palette.muted_foreground}'>{who}</b><br>{safe}<br>")
         self.expand()
 
+    def _reload_style(self) -> None:
+        """Recarrega modo (Ilha/Gota), cores e recalcula paleta + borda encostada."""
+        ui_mode = self.config.get("ui_mode", DEFAULT_UI_MODE)
+        if ui_mode not in VALID_UI_MODES:
+            ui_mode = DEFAULT_UI_MODE
+        self._ui_mode = ui_mode
+        self._palette = build_theme_palette(
+            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR),
+            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR),
+            ui_mode,
+        )
+        self._dock_edge = dock_edge_for_position(self._resolved_position(), ui_mode)
+
+    def _apply_panel_padding(self) -> None:
+        """Reserva padding extra onde há orelhas/cantos da Gota (nunca corta widgets)."""
+        left = right = 11
+        top = bottom = 7
+        if self._dock_edge == "top":
+            top += int(self._flare)
+        elif self._dock_edge == "bottom":
+            bottom += int(self._flare)
+        elif self._dock_edge == "left":
+            left += int(self._flare)
+        elif self._dock_edge == "right":
+            right += int(self._flare)
+        self._panel_layout.setContentsMargins(left, top, right, bottom)
+
+    def _apply_theme_to_widgets(self) -> None:
+        """Aplica a paleta em todos os subwidgets (visível em fundo claro ou escuro)."""
+        p = self._palette
+        # Regenera o ícone do microfone com a paleta ATUAL. Corrige o bug do ícone
+        # herdado (claro) que sumia ao trocar para fundo claro/branco em tempo real.
+        self._mute_btn.setIcon(self._microphone_icon(bool(getattr(self, "_muted", False))))
+        self._mute_btn.setStyleSheet(self._mute_button_style())
+        self._response.setStyleSheet(
+            "QTextEdit { background:%s; color:%s; border:1px solid %s; border-radius:10px; padding:8px; "
+            "selection-background-color:%s; selection-color:%s; } "
+            "QScrollBar:vertical { background:%s; width:7px; margin:2px; } "
+            "QScrollBar::handle:vertical { background:%s; border-radius:3px; min-height:20px; } "
+            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height:0; }"
+            % (p.surface_elevated, p.foreground, p.border_inactive, p.secondary, p.on_secondary,
+               p.surface_elevated, p.border_inactive)
+        )
+        self._input.setStyleSheet(
+            "QLineEdit { background:%s; color:%s; border:1px solid %s; border-radius:17px; padding:0 12px; } "
+            "QLineEdit:focus { border:1.5px solid %s; }"
+            % (p.surface_elevated, p.foreground, p.border_inactive, p.accent_on_primary)
+        )
+        self._send_button.apply_theme(p)
+        self._close_btn.apply_theme(p)
+        self._visualizer.apply_theme(p)
+
     def _update_visuals(self) -> None:
+        p = self._palette
         active = getattr(self._visualizer, "_state", "idle") in {"listening", "speaking"}
-        icon = load_assistant_icon(self.config.get("custom_icon_path", ""), "#09090B" if active else "#A1A1AA")
+        icon = load_assistant_icon(self.config.get("custom_icon_path", ""), p.foreground)
         self._icon_btn.setIcon(icon)
+        accent = p.accent_on_primary
+        # Fundo claro: "pill" sutil atrás do ícone para ele não apagar em branco.
+        icon_bg = mix_colors(p.primary, "#000000", 0.12) if relative_luminance(p.primary) > 0.5 else p.surface_elevated
+        border_width = 2 if active else 1
         self._icon_btn.setStyleSheet(
-            "QPushButton { background:#FFFFFF; border:1px solid #FFFFFF; border-radius:16px; } "
-            "QPushButton:hover { background:#FFFFFF; border-color:#FFFFFF; }"
-            if active else
-            "QPushButton { background:#1E1E24; border:1px solid #2B2B33; border-radius:16px; } "
-            "QPushButton:hover { background:#32323C; }"
+            "QPushButton { background:%s; border:%dpx solid %s; border-radius:16px; } "
+            "QPushButton:hover { background:%s; border-color:%s; }"
+            % (icon_bg, border_width, accent, mix_colors(icon_bg, accent, 0.25), accent)
         )
         name = self.config.get("assistant_name", "BackseatAI")
         self.setWindowTitle(name)
@@ -517,6 +861,12 @@ class SidebarWindow(QWidget):
         self.stealth_toggled.emit(checked)
 
     def apply_settings(self) -> None:
+        """Hot-reload sem reiniciar: recarrega modo/cores, aplica tema e reposiciona."""
+        self._reload_style()
+        self._panel.set_dock_edge(self._dock_edge)
+        self._panel.apply_theme(self._palette)
+        self._apply_panel_padding()
+        self._apply_theme_to_widgets()
         self._apply_position()
         flags = self.windowFlags()
         if self.config.get("always_on_top", True):
@@ -525,4 +875,7 @@ class SidebarWindow(QWidget):
             flags &= ~Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self._update_visuals()
+        # Repaint imediato garantido em todos os controles (hot-reload visível).
+        for widget in (self._panel, self._visualizer, self._mute_btn, self._close_btn, self._icon_btn):
+            widget.update()
         self.show()

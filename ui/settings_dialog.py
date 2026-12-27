@@ -46,6 +46,14 @@ from core.hotkey_utils import (
 from ui.tray import load_assistant_icon
 from audio.audio_engine import VOICE_PRESETS
 from core.version import __version__ as APP_VERSION
+from core.theme import (
+    COLOR_PRESETS,
+    DEFAULT_PRIMARY_COLOR,
+    DEFAULT_SECONDARY_COLOR,
+    DEFAULT_UI_MODE,
+    VALID_UI_MODES,
+    normalize_hex_color,
+)
 
 
 class HotkeyCaptureEdit(QLineEdit):
@@ -113,6 +121,7 @@ class SettingsDialog(QDialog):
     save_finished = Signal(str)
     input_devices_loaded = Signal(object)
     position_changed = Signal()
+    style_changed = Signal()
     test_voice_requested = Signal(str)
     hotkey_recording_started = Signal()
     hotkey_recording_finished = Signal()
@@ -128,6 +137,13 @@ class SettingsDialog(QDialog):
         self._hotkey_recording_original = self._hotkey_pending
         self._original_island_position = self.config.get("island_position", self.config.get("sidebar_position", "top_center"))
         self._original_island_margin = int(self.config.get("island_top_margin", 14))
+        self._original_ui_mode = self.config.get("ui_mode", DEFAULT_UI_MODE)
+        self._original_primary_color = normalize_hex_color(
+            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR), fallback=DEFAULT_PRIMARY_COLOR
+        )
+        self._original_secondary_color = normalize_hex_color(
+            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
+        )
         self._saved_device_index = self.config.get("input_device_index", None)
         self.save_finished.connect(self._finish_save)
         self.input_devices_loaded.connect(self._populate_input_devices)
@@ -150,16 +166,23 @@ class SettingsDialog(QDialog):
         self._tab_geral.setFrameShape(QScrollArea.Shape.NoFrame)
         self._geral_content = QWidget()
         self._tab_geral.setWidget(self._geral_content)
+        self._tab_estilo = QScrollArea()
+        self._tab_estilo.setWidgetResizable(True)
+        self._tab_estilo.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._estilo_content = QWidget()
+        self._tab_estilo.setWidget(self._estilo_content)
         self._tab_apis = QWidget()
         self._tab_apps = QWidget()
         self._tab_rotinas = QWidget()
 
         self._tabs.addTab(self._tab_geral, "Geral")
+        self._tabs.addTab(self._tab_estilo, "Estilo")
         self._tabs.addTab(self._tab_apis, "APIs")
         self._tabs.addTab(self._tab_apps, "Apps & Projetos")
         self._tabs.addTab(self._tab_rotinas, "Rotinas")
 
         self._build_geral()
+        self._build_estilo()
         self._build_apis()
         self._build_apps()
         self._build_rotinas()
@@ -190,37 +213,6 @@ class SettingsDialog(QDialog):
         icon_row = self._create_file_picker_row(self.edt_icon, self._choose_icon, self._reset_icon, clear_text="Padrão")
         icon_row.layout().addWidget(self.lbl_icon_prev)
         f.addRow("Ícone personalizado:", icon_row)
-
-        self.position_buttons = {}
-        self._position_group = QButtonGroup(self)
-        self._position_group.setExclusive(True)
-        position_pad = QWidget()
-        grid = QGridLayout(position_pad)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(4)
-        positions = {
-            (0, 0): ("top_left", "↖ Topo Esq"), (0, 1): ("top_center", "↑ Topo Centro"),
-            (0, 2): ("top_right", "↗ Topo Dir"), (1, 0): ("middle_left", "← Esq Meio"),
-            (1, 2): ("middle_right", "→ Dir Meio"), (2, 0): ("bottom_left", "↙ Esq Inf"),
-            (2, 1): (None, "Área da barra fixa"), (2, 2): ("bottom_right", "↘ Dir Inf"),
-        }
-        for (row, col), (value, label) in positions.items():
-            button = QPushButton(label)
-            button.setMinimumHeight(32)
-            if value is None:
-                button.setEnabled(False)
-                button.setStyleSheet("QPushButton:disabled { color:#6E6E7A; background:#16161A; border:1px dashed #2B2B33; }")
-            else:
-                button.setCheckable(True)
-                button.clicked.connect(lambda checked=False, pos=value: self._set_pos(pos))
-                self._position_group.addButton(button)
-                self.position_buttons[value] = button
-            grid.addWidget(button, row, col)
-        f.addRow("Posição da ilha:", position_pad)
-        self.spin_island_margin = QSpinBox()
-        self.spin_island_margin.setRange(0, 120)
-        self.spin_island_margin.valueChanged.connect(self._update_live_margin)
-        f.addRow("Margem superior extra (px):", self.spin_island_margin)
 
         self.edt_voice = QLineEdit()
         self.edt_voice.setReadOnly(True)
@@ -399,6 +391,205 @@ class SettingsDialog(QDialog):
 
         self.combo_wake_engine.currentIndexChanged.connect(self._toggle_wake_controls)
         self._toggle_wake_controls()
+
+    def _build_estilo(self) -> None:
+        """Aba Estilo: formato (Ilha/Gota), posição/margem e cores do tema."""
+        v = QVBoxLayout(self._estilo_content)
+
+        grp_mode = QGroupBox("Formato da Barra / Aparência")
+        mv = QVBoxLayout(grp_mode)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        mode_row = QHBoxLayout()
+        self.btn_mode_island = QPushButton("Ilha flutuante")
+        self.btn_mode_drip = QPushButton("Gota / Notch")
+        for button, mode in ((self.btn_mode_island, "island"), (self.btn_mode_drip, "drip")):
+            button.setCheckable(True)
+            button.setMinimumHeight(36)
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, m=mode: self._set_ui_mode(m))
+            self._mode_group.addButton(button)
+            mode_row.addWidget(button)
+        mv.addLayout(mode_row)
+        self.lbl_mode_help = QLabel()
+        self.lbl_mode_help.setWordWrap(True)
+        self.lbl_mode_help.setStyleSheet("color:#A1A1AA; font-size:11px;")
+        mv.addWidget(self.lbl_mode_help)
+        v.addWidget(grp_mode)
+
+        grp_pos = QGroupBox("Posição na Tela")
+        f = QFormLayout(grp_pos)
+        self._configure_form(f)
+        self.position_buttons = {}
+        self._position_group = QButtonGroup(self)
+        self._position_group.setExclusive(True)
+        position_pad = QWidget()
+        grid = QGridLayout(position_pad)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        positions = {
+            (0, 0): ("top_left", "↖ Topo Esq"), (0, 1): ("top_center", "↑ Topo Centro"),
+            (0, 2): ("top_right", "↗ Topo Dir"), (1, 0): ("middle_left", "← Esq Meio"),
+            (1, 2): ("middle_right", "→ Dir Meio"), (2, 0): ("bottom_left", "↙ Esq Inf"),
+            (2, 1): (None, "Área da barra fixa"), (2, 2): ("bottom_right", "↘ Dir Inf"),
+        }
+        for (row, col), (value, label) in positions.items():
+            button = QPushButton(label)
+            button.setMinimumHeight(32)
+            if value is None:
+                button.setEnabled(False)
+                button.setStyleSheet("QPushButton:disabled { color:#6E6E7A; background:#16161A; border:1px dashed #2B2B33; }")
+            else:
+                button.setCheckable(True)
+                button.clicked.connect(lambda checked=False, pos=value: self._set_pos(pos))
+                self._position_group.addButton(button)
+                self.position_buttons[value] = button
+            grid.addWidget(button, row, col)
+        f.addRow("Posição da ilha:", position_pad)
+        self.spin_island_margin = QSpinBox()
+        self.spin_island_margin.setRange(0, 120)
+        self.spin_island_margin.valueChanged.connect(self._update_live_margin)
+        f.addRow("Margem superior extra (px):", self.spin_island_margin)
+        self.lbl_margin_note = QLabel(
+            "A margem superior extra só se aplica ao modo Ilha (a Gota fica colada à borda da tela)."
+        )
+        self.lbl_margin_note.setWordWrap(True)
+        self.lbl_margin_note.setStyleSheet("color:#A1A1AA; font-size:11px; padding-left:2px;")
+        f.addRow(self.lbl_margin_note)
+        v.addWidget(grp_pos)
+
+        self._build_estilo_colors(v)
+
+    def _build_estilo_colors(self, v: QVBoxLayout) -> None:
+        """Bloco de cores (primária/secundária) + botão de restaurar padrão."""
+        grp_primary = QGroupBox("Cor Primária (Fundo)")
+        (self.primary_swatches, self.edt_primary_color,
+         self.lbl_primary_preview, self.lbl_primary_warn) = self._build_color_selector(grp_primary, "primary")
+        v.addWidget(grp_primary)
+
+        grp_secondary = QGroupBox("Cor Secundária (Destaque)")
+        (self.secondary_swatches, self.edt_secondary_color,
+         self.lbl_secondary_preview, self.lbl_secondary_warn) = self._build_color_selector(grp_secondary, "secondary")
+        v.addWidget(grp_secondary)
+
+        self.btn_restore_style = QPushButton("Restaurar estilo padrão")
+        self.btn_restore_style.setCursor(Qt.PointingHandCursor)
+        self.btn_restore_style.setMinimumHeight(32)
+        self.btn_restore_style.clicked.connect(self._restore_default_style)
+        v.addWidget(self.btn_restore_style)
+        v.addStretch()
+
+    def _build_color_selector(self, group: QGroupBox, which: str):
+        """Grade de swatches + campo #HEX + preview colorido com validação visual."""
+        v = QVBoxLayout(group)
+        swatch_container = QWidget()
+        grid = QGridLayout(swatch_container)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        swatches = {}
+        for index, (name, hex_value) in enumerate(COLOR_PRESETS):
+            button = QPushButton()
+            button.setFixedSize(26, 26)
+            button.setToolTip(f"{name} ({hex_value})")
+            button.setCheckable(True)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(
+                "QPushButton { background:%s; border:1px solid #454552; border-radius:6px; } "
+                "QPushButton:checked { border:2px solid #FFFFFF; }" % hex_value
+            )
+            button.clicked.connect(lambda checked=False, h=hex_value: self._apply_color(which, h))
+            swatches[hex_value] = button
+            grid.addWidget(button, index // 5, index % 5)
+
+        row = QHBoxLayout()
+        row.addWidget(swatch_container)
+        line = QLineEdit()
+        line.setPlaceholderText("#RRGGBB")
+        line.setMaxLength(7)
+        line.setFixedWidth(96)
+        line.textChanged.connect(lambda text, w=which: self._on_color_text(w, text))
+        preview = QLabel()
+        preview.setFixedSize(24, 24)
+        preview.setStyleSheet("border:1px solid #454552; border-radius:4px; background:#000000;")
+        warn = QLabel("")
+        warn.setStyleSheet("color:#EF4444; font-size:11px;")
+        row.addWidget(line)
+        row.addWidget(preview)
+        row.addWidget(warn)
+        row.addStretch(1)
+        v.addLayout(row)
+        return swatches, line, preview, warn
+
+    def _color_widgets(self, which: str):
+        if which == "secondary":
+            return self.secondary_swatches, self.edt_secondary_color, self.lbl_secondary_preview, self.lbl_secondary_warn
+        return self.primary_swatches, self.edt_primary_color, self.lbl_primary_preview, self.lbl_primary_warn
+
+    def _on_color_text(self, which: str, text: str) -> None:
+        """Feedback visual enquanto digita; um #HEX inválido não é aplicado na ilha."""
+        _swatches, line, preview, warn = self._color_widgets(which)
+        normalized = normalize_hex_color(text)
+        if normalized is None:
+            if not text.strip():
+                # Campo vazio: volta ao estilo normal e restaura o preview para a cor
+                # válida atual (antes ficava preso no vermelho de "HEX inválido").
+                line.setStyleSheet("")
+                warn.setText("")
+                key = "island_color_secondary" if which == "secondary" else "island_color_primary"
+                current = normalize_hex_color(self.config.get(key, ""))
+                preview.setStyleSheet(
+                    "border:1px solid #454552; border-radius:4px; background:%s;"
+                    % (current or "#000000")
+                )
+                return
+            line.setStyleSheet("QLineEdit { border:1.5px solid #EF4444; }")
+            preview.setStyleSheet("border:2px solid #EF4444; border-radius:4px; background:#2A1414;")
+            warn.setText("HEX inválido")
+            return
+        warn.setText("")
+        self._apply_color(which, normalized, sync_field=False)
+
+    def _apply_color(self, which: str, hex_value: str, sync_field: bool = True) -> None:
+        """Aplica uma cor válida ao config + preview + swatch, com live-preview."""
+        normalized = normalize_hex_color(hex_value)
+        if normalized is None:
+            return
+        key = "island_color_secondary" if which == "secondary" else "island_color_primary"
+        self.config.set(key, normalized)
+        swatches, line, preview, warn = self._color_widgets(which)
+        if sync_field and line.text() != normalized:
+            line.blockSignals(True)
+            line.setText(normalized)
+            line.blockSignals(False)
+        line.setStyleSheet("")
+        warn.setText("")
+        preview.setStyleSheet("border:1px solid #454552; border-radius:4px; background:%s;" % normalized)
+        for swatch_hex, button in swatches.items():
+            button.setChecked(swatch_hex == normalized)
+        self.style_changed.emit()
+
+    def _set_ui_mode(self, mode: str) -> None:
+        if mode not in VALID_UI_MODES:
+            mode = DEFAULT_UI_MODE
+        self.btn_mode_island.setChecked(mode == "island")
+        self.btn_mode_drip.setChecked(mode == "drip")
+        self.config.set("ui_mode", mode)
+        is_drip = mode == "drip"
+        self.spin_island_margin.setEnabled(not is_drip)
+        self.lbl_margin_note.setVisible(is_drip)
+        self.lbl_mode_help.setText(
+            "A barra fica colada apenas à borda da tela (topo ou base), estilo 'notch'. "
+            "A margem superior extra é ignorada neste modo."
+            if is_drip else
+            "Ilha flutuante com os quatro cantos arredondados, posicionada livremente na tela."
+        )
+        self.style_changed.emit()
+
+    def _restore_default_style(self) -> None:
+        """Volta para Ilha + #09090B + #FFFFFF (com preview ao vivo)."""
+        self._set_ui_mode(DEFAULT_UI_MODE)
+        self._apply_color("primary", DEFAULT_PRIMARY_COLOR)
+        self._apply_color("secondary", DEFAULT_SECONDARY_COLOR)
 
     def _create_file_picker_row(self, line_edit: QLineEdit, browse_cb, clear_cb=None,
                                 clear_text: str = "Limpar", browse_text: str = "Escolher...") -> QWidget:
@@ -710,6 +901,9 @@ class SettingsDialog(QDialog):
         self.spin_island_margin.blockSignals(True)
         self.spin_island_margin.setValue(int(self.config.get("island_top_margin", 14)))
         self.spin_island_margin.blockSignals(False)
+        self._set_ui_mode(self._original_ui_mode)
+        self._apply_color("primary", self._original_primary_color)
+        self._apply_color("secondary", self._original_secondary_color)
         saved_voice = self.config.get("tts_voice", "pt-BR-AntonioNeural")
         saved_profile = self.config.get("tts_profile")
         if saved_profile not in VOICE_PRESETS:
@@ -797,6 +991,25 @@ class SettingsDialog(QDialog):
         self.config.set("island_top_margin", self.spin_island_margin.value())
         self._original_island_position = selected_position
         self._original_island_margin = self.spin_island_margin.value()
+        # --- Aba Estilo: formato (Ilha/Gota) e cores do tema ---
+        ui_mode = "drip" if self.btn_mode_drip.isChecked() else "island"
+        if ui_mode not in VALID_UI_MODES:
+            ui_mode = DEFAULT_UI_MODE
+        self.config.set("ui_mode", ui_mode)
+        for key, field, default in (
+            ("island_color_primary", self.edt_primary_color, DEFAULT_PRIMARY_COLOR),
+            ("island_color_secondary", self.edt_secondary_color, DEFAULT_SECONDARY_COLOR),
+        ):
+            # Hex inválido é ignorado: mantém-se o último valor válido (config atual).
+            normalized_input = normalize_hex_color(field.text())
+            self.config.set(key, normalized_input or normalize_hex_color(self.config.get(key, default), fallback=default))
+        self._original_ui_mode = ui_mode
+        self._original_primary_color = normalize_hex_color(
+            self.config.get("island_color_primary", DEFAULT_PRIMARY_COLOR), fallback=DEFAULT_PRIMARY_COLOR
+        )
+        self._original_secondary_color = normalize_hex_color(
+            self.config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR), fallback=DEFAULT_SECONDARY_COLOR
+        )
         self.config.set("tts_profile", self.combo_voice_profile.currentData() or "male_natural")
         self.config.set("tts_voice", self.edt_voice.text().strip() or "pt-BR-AntonioNeural")
         self.config.set("tts_voice_en", self.edt_voice_en.text().strip() or "en-US-AndrewNeural")
@@ -870,6 +1083,13 @@ class SettingsDialog(QDialog):
             self._hotkey_pending = self._hotkey_recording_original
         self.config.set("island_position", self._original_island_position)
         self.config.set("island_top_margin", self._original_island_margin)
+        # Restaura o estilo salvo (modo + cores) e reaplica a preview na barra.
+        self.config.set("ui_mode", self._original_ui_mode)
+        self.config.set("island_color_primary", self._original_primary_color)
+        self.config.set("island_color_secondary", self._original_secondary_color)
+        self._set_ui_mode(self._original_ui_mode)
+        self._apply_color("primary", self._original_primary_color)
+        self._apply_color("secondary", self._original_secondary_color)
         self.position_changed.emit()
         super().reject()
 

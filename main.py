@@ -247,6 +247,8 @@ class BackseatController(QObject):
             dlg = SettingsDialog(self.config, self.os, parent=None)
             dlg.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
             dlg.position_changed.connect(self.sidebar.apply_settings)
+            # Hot-reload do tema (modo Ilha/Gota + cores) enquanto o usuário ajusta.
+            dlg.style_changed.connect(self.sidebar.apply_settings)
             dlg.test_voice_requested.connect(self._test_voice_profile)
             # Pausa/retoma o listener global enquanto o usuario grava o atalho.
             dlg.hotkey_recording_started.connect(self._pause_hotkeys)
