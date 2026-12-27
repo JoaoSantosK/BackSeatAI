@@ -958,9 +958,18 @@ class SidebarWindow(QWidget):
             pass
 
     def _apply_position(self) -> None:
+        """Reposiciona a janela respeitando o estado atual (colapsado/expandido).
+
+        Com o Painel de Log aberto (``_expanded is True``) aplica a geometria
+        EXPANDIDA recalculada (``_target_rect(True)``) para o modo/orientação
+        atuais e mantém ``_content`` visível; colapsado usa o tamanho colapsado.
+        Isso elimina o bug do header esmagado quando ``apply_settings()`` roda
+        (troca Ilha<->Notch, posição/cor ou OK/Cancelar das Configurações) com o
+        Log aberto: nunca mais deixa ``_content`` visível dentro da caixa de 50px.
+        """
         self._stop_animation()
-        width, height = self._collapsed_size()
-        self.setGeometry(self._anchor_rect(width, height))
+        self._content.setVisible(self._expanded)
+        self.setGeometry(self._target_rect(self._expanded))
 
     def _animate_geometry(self, expanded: bool) -> None:
         target = self._target_rect(expanded)
@@ -1280,6 +1289,13 @@ class SidebarWindow(QWidget):
         self._panel.apply_theme(self._palette)
         self._apply_layout()
         self._apply_theme_to_widgets()
+        # Preserva o Painel de Log aberto AO VIVO: sincroniza a visibilidade de
+        # ``_content`` com ``_expanded`` e aplica a geometria COERENTE — expandida
+        # recalculada para o novo modo (Ilha/Notch) e orientação (horizontal/
+        # vertical), ou colapsada. ``_apply_position`` faz exatamente isso; sem
+        # essa coerência, trocar Ilha<->Notch/posição/cor (ou OK/Cancelar) com o
+        # Log aberto colapsava a janela para 50px esmagando o header.
+        self._content.setVisible(self._expanded)
         self._apply_position()
         flags = self.windowFlags()
         if self.config.get("always_on_top", True):

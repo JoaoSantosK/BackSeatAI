@@ -1596,6 +1596,127 @@ class VirtualOverrideGuardTests(unittest.TestCase):
             sidebar.close()
 
 
+class LogOpenSettingsRegressionTests(unittest.TestCase):
+    """v1.3.1: ``apply_settings()`` com o Log ABERTO nunca esmaga o header.
+
+    Regressão do bug: trocar Ilha<->Notch/posição/cor (ou OK/Cancelar do
+    ``SettingsDialog``) colapsava a janela para 50px mantendo ``_content``
+    visível, esmagando/cortando o header. Agora a geometria expandida é
+    preservada, coerente com o novo modo e a nova orientação.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode="island", position="top_center"):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        return cfg, sidebar
+
+    def _expand(self, sidebar):
+        sidebar.expand()
+        sidebar._anim.stop()
+        sidebar.setGeometry(sidebar._target_rect(True))
+        APP.processEvents()
+        APP.processEvents()
+
+    def test_expanded_log_survives_island_notch_switch(self):
+        cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            self._expand(sidebar)
+            for mode in ("drip", "island", "drip", "island"):
+                cfg.set("ui_mode", mode)
+                sidebar.apply_settings()
+                APP.processEvents()
+                self.assertTrue(sidebar._expanded, mode)
+                self.assertTrue(sidebar._content.isVisible(), mode)
+                self.assertGreater(sidebar.height(), 100, mode)   # nunca 50px
+                self.assertGreater(sidebar.width(), 50, mode)
+        finally:
+            sidebar.close()
+
+    def test_expanded_log_survives_horizontal_vertical_switch_then_collapses(self):
+        avail = _available_rect()
+        cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            self._expand(sidebar)
+            for position in ("middle_left", "middle_right", "top_center"):
+                cfg.set("island_position", position)
+                sidebar.apply_settings()
+                APP.processEvents()
+                self.assertTrue(sidebar._content.isVisible(), position)
+                geo = sidebar.geometry()
+                self.assertGreaterEqual(geo.left(), avail.left, position)
+                self.assertGreaterEqual(geo.top(), avail.top, position)
+                self.assertLessEqual(geo.right(), avail.right, position)
+                self.assertLessEqual(geo.bottom(), avail.bottom, position)
+                if position.startswith("middle"):
+                    self.assertGreater(sidebar.width(), sidebar._bar_short, position)
+                else:
+                    self.assertGreater(sidebar.height(), sidebar._bar_short, position)
+            # Colapsar depois recolhe limpo, sem resquício do Log visível.
+            sidebar.collapse()
+            sidebar._anim.stop()
+            sidebar.setGeometry(sidebar._target_rect(False))
+            APP.processEvents()
+            self.assertFalse(sidebar._expanded)
+            self.assertFalse(sidebar._content.isVisible())
+        finally:
+            sidebar.close()
+
+    def test_header_not_squashed_after_settings_change(self):
+        cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            self._expand(sidebar)
+            cfg.set("ui_mode", "drip")
+            sidebar.apply_settings()
+            APP.processEvents()
+            APP.processEvents()
+            self.assertGreaterEqual(sidebar._header_container.height(), 30)
+            path = _panel_path(sidebar)
+            panel = sidebar._panel
+            for name in _CONTROL_NAMES:
+                widget = getattr(sidebar, name)
+                self.assertTrue(widget.isVisible(), name)
+                for point in _corner_points_in_panel(panel, widget, 0):
+                    self.assertTrue(path.contains(point), f"{name} fora do painel em {point}")
+        finally:
+            sidebar.close()
+
+    def test_settings_dialog_ok_and_cancel_keep_log_expanded(self):
+        cfg, sidebar = self._sidebar("island", "top_center")
+        dlg = SettingsDialog(cfg, object())
+        dlg.style_changed.connect(sidebar.apply_settings)
+        dlg.position_changed.connect(sidebar.apply_settings)
+        try:
+            self._expand(sidebar)
+            dlg.btn_mode_drip.click()          # style_changed -> apply_settings
+            APP.processEvents()
+            self.assertTrue(sidebar._content.isVisible())
+            self.assertGreater(sidebar.height(), 100)
+            dlg.reject()                       # Cancelar -> position_changed
+            APP.processEvents()
+            self.assertTrue(sidebar._expanded)
+            self.assertTrue(sidebar._content.isVisible())
+            self.assertGreater(sidebar.height(), 100)
+            # OK-equivalente (nova troca de modo) também mantém o Log expandido.
+            dlg2 = SettingsDialog(cfg, object())
+            dlg2.style_changed.connect(sidebar.apply_settings)
+            dlg2.btn_mode_island.click()
+            APP.processEvents()
+            self.assertTrue(sidebar._content.isVisible())
+            self.assertGreater(sidebar.height(), 100)
+            dlg2.reject()
+        finally:
+            dlg.close()
+            sidebar.close()
+
+
 class VersionLiteralTests(unittest.TestCase):
     """O literal ``"1.0.0"`` de ``core/version.py`` segue intacto."""
 

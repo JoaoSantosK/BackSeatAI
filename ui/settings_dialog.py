@@ -8,7 +8,7 @@ from typing import Optional
 
 import threading
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QLabel,
@@ -45,6 +46,7 @@ from core.hotkey_utils import (
 )
 from ui.tray import load_assistant_icon
 from audio.audio_engine import VOICE_PRESETS
+from core.config_manager import CUSTOM_COLOR_SLOTS_COUNT
 from core.version import __version__ as APP_VERSION
 from core.theme import (
     COLOR_PRESETS,
@@ -148,6 +150,11 @@ class SettingsDialog(QDialog):
         )
         # Posição livre (arraste) anterior: preservada no Cancelar (rollback).
         self._original_custom_position = self.config.get("island_custom_position")
+        # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção):
+        # baseline do rollback no Cancelar e índice do slot selecionado.
+        self._original_custom_primary = self._custom_slots("primary")
+        self._original_custom_secondary = self._custom_slots("secondary")
+        self._selected_custom_slot = {"primary": None, "secondary": None}
         self._saved_device_index = self.config.get("input_device_index", None)
         self.save_finished.connect(self._finish_save)
         self.input_devices_loaded.connect(self._populate_input_devices)
@@ -195,9 +202,30 @@ class SettingsDialog(QDialog):
         save_button = botoes.button(QDialogButtonBox.Save)
         if save_button is not None:
             save_button.setStyleSheet("QPushButton { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; border-radius:5px; padding:6px 14px; font-weight:600; } QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; }")
+        # Enter/Return no campo #HEX NUNCA deve acionar o botão padrão (que
+        # fecharia o diálogo): desliga autoDefault/default em todos os botões.
+        for _button in botoes.buttons():
+            _button.setAutoDefault(False)
+            _button.setDefault(False)
         botoes.accepted.connect(self._on_save)
         botoes.rejected.connect(self.reject)
         layout.addWidget(botoes)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (API Qt)
+        """Consome Enter/Return no ``#HEX`` para confirmar a cor sem fechar a janela.
+
+        Necessário porque o ``QDialog`` trata Return/Enter como "acionar o botão
+        padrão" (fechar/salvar). Aqui a tecla é consumida e delegada a
+        ``_confirm_color`` (que preenche/atualiza o slot selecionado se aplicável).
+        """
+        if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if obj is getattr(self, "edt_primary_color", None):
+                self._confirm_color("primary")
+                return True
+            if obj is getattr(self, "edt_secondary_color", None):
+                self._confirm_color("secondary")
+                return True
+        return super().eventFilter(obj, event)
 
     def _build_geral(self) -> None:
         v = QVBoxLayout(self._geral_content)
@@ -491,7 +519,15 @@ class SettingsDialog(QDialog):
         v.addStretch()
 
     def _build_color_selector(self, group: QGroupBox, which: str):
-        """Grade de swatches + campo #HEX + preview colorido com validação visual."""
+        """Grade de swatches + campo #HEX + preview + 3 slots customizados.
+
+        Os ``2 * CUSTOM_COLOR_SLOTS_COUNT`` bloquinhos (``CUSTOM_COLOR_SLOTS_COUNT``
+        por seção: primária/secundária) ficam à direita do ``#HEX`` e do preview,
+        no MESMO tamanho/raio dos presets (26x26, raio 6), organizados numa grade
+        compacta 4 colunas x 2 linhas (``spacing=4``). O aviso ``warn`` vai numa
+        linha própria ABAIXO, de modo que exibir/ocultar "HEX inválido" nunca
+        empurra os bloquinhos lateralmente.
+        """
         v = QVBoxLayout(group)
         swatch_container = QWidget()
         grid = QGridLayout(swatch_container)
@@ -508,7 +544,9 @@ class SettingsDialog(QDialog):
                 "QPushButton { background:%s; border:1px solid #454552; border-radius:6px; } "
                 "QPushButton:checked { border:2px solid #FFFFFF; }" % hex_value
             )
-            button.clicked.connect(lambda checked=False, h=hex_value: self._apply_color(which, h))
+            button.clicked.connect(
+                lambda checked=False, h=hex_value, w=which: self._on_preset_clicked(w, h)
+            )
             swatches[hex_value] = button
             grid.addWidget(button, index // 5, index % 5)
 
@@ -518,23 +556,204 @@ class SettingsDialog(QDialog):
         line.setPlaceholderText("#RRGGBB")
         line.setMaxLength(7)
         line.setFixedWidth(96)
+        line.installEventFilter(self)
         line.textChanged.connect(lambda text, w=which: self._on_color_text(w, text))
         preview = QLabel()
         preview.setFixedSize(24, 24)
         preview.setStyleSheet("border:1px solid #454552; border-radius:4px; background:#000000;")
-        warn = QLabel("")
-        warn.setStyleSheet("color:#EF4444; font-size:11px;")
         row.addWidget(line)
         row.addWidget(preview)
-        row.addWidget(warn)
+        # Separador discreto + grade 4x2 de bloquinhos customizados à direita do
+        # #HEX/preview (mesmo alinhamento; `warn` fica abaixo, em linha própria).
+        row.addSpacing(10)
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setFixedHeight(24)
+        separator.setStyleSheet("color:#2B2B33;")
+        row.addWidget(separator)
+        row.addSpacing(6)
+        slot_grid_widget = QWidget()
+        slot_grid = QGridLayout(slot_grid_widget)
+        slot_grid.setContentsMargins(0, 0, 0, 0)
+        slot_grid.setSpacing(4)
+        slot_buttons = []
+        for index in range(CUSTOM_COLOR_SLOTS_COUNT):
+            slot = QPushButton()
+            slot.setFixedSize(26, 26)
+            slot.setCheckable(True)
+            slot.setCursor(Qt.PointingHandCursor)
+            slot.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            slot.clicked.connect(
+                lambda checked=False, w=which, i=index: self._on_slot_clicked(w, i)
+            )
+            slot.customContextMenuRequested.connect(
+                lambda pos, w=which, i=index: self._clear_custom_slot(w, i)
+            )
+            slot_buttons.append(slot)
+            # 8 bloquinhos em 2 linhas x 4 colunas.
+            slot_grid.addWidget(slot, index // 4, index % 4)
+        row.addWidget(slot_grid_widget)
         row.addStretch(1)
         v.addLayout(row)
+        # Aviso em linha própria (abaixo): não desloca os bloquinhos ao aparecer.
+        warn = QLabel("")
+        warn.setStyleSheet("color:#EF4444; font-size:11px;")
+        v.addWidget(warn)
+
+        if which == "secondary":
+            self.custom_secondary_slots = slot_buttons
+        else:
+            self.custom_primary_slots = slot_buttons
+        for index, slot in enumerate(slot_buttons):
+            self._style_custom_slot_button(slot, index, None)
         return swatches, line, preview, warn
 
     def _color_widgets(self, which: str):
         if which == "secondary":
             return self.secondary_swatches, self.edt_secondary_color, self.lbl_secondary_preview, self.lbl_secondary_warn
         return self.primary_swatches, self.edt_primary_color, self.lbl_primary_preview, self.lbl_primary_warn
+
+    # ------------------------------------------------------------------ #
+    # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _custom_slot_key(which: str) -> str:
+        """Chave do ``config.json`` dos slots da seção (primária/secundária)."""
+        return "custom_secondary_colors" if which == "secondary" else "custom_primary_colors"
+
+    def _custom_slots(self, which: str) -> list:
+        """Cópia normalizada (sempre ``CUSTOM_COLOR_SLOTS_COUNT`` itens) dos slots."""
+        raw = self.config.get(
+            self._custom_slot_key(which), [None] * CUSTOM_COLOR_SLOTS_COUNT
+        )
+        if not isinstance(raw, list):
+            raw = []
+        slots = []
+        for index in range(CUSTOM_COLOR_SLOTS_COUNT):
+            item = raw[index] if index < len(raw) else None
+            slots.append(normalize_hex_color(item) if item else None)
+        return slots
+
+    def _store_custom_slots(self, which: str, slots) -> None:
+        """Grava (em memória) os slots da seção como lista NOVA do tamanho canônico."""
+        self.config.set(
+            self._custom_slot_key(which), list(slots)[:CUSTOM_COLOR_SLOTS_COUNT]
+        )
+
+    def _custom_slot_buttons(self, which: str) -> list:
+        if which == "secondary":
+            return self.custom_secondary_slots
+        return self.custom_primary_slots
+
+    def _style_custom_slot_button(self, button: QPushButton, index: int, value) -> None:
+        """Pinta o bloquinho: vazio (tracejado) x preenchido (cor sólida)."""
+        if value:
+            button.setStyleSheet(
+                "QPushButton { background:%s; border:1px solid #454552; border-radius:6px; } "
+                "QPushButton:checked { border:2px solid #FFFFFF; }" % value
+            )
+            button.setToolTip(
+                f"Slot salvo {index + 1} ({value}) — clique para usar/editar; "
+                "botão direito para limpar"
+            )
+        else:
+            button.setStyleSheet(
+                "QPushButton { background:#1E1E24; border:1px dashed #52525B; border-radius:6px; } "
+                "QPushButton:checked { border:2px dashed #FFFFFF; }"
+            )
+            button.setToolTip(
+                f"Slot salvo {index + 1} (vazio) — clique para selecionar e salvar um #HEX"
+            )
+
+    def _refresh_custom_slots(self, which: str) -> None:
+        """Repinta os bloquinhos da seção (cor + ``:checked``) a partir da memória."""
+        slots = self._custom_slots(which)
+        selected = self._selected_custom_slot.get(which)
+        for index, button in enumerate(self._custom_slot_buttons(which)):
+            button.setChecked(index == selected)
+            self._style_custom_slot_button(button, index, slots[index])
+
+    def _uncheck_presets(self, which: str) -> None:
+        """Desmarca os presets padrão da seção (o destaque passa a ser do slot)."""
+        swatches = self._color_widgets(which)[0]
+        for button in swatches.values():
+            button.setChecked(False)
+
+    def _select_custom_slot(self, which: str, index) -> None:
+        """Marca (ou desmarca, com ``index=None``) o slot selecionado da seção."""
+        self._selected_custom_slot[which] = index
+        self._refresh_custom_slots(which)
+
+
+    def _on_preset_clicked(self, which: str, hex_value: str) -> None:
+        """Preset padrão: desmarca o slot customizado SEM sobrescrever o salvo."""
+        self._selected_custom_slot[which] = None
+        self._refresh_custom_slots(which)
+        self._apply_color(which, hex_value)
+
+    def _on_slot_clicked(self, which: str, index: int) -> None:
+        """Seleciona o bloquinho; se preenchido, aplica a cor dele na barra."""
+        value = self._custom_slots(which)[index]
+        self._select_custom_slot(which, index)
+        if value is None:
+            return  # slot vazio: só seleciona, não muda a cor ativa
+        self._apply_color(which, value)
+        # Reforça o destaque do slot (um preset de mesma cor não deve 'roubar').
+        self._refresh_custom_slots(which)
+        self._uncheck_presets(which)
+
+    def _clear_custom_slot(self, which: str, index: int) -> None:
+        """Botão direito num bloquinho: limpa-o para ``None`` (sem fechar o diálogo)."""
+        slots = self._custom_slots(which)
+        slots[index] = None
+        self._store_custom_slots(which, slots)
+        if self._selected_custom_slot.get(which) == index:
+            self._selected_custom_slot[which] = None
+        self._refresh_custom_slots(which)
+
+    def _update_selected_slot(self, which: str, index: int, value: str) -> None:
+        """Atualiza em memória a cor do slot selecionado (com o #HEX válido atual)."""
+        slots = self._custom_slots(which)
+        if slots[index] == value:
+            return
+        slots[index] = value
+        self._store_custom_slots(which, slots)
+        self._refresh_custom_slots(which)
+
+    def _confirm_color(self, which: str) -> None:
+        """Enter/Return no #HEX: confirma a cor e preenche/atualiza o slot devido.
+
+        - Slot selecionado: atualiza a cor dele (com o #HEX válido atual).
+        - Sem slot selecionado e cor já salva: seleciona aquele slot (sem duplicar).
+        - Sem slot selecionado e cor nova: salva no PRIMEIRO slot vazio e o seleciona.
+        - Todos os 3 slots ocupados: avisa sem sobrescrever nada.
+        """
+        _swatches, line, _preview, warn = self._color_widgets(which)
+        normalized = normalize_hex_color(line.text())
+        if normalized is None:
+            return  # _on_color_text já sinalizou o HEX inválido
+        selected = self._selected_custom_slot.get(which)
+        if selected is not None:
+            self._update_selected_slot(which, selected, normalized)
+            self._apply_color(which, normalized, sync_field=False)
+            self._refresh_custom_slots(which)
+            self._uncheck_presets(which)
+            return
+        slots = self._custom_slots(which)
+        if normalized in slots:
+            self._select_custom_slot(which, slots.index(normalized))
+        elif None in slots:
+            index = slots.index(None)
+            slots[index] = normalized
+            self._store_custom_slots(which, slots)
+            self._select_custom_slot(which, index)
+        else:
+            warn.setStyleSheet("color:#F2C14E; font-size:11px;")
+            warn.setText("Clique em um bloquinho para substituir")
+            return
+        self._apply_color(which, normalized, sync_field=False)
+        self._refresh_custom_slots(which)
+        self._uncheck_presets(which)
 
     def _on_color_text(self, which: str, text: str) -> None:
         """Feedback visual enquanto digita; um #HEX inválido não é aplicado na ilha."""
@@ -555,10 +774,20 @@ class SettingsDialog(QDialog):
                 return
             line.setStyleSheet("QLineEdit { border:1.5px solid #EF4444; }")
             preview.setStyleSheet("border:2px solid #EF4444; border-radius:4px; background:#2A1414;")
+            warn.setStyleSheet("color:#EF4444; font-size:11px;")
             warn.setText("HEX inválido")
             return
+        warn.setStyleSheet("color:#EF4444; font-size:11px;")
         warn.setText("")
+        # Com um slot selecionado, o #HEX válido (mesmo ao digitar) atualiza a cor
+        # DAQUELE slot em memória; texto parcial/inválido nunca toca o slot salvo.
+        selected = self._selected_custom_slot.get(which)
+        if selected is not None:
+            self._update_selected_slot(which, selected, normalized)
         self._apply_color(which, normalized, sync_field=False)
+        if selected is not None:
+            self._refresh_custom_slots(which)
+            self._uncheck_presets(which)
 
     def _apply_color(self, which: str, hex_value: str, sync_field: bool = True) -> None:
         """Aplica uma cor válida ao config + preview + swatch, com live-preview."""
@@ -597,12 +826,20 @@ class SettingsDialog(QDialog):
         self.style_changed.emit()
 
     def _restore_default_style(self) -> None:
-        """Volta para Ilha + #09090B + #FFFFFF (com preview ao vivo)."""
+        """Volta para Ilha + #09090B + #FFFFFF (com preview ao vivo).
+
+        PRESERVA os 6 slots salvos do usuário (``custom_primary_colors`` /
+        ``custom_secondary_colors``): apenas desmarca o slot selecionado.
+        """
         self._set_ui_mode(DEFAULT_UI_MODE)
         self._apply_color("primary", DEFAULT_PRIMARY_COLOR)
         self._apply_color("secondary", DEFAULT_SECONDARY_COLOR)
         # Restaurar o estilo também descarta a posição livre e volta aos presets.
         self.config.set("island_custom_position", None)
+        # Desmarca os slots selecionados sem apagar as cores salvas neles.
+        self._selected_custom_slot = {"primary": None, "secondary": None}
+        self._refresh_custom_slots("primary")
+        self._refresh_custom_slots("secondary")
         self.position_changed.emit()
 
     def _create_file_picker_row(self, line_edit: QLineEdit, browse_cb, clear_cb=None,
@@ -922,6 +1159,10 @@ class SettingsDialog(QDialog):
         self._set_ui_mode(self._original_ui_mode)
         self._apply_color("primary", self._original_primary_color)
         self._apply_color("secondary", self._original_secondary_color)
+        # Reflete os slots salvos do usuário nos bloquinhos (nenhum selecionado).
+        self._refresh_custom_slots("primary")
+        self._refresh_custom_slots("secondary")
+
         saved_voice = self.config.get("tts_voice", "pt-BR-AntonioNeural")
         saved_profile = self.config.get("tts_profile")
         if saved_profile not in VOICE_PRESETS:
@@ -1113,6 +1354,12 @@ class SettingsDialog(QDialog):
         self._set_ui_mode(self._original_ui_mode)
         self._apply_color("primary", self._original_primary_color)
         self._apply_color("secondary", self._original_secondary_color)
+        # Rollback completo dos 6 slots salvos (sem gravar em disco).
+        self.config.set("custom_primary_colors", list(self._original_custom_primary))
+        self.config.set("custom_secondary_colors", list(self._original_custom_secondary))
+        self._selected_custom_slot = {"primary": None, "secondary": None}
+        self._refresh_custom_slots("primary")
+        self._refresh_custom_slots("secondary")
         self.position_changed.emit()
         super().reject()
 

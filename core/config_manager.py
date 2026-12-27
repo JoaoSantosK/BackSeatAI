@@ -71,6 +71,12 @@ def get_persistent_config_path() -> str:
     return str(config_dir / "config.json")
 
 
+#: Quantidade de slots customizáveis de cor por seção (primária/secundária).
+#: Fonte ÚNICA de verdade compartilhada por ``DEFAULT_CONFIG``, a normalização
+#: de ``load()`` e a UI (``ui/settings_dialog.py``), eliminando números mágicos.
+CUSTOM_COLOR_SLOTS_COUNT = 8
+
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "assistant_name": "BackseatAI",
     "custom_icon_path": "",
@@ -88,6 +94,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Cores do tema (validadas no load; sempre #RRGGBB maiúsculo).
     "island_color_primary": "#09090B",
     "island_color_secondary": "#FFFFFF",
+    # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` combinações
+    # salvas pelo usuário) para as cores primária e secundária. Sempre uma lista
+    # desse tamanho exato, onde cada item é um ``#RRGGBB`` válido ou ``None``
+    # (slot vazio). Retrocompatível com o ``config.json`` da v1.3.0 (chaves
+    # ausentes caem nos defaults; listas menores completam com ``None``).
+    "custom_primary_colors": [None] * CUSTOM_COLOR_SLOTS_COUNT,
+    "custom_secondary_colors": [None] * CUSTOM_COLOR_SLOTS_COUNT,
     "sidebar_position": "right",
     "activation_chime_enabled": True,
     "activation_chime_volume": 0.20,
@@ -218,6 +231,13 @@ class ConfigManager:
             self._config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR),
             fallback=DEFAULT_SECONDARY_COLOR,
         )
+        # Slots customizados (``CUSTOM_COLOR_SLOTS_COUNT`` por seção): normaliza
+        # para sempre uma lista desse tamanho, onde cada item é ``#RRGGBB`` válido
+        # ou ``None``. Tolerante a config.json ausente/corrompido da v1.3.0.
+        for slots_key in ("custom_primary_colors", "custom_secondary_colors"):
+            self._config[slots_key] = self._normalize_custom_color_slots(
+                self._config.get(slots_key)
+            )
         # Normaliza o atalho de escuta manual (ignora combinacoes invalidas
         # como apenas modificadores e grava a forma canonica).
         try:
@@ -227,6 +247,25 @@ class ConfigManager:
         except Exception:
             self._config.setdefault("manual_listen_hotkey", "<ctrl>+<space>")
         return self._config
+
+    @staticmethod
+    def _normalize_custom_color_slots(value: Any) -> list:
+        """Normaliza os slots customizados para ``[#RRGGBB|None]`` com 8 itens.
+
+        Aceita qualquer entrada (lista, menor/maior que ``CUSTOM_COLOR_SLOTS_COUNT``,
+        com itens inválidos, ``None`` ou tipo errado) e devolve SEMPRE uma lista
+        NOVA de exatamente ``CUSTOM_COLOR_SLOTS_COUNT`` posições, onde cada item é
+        um ``#RRGGBB`` canônico (via :func:`normalize_hex_color`) ou ``None`` para
+        slot vazio/inválido. Listas parciais preservam os valores existentes nas
+        primeiras posições e completam com ``None``; listas maiores são truncadas.
+        Nunca muta ``value`` nem o ``DEFAULT_CONFIG``.
+        """
+        raw = value if isinstance(value, list) else []
+        slots: list = []
+        for index in range(CUSTOM_COLOR_SLOTS_COUNT):
+            item = raw[index] if index < len(raw) else None
+            slots.append(normalize_hex_color(item) if item else None)
+        return slots
 
     @staticmethod
     def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
