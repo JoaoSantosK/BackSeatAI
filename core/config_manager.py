@@ -6,6 +6,14 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
+from core.theme import (
+    DEFAULT_PRIMARY_COLOR,
+    DEFAULT_SECONDARY_COLOR,
+    DEFAULT_UI_MODE,
+    VALID_UI_MODES,
+    normalize_hex_color,
+)
+
 
 def get_app_dir() -> str:
     """Retorna o diretorio da app, compatível com execução normal e executável congelado (PyInstaller)."""
@@ -69,6 +77,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "island_position": "top_center",
     "island_top_margin": 14,
     "island_edge_margin": 14,
+    # Formato visual da barra: "island" (ilha flutuante) ou "drip" (gota/notch).
+    "ui_mode": "island",
+    # Cores do tema (validadas no load; sempre #RRGGBB maiúsculo).
+    "island_color_primary": "#09090B",
+    "island_color_secondary": "#FFFFFF",
     "sidebar_position": "right",
     "activation_chime_enabled": True,
     "activation_chime_volume": 0.20,
@@ -180,6 +193,20 @@ class ConfigManager:
             "top_left", "top_center", "top_right", "middle_left", "middle_right", "bottom_left", "bottom_right"
         }:
             self._config["island_position"] = "top_center"
+        # Formato visual: apenas "island" ou "drip"; qualquer outro valor cai
+        # para "island" (retrocompatível com config.json da v1.2.0).
+        if self._config.get("ui_mode") not in VALID_UI_MODES:
+            self._config["ui_mode"] = DEFAULT_UI_MODE
+        # Cores do tema: normaliza #HEX inválido para os defaults, para que um
+        # config.json editado à mão jamais corrompa a QSS da ilha.
+        self._config["island_color_primary"] = normalize_hex_color(
+            self._config.get("island_color_primary", DEFAULT_PRIMARY_COLOR),
+            fallback=DEFAULT_PRIMARY_COLOR,
+        )
+        self._config["island_color_secondary"] = normalize_hex_color(
+            self._config.get("island_color_secondary", DEFAULT_SECONDARY_COLOR),
+            fallback=DEFAULT_SECONDARY_COLOR,
+        )
         # Normaliza o atalho de escuta manual (ignora combinacoes invalidas
         # como apenas modificadores e grava a forma canonica).
         try:
