@@ -22,7 +22,7 @@ from PySide6.QtGui import QGuiApplication, QPainterPath
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from core.config_manager import ConfigManager, DEFAULT_CONFIG
+from core.config_manager import CUSTOM_COLOR_SLOTS_COUNT, ConfigManager, DEFAULT_CONFIG
 from core.theme import (
     COLOR_PRESETS,
     COLOR_PRESET_MAP,
@@ -282,50 +282,71 @@ class ConfigRetrocompatTests(unittest.TestCase):
         self.assertIn("island_color_secondary", DEFAULT_CONFIG)
         self.assertIn(DEFAULT_CONFIG["ui_mode"], VALID_UI_MODES)
 
-    def test_custom_color_slots_default_to_three_nones(self):
-        # config.json da v1.3.0 NÃO tem as chaves novas: caem nas 3 posições vazias.
+    def test_custom_color_slots_default_to_nones(self):
+        # config.json da v1.3.0 NÃO tem as chaves novas: viram N posições vazias.
         self._write(V12_CONFIG)
         cfg = ConfigManager(self.path)
-        self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
-        self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+        self.assertEqual(cfg.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
+        self.assertEqual(cfg.get("custom_secondary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
 
-    def test_custom_color_slots_normalize_valid_invalid_and_length(self):
+    def test_custom_color_slots_normalize_valid_invalid_and_pad(self):
         data = dict(V12_CONFIG)
         data["custom_primary_colors"] = ["#ff0000", "not-hex", None]
-        data["custom_secondary_colors"] = ["#0a0b0c"]  # curta demais
+        data["custom_secondary_colors"] = ["#0a0b0c"]  # curta demais -> completa com None
         self._write(data)
         cfg = ConfigManager(self.path)
-        self.assertEqual(cfg.get("custom_primary_colors"), ["#FF0000", None, None])
-        self.assertEqual(cfg.get("custom_secondary_colors"), ["#0A0B0C", None, None])
+        self.assertEqual(
+            cfg.get("custom_primary_colors"),
+            ["#FF0000", None, None] + [None] * (CUSTOM_COLOR_SLOTS_COUNT - 3),
+        )
+        self.assertEqual(
+            cfg.get("custom_secondary_colors"),
+            ["#0A0B0C"] + [None] * (CUSTOM_COLOR_SLOTS_COUNT - 1),
+        )
 
-    def test_custom_color_slots_wrong_type_falls_back_to_three_nones(self):
+    def test_custom_color_slots_partial_preserves_and_completes(self):
+        data = dict(V12_CONFIG)
+        data["custom_primary_colors"] = ["#111111", "#222222", "#333333"]
+        self._write(data)
+        cfg = ConfigManager(self.path)
+        slots = cfg.get("custom_primary_colors")
+        self.assertEqual(len(slots), CUSTOM_COLOR_SLOTS_COUNT)
+        self.assertEqual(slots[:3], ["#111111", "#222222", "#333333"])
+        self.assertEqual(slots[3:], [None] * (CUSTOM_COLOR_SLOTS_COUNT - 3))
+
+    def test_custom_color_slots_wrong_type_falls_back_to_all_nones(self):
         data = dict(V12_CONFIG)
         data["custom_primary_colors"] = "nope"
         data["custom_secondary_colors"] = {"a": 1}
         self._write(data)
         cfg = ConfigManager(self.path)
-        self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
-        self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+        self.assertEqual(cfg.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
+        self.assertEqual(cfg.get("custom_secondary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
 
     def test_custom_color_slots_truncate_extra_and_persist(self):
         data = dict(V12_CONFIG)
-        data["custom_primary_colors"] = ["#111111", "#222222", "#333333", "#444444"]
+        data["custom_primary_colors"] = ["#%02X0000" % i for i in range(10)]  # 10 itens
         self._write(data)
         cfg = ConfigManager(self.path)
-        self.assertEqual(cfg.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
-        cfg.set("custom_secondary_colors", ["#ABCDEF", None, "#123456"])
+        self.assertEqual(
+            cfg.get("custom_primary_colors"),
+            ["#%02X0000" % i for i in range(CUSTOM_COLOR_SLOTS_COUNT)],
+        )
+        # Persistência com TODOS os slots preenchidos.
+        full = ["#%06X" % (0x111111 * (i + 1)) for i in range(CUSTOM_COLOR_SLOTS_COUNT)]
+        cfg.set("custom_secondary_colors", full)
         cfg.save()
         reloaded = ConfigManager(self.path)
-        self.assertEqual(reloaded.get("custom_secondary_colors"), ["#ABCDEF", None, "#123456"])
-        self.assertEqual(reloaded.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
+        self.assertEqual(reloaded.get("custom_secondary_colors"), full)
+        self.assertEqual(len(reloaded.get("custom_secondary_colors")), CUSTOM_COLOR_SLOTS_COUNT)
 
     def test_load_never_mutates_default_config_slots(self):
         self._write(V12_CONFIG)
         cfg = ConfigManager(self.path)
         cfg._config["custom_primary_colors"][0] = "#FF0000"
-        cfg._config["custom_secondary_colors"][1] = "#00FF00"
-        self.assertEqual(DEFAULT_CONFIG["custom_primary_colors"], [None, None, None])
-        self.assertEqual(DEFAULT_CONFIG["custom_secondary_colors"], [None, None, None])
+        cfg._config["custom_secondary_colors"][-1] = "#00FF00"
+        self.assertEqual(DEFAULT_CONFIG["custom_primary_colors"], [None] * CUSTOM_COLOR_SLOTS_COUNT)
+        self.assertEqual(DEFAULT_CONFIG["custom_secondary_colors"], [None] * CUSTOM_COLOR_SLOTS_COUNT)
 
 
 def _make_sidebar(ui_mode: str, position: str, primary: str = "#09090B", secondary: str = "#FFFFFF"):
@@ -661,7 +682,7 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             finally:
                 dlg.close()
     # ------------------------------------------------------------------ #
-    # 6 bloquinhos customizáveis (3 primária + 3 secundária)
+    # Bloquinhos customizáveis (CUSTOM_COLOR_SLOTS_COUNT por seção, grade 4x2)
     # ------------------------------------------------------------------ #
     def _dialog_with_sidebar(self, **config_overrides):
         cfg = self._new_config()
@@ -673,14 +694,25 @@ class SettingsDialogStyleUITests(unittest.TestCase):
         dlg.position_changed.connect(sidebar.apply_settings)
         return cfg, dlg, sidebar
 
-    def test_dialog_exposes_six_custom_slots(self):
+    @staticmethod
+    def _slots(*values):
+        """Lista canônica de ``CUSTOM_COLOR_SLOTS_COUNT`` slots com os valores dados."""
+        given = list(values)
+        return given + [None] * (CUSTOM_COLOR_SLOTS_COUNT - len(given))
+
+    def test_dialog_exposes_custom_slots_grid_4x2(self):
         dlg = SettingsDialog(self._new_config(), object())
         try:
-            self.assertEqual(len(dlg.custom_primary_slots), 3)
-            self.assertEqual(len(dlg.custom_secondary_slots), 3)
-            for slot in dlg.custom_primary_slots + dlg.custom_secondary_slots:
-                self.assertEqual((slot.width(), slot.height()), (26, 26))
-                self.assertTrue(slot.isCheckable())
+            for buttons in (dlg.custom_primary_slots, dlg.custom_secondary_slots):
+                self.assertEqual(len(buttons), CUSTOM_COLOR_SLOTS_COUNT)
+                grid = buttons[0].parentWidget().layout()
+                self.assertEqual(grid.columnCount(), 4)
+                self.assertEqual(grid.rowCount(), 2)
+                for index, button in enumerate(buttons):
+                    self.assertEqual((button.width(), button.height()), (26, 26))
+                    self.assertTrue(button.isCheckable())
+                    row, col, _rs, _cs = grid.getItemPosition(grid.indexOf(button))
+                    self.assertEqual((row, col), (index // 4, index % 4), index)
         finally:
             dlg.close()
 
@@ -697,7 +729,7 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             dlg.close()
 
     def test_hex_text_with_selected_slot_updates_slot_and_bar(self):
-        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_primary_colors=["#111111", None, None])
+        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_primary_colors=self._slots("#111111"))
         try:
             dlg._on_slot_clicked("primary", 0)
             dlg.edt_primary_color.setText("#22c55e")
@@ -711,7 +743,7 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             sidebar.close()
 
     def test_partial_invalid_text_does_not_wipe_selected_slot(self):
-        cfg, dlg, extra_sidebar = self._dialog_with_sidebar(custom_primary_colors=["#22C55E", None, None])
+        cfg, dlg, extra_sidebar = self._dialog_with_sidebar(custom_primary_colors=self._slots("#22C55E"))
         try:
             dlg._on_slot_clicked("primary", 0)
             dlg.edt_primary_color.setText("#22")  # parcial/inválido
@@ -733,7 +765,7 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             APP.processEvents()
             self.assertTrue(dlg.isVisible())   # Enter NÃO fechou o diálogo
             self.assertEqual(dlg.result(), 0)  # não foi aceito
-            self.assertEqual(cfg.get("custom_primary_colors"), ["#123456", None, None])
+            self.assertEqual(cfg.get("custom_primary_colors"), self._slots("#123456"))
             self.assertEqual(dlg._selected_custom_slot["primary"], 0)
             self.assertTrue(dlg.custom_primary_slots[0].isChecked())
         finally:
@@ -741,35 +773,37 @@ class SettingsDialogStyleUITests(unittest.TestCase):
 
     def test_return_selects_existing_slot_without_duplication(self):
         cfg = self._new_config()
-        cfg._config["custom_primary_colors"] = ["#22C55E", None, None]
+        cfg._config["custom_primary_colors"] = self._slots("#22C55E")
         dlg = SettingsDialog(cfg, object())
         try:
             dlg.show()
             APP.processEvents()
             dlg.edt_primary_color.setText("#22c55e")
             QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
-            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", None, None])
+            self.assertEqual(cfg.get("custom_primary_colors"), self._slots("#22C55E"))
             self.assertEqual(dlg._selected_custom_slot["primary"], 0)
         finally:
             dlg.close()
 
-    def test_return_when_all_slots_full_shows_hint_without_overwrite(self):
+    def test_return_when_all_eight_slots_full_shows_hint_without_overwrite(self):
+        full = ["#%06X" % (0x111111 * (i + 1)) for i in range(CUSTOM_COLOR_SLOTS_COUNT)]
         cfg = self._new_config()
-        cfg._config["custom_primary_colors"] = ["#111111", "#222222", "#333333"]
+        cfg._config["custom_primary_colors"] = list(full)
         dlg = SettingsDialog(cfg, object())
         try:
             dlg.show()
             APP.processEvents()
             dlg.edt_primary_color.setText("#ABCDEF")
             QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
-            self.assertEqual(cfg.get("custom_primary_colors"), ["#111111", "#222222", "#333333"])
+            self.assertEqual(cfg.get("custom_primary_colors"), full)  # nenhum sobrescrito
+            self.assertNotIn("#ABCDEF", cfg.get("custom_primary_colors"))
             self.assertEqual(dlg.lbl_primary_warn.text(), "Clique em um bloquinho para substituir")
             self.assertTrue(dlg.isVisible())
         finally:
             dlg.close()
 
     def test_clicking_filled_slot_applies_color_to_sidebar(self):
-        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_secondary_colors=["#EC4899", None, None])
+        cfg, dlg, sidebar = self._dialog_with_sidebar(custom_secondary_colors=self._slots("#EC4899"))
         try:
             dlg._on_slot_clicked("secondary", 0)
             self.assertEqual(cfg.get("island_color_secondary"), "#EC4899")
@@ -783,7 +817,7 @@ class SettingsDialogStyleUITests(unittest.TestCase):
 
     def test_preset_click_unchecks_slot_without_overwriting(self):
         cfg = self._new_config()
-        cfg._config["custom_primary_colors"] = ["#22C55E", None, None]
+        cfg._config["custom_primary_colors"] = self._slots("#22C55E")
         dlg = SettingsDialog(cfg, object())
         try:
             dlg._on_slot_clicked("primary", 0)
@@ -791,21 +825,54 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             dlg._on_preset_clicked("primary", "#3B82F6")
             self.assertIsNone(dlg._selected_custom_slot["primary"])
             self.assertFalse(dlg.custom_primary_slots[0].isChecked())
-            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", None, None])
+            self.assertEqual(cfg.get("custom_primary_colors"), self._slots("#22C55E"))
             self.assertEqual(cfg.get("island_color_primary"), "#3B82F6")
         finally:
             dlg.close()
 
     def test_right_click_clears_slot_to_empty(self):
         cfg = self._new_config()
-        cfg._config["custom_secondary_colors"] = ["#EC4899", None, None]
+        cfg._config["custom_secondary_colors"] = self._slots("#EC4899")
         dlg = SettingsDialog(cfg, object())
         try:
             dlg._clear_custom_slot("secondary", 0)
-            self.assertEqual(cfg.get("custom_secondary_colors"), [None, None, None])
+            self.assertEqual(cfg.get("custom_secondary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
             self.assertIn("#1E1E24", dlg.custom_secondary_slots[0].styleSheet())
         finally:
             dlg.close()
+
+    def test_last_slot_index_seven_click_edit_clear_and_rollback(self):
+        last = CUSTOM_COLOR_SLOTS_COUNT - 1  # índice 7
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "config.json")
+            Path(path).write_text(json.dumps(dict(DEFAULT_CONFIG)), encoding="utf-8")
+            cfg = ConfigManager(path)
+            dlg = SettingsDialog(cfg, object())
+            try:
+                # Clique no último slot (vazio) seleciona sem mudar a cor ativa.
+                before = cfg.get("island_color_primary")
+                dlg._on_slot_clicked("primary", last)
+                self.assertEqual(dlg._selected_custom_slot["primary"], last)
+                self.assertTrue(dlg.custom_primary_slots[last].isChecked())
+                self.assertEqual(cfg.get("island_color_primary"), before)
+                # Editar o #HEX grava no último slot.
+                dlg.edt_primary_color.setText("#7F00FF")
+                self.assertEqual(cfg.get("custom_primary_colors")[last], "#7F00FF")
+                # Botão direito limpa o último slot.
+                dlg._clear_custom_slot("primary", last)
+                self.assertIsNone(cfg.get("custom_primary_colors")[last])
+                # Preenche de novo e cancela: rollback completo (sem tocar no disco).
+                dlg._on_slot_clicked("primary", last)
+                dlg.edt_primary_color.setText("#102030")
+                self.assertEqual(cfg.get("custom_primary_colors")[last], "#102030")
+                dlg.reject()
+                self.assertEqual(cfg.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
+                reloaded = ConfigManager(path)
+                self.assertEqual(
+                    reloaded.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT
+                )
+            finally:
+                dlg.close()
 
     def test_reject_rolls_back_slots_without_persisting(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -816,18 +883,20 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             try:
                 dlg.edt_primary_color.setText("#123456")
                 QTest.keyClick(dlg.edt_primary_color, Qt.Key.Key_Return)
-                self.assertEqual(cfg.get("custom_primary_colors"), ["#123456", None, None])
+                self.assertEqual(cfg.get("custom_primary_colors"), self._slots("#123456"))
                 dlg.reject()
-                self.assertEqual(cfg.get("custom_primary_colors"), [None, None, None])
+                self.assertEqual(cfg.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT)
                 reloaded = ConfigManager(path)
-                self.assertEqual(reloaded.get("custom_primary_colors"), [None, None, None])
+                self.assertEqual(
+                    reloaded.get("custom_primary_colors"), [None] * CUSTOM_COLOR_SLOTS_COUNT
+                )
             finally:
                 dlg.close()
 
     def test_restore_default_style_preserves_slots(self):
         cfg = self._new_config()
-        cfg._config["custom_primary_colors"] = ["#22C55E", "#3B82F6", None]
-        cfg._config["custom_secondary_colors"] = ["#EF4444", None, None]
+        cfg._config["custom_primary_colors"] = self._slots("#22C55E", "#3B82F6")
+        cfg._config["custom_secondary_colors"] = self._slots("#EF4444")
         cfg._config["ui_mode"] = "drip"
         cfg._config["island_color_primary"] = "#EF4444"
         dlg = SettingsDialog(cfg, object())
@@ -837,8 +906,8 @@ class SettingsDialogStyleUITests(unittest.TestCase):
             self.assertEqual(cfg.get("ui_mode"), "island")
             self.assertEqual(cfg.get("island_color_primary"), "#09090B")
             self.assertEqual(cfg.get("island_color_secondary"), "#FFFFFF")
-            self.assertEqual(cfg.get("custom_primary_colors"), ["#22C55E", "#3B82F6", None])
-            self.assertEqual(cfg.get("custom_secondary_colors"), ["#EF4444", None, None])
+            self.assertEqual(cfg.get("custom_primary_colors"), self._slots("#22C55E", "#3B82F6"))
+            self.assertEqual(cfg.get("custom_secondary_colors"), self._slots("#EF4444"))
             self.assertIsNone(dlg._selected_custom_slot["primary"])
         finally:
             dlg.close()

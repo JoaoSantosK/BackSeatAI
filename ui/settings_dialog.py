@@ -46,6 +46,7 @@ from core.hotkey_utils import (
 )
 from ui.tray import load_assistant_icon
 from audio.audio_engine import VOICE_PRESETS
+from core.config_manager import CUSTOM_COLOR_SLOTS_COUNT
 from core.version import __version__ as APP_VERSION
 from core.theme import (
     COLOR_PRESETS,
@@ -149,8 +150,8 @@ class SettingsDialog(QDialog):
         )
         # Posição livre (arraste) anterior: preservada no Cancelar (rollback).
         self._original_custom_position = self.config.get("island_custom_position")
-        # Slots de cores customizadas (3 combinações por seção): baseline do
-        # rollback no Cancelar e índice do slot selecionado para edição.
+        # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção):
+        # baseline do rollback no Cancelar e índice do slot selecionado.
         self._original_custom_primary = self._custom_slots("primary")
         self._original_custom_secondary = self._custom_slots("secondary")
         self._selected_custom_slot = {"primary": None, "secondary": None}
@@ -520,11 +521,12 @@ class SettingsDialog(QDialog):
     def _build_color_selector(self, group: QGroupBox, which: str):
         """Grade de swatches + campo #HEX + preview + 3 slots customizados.
 
-        Os 6 bloquinhos (3 por seção: primária/secundária) ficam à direita do
-        ``#HEX`` e do preview, no MESMO tamanho/raio dos presets (26x26, raio 6),
-        em linha horizontal (``spacing=4``). O aviso ``warn`` vai numa linha
-        própria ABAIXO, de modo que exibir/ocultar "HEX inválido" nunca empurra
-        os bloquinhos lateralmente.
+        Os ``2 * CUSTOM_COLOR_SLOTS_COUNT`` bloquinhos (``CUSTOM_COLOR_SLOTS_COUNT``
+        por seção: primária/secundária) ficam à direita do ``#HEX`` e do preview,
+        no MESMO tamanho/raio dos presets (26x26, raio 6), organizados numa grade
+        compacta 4 colunas x 2 linhas (``spacing=4``). O aviso ``warn`` vai numa
+        linha própria ABAIXO, de modo que exibir/ocultar "HEX inválido" nunca
+        empurra os bloquinhos lateralmente.
         """
         v = QVBoxLayout(group)
         swatch_container = QWidget()
@@ -561,7 +563,8 @@ class SettingsDialog(QDialog):
         preview.setStyleSheet("border:1px solid #454552; border-radius:4px; background:#000000;")
         row.addWidget(line)
         row.addWidget(preview)
-        # Separador discreto + 3 bloquinhos customizados em linha horizontal.
+        # Separador discreto + grade 4x2 de bloquinhos customizados à direita do
+        # #HEX/preview (mesmo alinhamento; `warn` fica abaixo, em linha própria).
         row.addSpacing(10)
         separator = QFrame()
         separator.setFrameShape(QFrame.Shape.VLine)
@@ -569,8 +572,12 @@ class SettingsDialog(QDialog):
         separator.setStyleSheet("color:#2B2B33;")
         row.addWidget(separator)
         row.addSpacing(6)
+        slot_grid_widget = QWidget()
+        slot_grid = QGridLayout(slot_grid_widget)
+        slot_grid.setContentsMargins(0, 0, 0, 0)
+        slot_grid.setSpacing(4)
         slot_buttons = []
-        for index in range(3):
+        for index in range(CUSTOM_COLOR_SLOTS_COUNT):
             slot = QPushButton()
             slot.setFixedSize(26, 26)
             slot.setCheckable(True)
@@ -583,7 +590,9 @@ class SettingsDialog(QDialog):
                 lambda pos, w=which, i=index: self._clear_custom_slot(w, i)
             )
             slot_buttons.append(slot)
-            row.addWidget(slot)
+            # 8 bloquinhos em 2 linhas x 4 colunas.
+            slot_grid.addWidget(slot, index // 4, index % 4)
+        row.addWidget(slot_grid_widget)
         row.addStretch(1)
         v.addLayout(row)
         # Aviso em linha própria (abaixo): não desloca os bloquinhos ao aparecer.
@@ -605,7 +614,7 @@ class SettingsDialog(QDialog):
         return self.primary_swatches, self.edt_primary_color, self.lbl_primary_preview, self.lbl_primary_warn
 
     # ------------------------------------------------------------------ #
-    # Slots de cores customizadas (3 combinações por seção)
+    # Slots de cores customizadas (``CUSTOM_COLOR_SLOTS_COUNT`` por seção)
     # ------------------------------------------------------------------ #
     @staticmethod
     def _custom_slot_key(which: str) -> str:
@@ -613,19 +622,23 @@ class SettingsDialog(QDialog):
         return "custom_secondary_colors" if which == "secondary" else "custom_primary_colors"
 
     def _custom_slots(self, which: str) -> list:
-        """Cópia normalizada (sempre 3 itens) dos slots salvos da seção."""
-        raw = self.config.get(self._custom_slot_key(which), [None, None, None])
+        """Cópia normalizada (sempre ``CUSTOM_COLOR_SLOTS_COUNT`` itens) dos slots."""
+        raw = self.config.get(
+            self._custom_slot_key(which), [None] * CUSTOM_COLOR_SLOTS_COUNT
+        )
         if not isinstance(raw, list):
             raw = []
         slots = []
-        for index in range(3):
+        for index in range(CUSTOM_COLOR_SLOTS_COUNT):
             item = raw[index] if index < len(raw) else None
             slots.append(normalize_hex_color(item) if item else None)
         return slots
 
     def _store_custom_slots(self, which: str, slots) -> None:
-        """Grava (em memória) os 3 slots da seção como uma lista NOVA de tamanho 3."""
-        self.config.set(self._custom_slot_key(which), list(slots)[:3])
+        """Grava (em memória) os slots da seção como lista NOVA do tamanho canônico."""
+        self.config.set(
+            self._custom_slot_key(which), list(slots)[:CUSTOM_COLOR_SLOTS_COUNT]
+        )
 
     def _custom_slot_buttons(self, which: str) -> list:
         if which == "secondary":
@@ -653,7 +666,7 @@ class SettingsDialog(QDialog):
             )
 
     def _refresh_custom_slots(self, which: str) -> None:
-        """Repinta os 3 bloquinhos (cor + ``:checked``) a partir da memória."""
+        """Repinta os bloquinhos da seção (cor + ``:checked``) a partir da memória."""
         slots = self._custom_slots(which)
         selected = self._selected_custom_slot.get(which)
         for index, button in enumerate(self._custom_slot_buttons(which)):
@@ -1146,7 +1159,7 @@ class SettingsDialog(QDialog):
         self._set_ui_mode(self._original_ui_mode)
         self._apply_color("primary", self._original_primary_color)
         self._apply_color("secondary", self._original_secondary_color)
-        # Reflete os slots salvos do usuário nos 6 bloquinhos (nenhum selecionado).
+        # Reflete os slots salvos do usuário nos bloquinhos (nenhum selecionado).
         self._refresh_custom_slots("primary")
         self._refresh_custom_slots("secondary")
 
