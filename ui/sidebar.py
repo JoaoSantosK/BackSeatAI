@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QPropertyAnimation, Qt, Signal
@@ -12,11 +13,12 @@ from PySide6.QtWidgets import (
 from core.geometry import (
     DEFAULT_BAR_LONG,
     DEFAULT_BAR_SHORT,
+    ORIENTATION_FLIP_COOLDOWN_S,
     Point,
     Rect,
     compute_expanded_rect,
     constrain_drip_drag,
-    detect_snap_edge,
+    detect_snap_edge_for_cursor,
     make_custom_position,
     orientation_for_edge,
     orientation_for_position,
@@ -590,6 +592,9 @@ class SidebarWindow(QWidget):
         self._dragging = False
         self._drag_press_global = QPoint()
         self._drag_offset = QPoint()
+        # Anti-flicker temporal: relógio monotônico injetável para os testes.
+        self._clock = time.monotonic
+        self._last_flip_time = float("-inf")
         self._palette: ThemePalette = build_theme_palette(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
         self._reload_style()
         self._build_ui()
@@ -638,7 +643,13 @@ class SidebarWindow(QWidget):
         self._close_btn = CircularCloseButton()
         self._close_btn.clicked.connect(self._show_close_popup)
         header.addWidget(self._close_btn)
-        layout.addLayout(header)
+        # Container do header: no Modo Vertical ganha largura fixa = barra (50 px)
+        # para a coluna (e os ícones) ficar centrada MESMO com o Log expandido.
+        self._header_container = QWidget()
+        self._header_container.setObjectName("headerContainer")
+        self._header_container.setStyleSheet("#headerContainer { background: transparent; }")
+        self._header_container.setLayout(header)
+        layout.addWidget(self._header_container)
 
         self._content = QWidget()
         content_layout = QVBoxLayout(self._content)
@@ -949,24 +960,52 @@ class SidebarWindow(QWidget):
         self._panel_layout.setDirection(QBoxLayout.Direction.TopToBottom if not vertical else side_direction)
         self._root_layout.setDirection(QBoxLayout.Direction.TopToBottom if not vertical else side_direction)
         self._visualizer.set_orientation(self._orientation)
+        self._center_header(vertical)
         self._apply_panel_padding()
 
+    def _center_header(self, vertical: bool) -> None:
+        """Centraliza os 4 widgets do header no eixo X da coluna (Modo Vertical).
+
+        No Modo Vertical Notch o ``flare`` fica no TOPO/BASE (eixo Y), então as
+        margens X ficam 100% simétricas e alinhamos explicitamente ``AlignHCenter``
+        em ``_icon_btn``, ``_visualizer``, ``_mute_btn`` e ``_close_btn``. O bloco
+        do header vira um container de largura fixa ``bar_short`` (50 px) no
+        vertical — assim os centros X coincidem com o centro do ``IslandPanel``
+        mesmo com o Log expandido. No horizontal volta ao default (as
+        ``addStretch`` já centralizam o visualizador).
+        """
+        alignment = Qt.AlignmentFlag.AlignHCenter if vertical else Qt.AlignmentFlag(0)
+        for widget in (self._icon_btn, self._visualizer, self._mute_btn, self._close_btn):
+            self._header_layout.setAlignment(widget, alignment)
+        if vertical:
+            self._header_container.setFixedWidth(self._bar_short)
+        else:
+            self._header_container.setMinimumWidth(0)
+            self._header_container.setMaximumWidth(16777215)
+
     def _apply_panel_padding(self) -> None:
-        """Reserva padding extra onde há orelhas/cantos da Gota (nunca corta widgets)."""
+        """Padding da casca (nunca corta widgets; simétrico por eixo).
+
+        No Modo Vertical (coluna) as "orelhas" do ``flare`` ficam no **topo e na
+        base** da coluna (eixo Y) no Modo Gota ``left``/``right`` — portanto o
+        padding X permanece 100% simétrico (ícones centralizados) e o espaço do
+        ``flare`` é reservado igualmente em cima e embaixo.
+        """
         if self._orientation == "vertical":
-            left = right = 4
-            top = bottom = 8
+            # A coluna (container) tem a largura exata da barra; o padding X fica
+            # 0 para ela ocupar todo o painel e centrar os ícones.
+            left = right = 0
+            top = bottom = 6
+            if self._dock_edge in ("left", "right"):
+                top += int(self._flare)
+                bottom += int(self._flare)
         else:
             left = right = 11
             top = bottom = 7
-        if self._dock_edge == "top":
-            top += int(self._flare)
-        elif self._dock_edge == "bottom":
-            bottom += int(self._flare)
-        elif self._dock_edge == "left":
-            left += int(self._flare)
-        elif self._dock_edge == "right":
-            right += int(self._flare)
+            if self._dock_edge == "top":
+                top += int(self._flare)
+            elif self._dock_edge == "bottom":
+                bottom += int(self._flare)
         self._panel_layout.setContentsMargins(left, top, right, bottom)
 
     def _apply_theme_to_widgets(self) -> None:
@@ -1075,7 +1114,17 @@ class SidebarWindow(QWidget):
         self._dragging = False
         self._drag_press_global = QPoint(global_pos)
         self._drag_offset = QPoint(local_pos)
+        # Cada arraste começa "liberado": o cooldown só atua entre inversões.
+        self._last_flip_time = float("-inf")
         return True
+
+    def _flip_cooldown_active(self) -> bool:
+        """True enquanto o cooldown anti-flicker estiver ativo (movimento livre)."""
+        return (self._clock() - self._last_flip_time) < ORIENTATION_FLIP_COOLDOWN_S
+
+    def _mark_flip(self) -> None:
+        """Marca o instante da última troca de orientação/borda (anti-flicker)."""
+        self._last_flip_time = self._clock()
 
     def _right_move(self, global_pos: QPoint) -> bool:
         """Atualiza o movimento; promove clique->arraste ao passar do limiar."""
@@ -1109,40 +1158,59 @@ class SidebarWindow(QWidget):
         """Move/reorienta a barra durante o arraste com botão direito."""
         bounds = self._available_rect()
         cursor = Point(global_pos.x(), global_pos.y())
-        offset = Point(self._drag_offset.x(), self._drag_offset.y())
         if self._ui_mode == "drip":
-            # Modo Gota: sempre colada à borda, desliza e troca de borda no canto.
-            edge = self._dock_edge or self._snap_edge or "top"
-            top_left, new_edge, orientation = constrain_drip_drag(
-                cursor, offset, bounds, edge, self._bar_long, self._bar_short
-            )
-            changed = orientation != self._orientation or new_edge != self._dock_edge
-            self._orientation = orientation
-            self._snap_edge = new_edge
-            self._dock_edge = new_edge
-            if changed:
-                self._panel.set_dock_edge(self._dock_edge)
-                self._apply_layout()
-            width, height = self._collapsed_size()
-            self.setGeometry(QRect(top_left.x, top_left.y, width, height))
-            return
-        # Modo Ilha: arraste livre com snap nas 4 bordas + histerese.
-        width, height = self._collapsed_size()
-        x = max(bounds.left, min(global_pos.x() - self._drag_offset.x(), bounds.right - width))
-        y = max(bounds.top, min(global_pos.y() - self._drag_offset.y(), bounds.bottom - height))
-        new_edge, orientation = detect_snap_edge(
-            Rect(x, y, width, height), bounds, self._orientation, self._snap_edge
+            self._perform_drip_drag(cursor, bounds)
+        else:
+            self._perform_island_drag(cursor, bounds)
+
+    def _perform_island_drag(self, cursor: Point, bounds: Rect) -> None:
+        """Arraste livre (Modo Ilha) com snap orientado pelo cursor + anti-flicker."""
+        new_edge, orientation = detect_snap_edge_for_cursor(
+            cursor, bounds, self._orientation, self._snap_edge
         )
         if orientation != self._orientation:
-            new_w, new_h = self._collapsed_size_for(orientation)
-            top_left = recenter_on_cursor(cursor, new_w, new_h, bounds, new_edge)
-            self._orientation = orientation
-            self._snap_edge = new_edge
+            if self._flip_cooldown_active():
+                # Cooldown ativo: ignora a inversão (a janela continua seguindo o
+                # cursor; apenas não gira em rajadas de eventos sintéticos).
+                orientation = self._orientation
+                new_edge = self._snap_edge
+            else:
+                new_w, new_h = self._collapsed_size_for(orientation)
+                top_left = recenter_on_cursor(cursor, new_w, new_h, bounds, new_edge)
+                self._orientation = orientation
+                self._snap_edge = new_edge
+                self._apply_layout()
+                self.setGeometry(QRect(top_left.x, top_left.y, new_w, new_h))
+                # Reancora o offset no MESMO passo: o próximo move (+1px) não salta.
+                self._drag_offset = QPoint(cursor.x - top_left.x, cursor.y - top_left.y)
+                self._mark_flip()
+                return
+        width, height = self._collapsed_size()
+        self._snap_edge = new_edge
+        x = max(bounds.left, min(cursor.x - self._drag_offset.x(), bounds.right - width))
+        y = max(bounds.top, min(cursor.y - self._drag_offset.y(), bounds.bottom - height))
+        self.setGeometry(QRect(x, y, width, height))
+
+    def _perform_drip_drag(self, cursor: Point, bounds: Rect) -> None:
+        """Arraste preso à borda (Modo Gota) com troca de canto + anti-flicker."""
+        offset = Point(self._drag_offset.x(), self._drag_offset.y())
+        edge = self._dock_edge or self._snap_edge or "top"
+        top_left, new_edge, orientation = constrain_drip_drag(
+            cursor, offset, bounds, edge, self._bar_long, self._bar_short,
+            allow_edge_switch=not self._flip_cooldown_active(),
+        )
+        switched = new_edge != self._dock_edge
+        self._orientation = orientation
+        self._snap_edge = new_edge
+        self._dock_edge = new_edge
+        if switched:
+            self._panel.set_dock_edge(self._dock_edge)
             self._apply_layout()
-            self.setGeometry(QRect(top_left.x, top_left.y, new_w, new_h))
-        else:
-            self._snap_edge = new_edge
-            self.setGeometry(QRect(x, y, width, height))
+            # Reancora o offset no novo eixo (evita tremor ao trocar de canto).
+            self._drag_offset = QPoint(cursor.x - top_left.x, cursor.y - top_left.y)
+            self._mark_flip()
+        width, height = self._collapsed_size()
+        self.setGeometry(QRect(top_left.x, top_left.y, width, height))
 
     def _persist_custom_position(self) -> None:
         """Grava ``island_custom_position`` (x, y, orientação, borda)."""

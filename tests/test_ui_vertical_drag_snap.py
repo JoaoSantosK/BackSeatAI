@@ -26,6 +26,8 @@ from core.config_manager import ConfigManager, DEFAULT_CONFIG
 from core.geometry import (
     DEFAULT_BAR_LONG,
     DEFAULT_BAR_SHORT,
+    EDGE_SNAP_CURSOR_PX,
+    ORIENTATION_FLIP_COOLDOWN_S,
     SNAP_THRESHOLD_PX,
     UNSNAP_HYSTERESIS_PX,
     Point,
@@ -33,6 +35,7 @@ from core.geometry import (
     compute_expanded_rect,
     constrain_drip_drag,
     detect_snap_edge,
+    detect_snap_edge_for_cursor,
     make_custom_position,
     orientation_for_edge,
     orientation_for_position,
@@ -137,6 +140,69 @@ class SnapEdgeTests(unittest.TestCase):
     def test_threshold_constant_is_small(self):
         self.assertLessEqual(SNAP_THRESHOLD_PX, 32)
         self.assertGreater(UNSNAP_HYSTERESIS_PX, SNAP_THRESHOLD_PX)
+
+
+class SnapEdgeForCursorTests(unittest.TestCase):
+    """``detect_snap_edge_for_cursor``: zona estrita + canto + histerese."""
+
+    def setUp(self):
+        self.bounds = Rect(0, 0, 1000, 700)
+
+    def test_does_not_trigger_while_cursor_far_from_side(self):
+        # Cursor 60-150 px da borda: NÃO vira vertical (mesmo com a caixa perto).
+        for x in (60, 100, 150):
+            self.assertEqual(
+                detect_snap_edge_for_cursor(Point(x, 350), self.bounds, "horizontal", None),
+                (None, "horizontal"),
+                f"x={x}",
+            )
+
+    def test_triggers_only_within_edge_cursor_px(self):
+        self.assertEqual(
+            detect_snap_edge_for_cursor(Point(EDGE_SNAP_CURSOR_PX, 350), self.bounds, "horizontal"),
+            ("left", "vertical"),
+        )
+        self.assertEqual(
+            detect_snap_edge_for_cursor(Point(1000 - EDGE_SNAP_CURSOR_PX, 350), self.bounds, "horizontal"),
+            ("right", "vertical"),
+        )
+        self.assertEqual(
+            detect_snap_edge_for_cursor(Point(500, EDGE_SNAP_CURSOR_PX), self.bounds, "vertical", "left"),
+            ("top", "horizontal"),
+        )
+        self.assertEqual(
+            detect_snap_edge_for_cursor(Point(500, 700 - EDGE_SNAP_CURSOR_PX), self.bounds, "vertical", "left"),
+            ("bottom", "horizontal"),
+        )
+
+    def test_corner_keeps_current_orientation(self):
+        corner = Point(EDGE_SNAP_CURSOR_PX, EDGE_SNAP_CURSOR_PX)
+        self.assertEqual(detect_snap_edge_for_cursor(corner, self.bounds, "horizontal", "top"),
+                         ("top", "horizontal"))
+        self.assertEqual(detect_snap_edge_for_cursor(corner, self.bounds, "vertical", "left"),
+                         ("left", "vertical"))
+        bottom_right = Point(1000 - EDGE_SNAP_CURSOR_PX, 700 - EDGE_SNAP_CURSOR_PX)
+        self.assertEqual(detect_snap_edge_for_cursor(bottom_right, self.bounds, "vertical", "right"),
+                         ("right", "vertical"))
+
+    def test_hysteresis_requires_moving_away_from_locked_side(self):
+        # Vertical travado à esquerda: perto do topo MAS ainda dentro da histerese
+        # da lateral -> mantém vertical.
+        within = Point(UNSNAP_HYSTERESIS_PX, EDGE_SNAP_CURSOR_PX)
+        self.assertEqual(detect_snap_edge_for_cursor(within, self.bounds, "vertical", "left"),
+                         ("left", "vertical"))
+        # Afastado o suficiente da lateral e perto do topo -> volta a horizontal.
+        away = Point(UNSNAP_HYSTERESIS_PX + 40, EDGE_SNAP_CURSOR_PX)
+        self.assertEqual(detect_snap_edge_for_cursor(away, self.bounds, "vertical", "left"),
+                         ("top", "horizontal"))
+
+    def test_free_mid_screen_keeps_orientation(self):
+        self.assertEqual(detect_snap_edge_for_cursor(Point(500, 350), self.bounds, "horizontal", "top"),
+                         (None, "horizontal"))
+        self.assertEqual(detect_snap_edge_for_cursor(Point(500, 350), self.bounds, "vertical", "left"),
+                         (None, "vertical"))
+
+
 
 
 class RecenterTests(unittest.TestCase):
@@ -386,6 +452,42 @@ class SidebarVerticalModeUITests(unittest.TestCase):
         finally:
             sidebar.close()
 
+    def test_vertical_notch_icons_are_centered(self):
+        """No Modo Vertical Notch (left/right) os 4 widgets ficam centrados em X."""
+        for ui_mode, position in (("drip", "middle_left"), ("drip", "middle_right"),
+                                   ("island", "middle_left"), ("island", "middle_right")):
+            _cfg, sidebar = self._sidebar(ui_mode, position)
+            try:
+                panel = sidebar._panel
+                panel_center_x = panel.rect().center().x()
+                for name in ("_icon_btn", "_visualizer", "_mute_btn", "_close_btn"):
+                    widget = getattr(sidebar, name)
+                    center = widget.mapTo(panel, widget.rect().center())
+                    self.assertLessEqual(
+                        abs(center.x() - panel_center_x), 1,
+                        f"{ui_mode}/{position} {name} off-center: {center.x()} vs {panel_center_x}",
+                    )
+            finally:
+                sidebar.close()
+
+    def test_vertical_notch_margins_are_symmetric(self):
+        """No notch vertical as margens Y (topo/base, onde ficam as orelhas) são iguais."""
+        for position in ("middle_left", "middle_right"):
+            _cfg, sidebar = self._sidebar("drip", position)
+            try:
+                panel = sidebar._panel
+                first = sidebar._icon_btn.mapTo(panel, sidebar._icon_btn.rect().topLeft())
+                last = sidebar._close_btn.mapTo(panel, sidebar._close_btn.rect().bottomLeft())
+                top_gap = first.y()
+                bottom_gap = panel.height() - last.y()
+                self.assertLessEqual(abs(top_gap - bottom_gap), 1, f"{position}: {top_gap} vs {bottom_gap}")
+                # E o primeiro/último botão não colam nas curvas do notch (>= flare).
+                self.assertGreaterEqual(top_gap, int(sidebar._flare))
+                self.assertGreaterEqual(bottom_gap, int(sidebar._flare))
+            finally:
+                sidebar.close()
+
+
 
 
 class RightClickDragUITests(unittest.TestCase):
@@ -433,10 +535,10 @@ class RightClickDragUITests(unittest.TestCase):
         cfg, sidebar = self._sidebar("island", "top_center")
         try:
             avail = _available_rect()
+            # --- Arraste 1: cursor encosta na lateral esquerda -> coluna vertical ---
             local = self._neutral_local(sidebar)
             self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
-            # Arrasta a barra até a lateral esquerda -> vira coluna vertical.
-            sidebar._right_move(QPoint(5 + local.x(), 300 + local.y()))
+            sidebar._right_move(QPoint(avail.left + 8, 300))
             self.assertTrue(sidebar._dragging)
             self.assertEqual(sidebar._orientation, "vertical")
             self.assertEqual(sidebar.geometry().x(), avail.left)
@@ -445,18 +547,89 @@ class RightClickDragUITests(unittest.TestCase):
             self.assertIsNotNone(saved)
             self.assertEqual(saved["orientation"], "vertical")
             self.assertEqual(saved["dock_edge"], "left")
-            # Novo arraste até o topo (afastado da lateral) -> volta a horizontal.
+            # --- Arraste 2 (novo press): cursor no topo e afastado da lateral ---
             local = self._neutral_local(sidebar)
             self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
-            sidebar._right_move(QPoint(310 + local.x(), local.y()))
+            sidebar._right_move(QPoint(300, avail.top + 8))
             self.assertEqual(sidebar._orientation, "horizontal")
             sidebar._right_release()
             self.assertEqual(cfg.get("island_custom_position")["orientation"], "horizontal")
         finally:
             sidebar.close()
 
+    def test_island_does_not_grow_vertical_while_cursor_far_from_side(self):
+        """Não dispara cedo: ponta da barra na borda, cursor ainda longe (>18px)."""
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            local = self._neutral_local(sidebar)
+            sidebar._right_press(sidebar.mapToGlobal(local), local)
+            offset_x = sidebar._drag_offset.x()
+            for cursor_x in (offset_x, offset_x - 40, offset_x + 15):
+                if cursor_x - avail.left <= EDGE_SNAP_CURSOR_PX:
+                    continue  # cursor realmente perto da borda: outro cenário
+                sidebar._right_move(QPoint(cursor_x, 320))
+                tip = sidebar.geometry().x()
+                self.assertLessEqual(tip - avail.left, SNAP_THRESHOLD_PX, f"cursor_x={cursor_x}")
+                self.assertGreater(cursor_x - avail.left, EDGE_SNAP_CURSOR_PX)
+                self.assertEqual(sidebar._orientation, "horizontal", f"cursor_x={cursor_x}")
+            sidebar._right_release()
+        finally:
+            sidebar.close()
+
+    def test_island_flips_vertical_once_when_cursor_near_edge(self):
+        """Entrar na lateral + oscilar no canto: no máximo 1 troca de orientação."""
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            local = self._neutral_local(sidebar)
+            sidebar._right_press(sidebar.mapToGlobal(local), local)
+            previous = sidebar._orientation
+            changes = 0
+            # Passo 1: entra na lateral esquerda (longe do canto) -> vira vertical.
+            sidebar._right_move(QPoint(avail.left + 12, 300))
+            if sidebar._orientation != previous:
+                changes += 1
+                previous = sidebar._orientation
+            self.assertEqual(sidebar._orientation, "vertical")
+            # Passos 2..21: oscila +/- alguns px perto da borda e do canto sup-esq.
+            for step in range(20):
+                cursor_x = avail.left + max(2, 12 + (step % 6) - 3)  # ~9..14 px
+                cursor_y = 8 + (step % 4) * 4                        # 8..20 px (canto)
+                sidebar._right_move(QPoint(cursor_x, cursor_y))
+                if sidebar._orientation != previous:
+                    changes += 1
+                    previous = sidebar._orientation
+            self.assertEqual(changes, 1, "esperava exatamente 1 troca (sem flicker)")
+            sidebar._right_release()
+        finally:
+            sidebar.close()
+
+    def test_drag_offset_stays_consistent_after_rotation(self):
+        """Após girar, mouse +1px mantém estabilidade (sem salto > 2px)."""
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            local = self._neutral_local(sidebar)
+            sidebar._right_press(sidebar.mapToGlobal(local), local)
+            sidebar._right_move(QPoint(avail.left + 8, 300))
+            self.assertEqual(sidebar._orientation, "vertical")
+            before = sidebar.geometry()
+            size_before = (before.width(), before.height())
+            sidebar._right_move(QPoint(avail.left + 9, 301))
+            after = sidebar.geometry()
+            self.assertEqual(sidebar._orientation, "vertical")
+            self.assertEqual((after.width(), after.height()), size_before)
+            self.assertLessEqual(abs(after.x() - before.x()), 2)
+            self.assertLessEqual(abs(after.y() - before.y()), 2)
+            sidebar._right_release()
+        finally:
+            sidebar.close()
+
     def test_long_drag_drip_stays_glued_and_switches_border(self):
         cfg, sidebar = self._sidebar("drip", "top_center")
+        clock = {"t": 1000.0}
+        sidebar._clock = lambda: clock["t"]
         try:
             avail = _available_rect()
             self.assertEqual(sidebar._dock_edge, "top")
@@ -468,17 +641,43 @@ class RightClickDragUITests(unittest.TestCase):
             self.assertEqual(sidebar.geometry().y(), avail.top)
             self.assertEqual(sidebar._orientation, "horizontal")
             # Canto esquerdo: transita para a lateral esquerda (vertical).
+            clock["t"] += 1.0
             sidebar._right_move(QPoint(avail.left + 5, 300))
             self.assertEqual(sidebar._dock_edge, "left")
             self.assertEqual(sidebar._orientation, "vertical")
             self.assertEqual(sidebar.geometry().x(), avail.left)
             # Base: transita para a borda inferior (horizontal), sem descolar.
+            clock["t"] += 1.0
             sidebar._right_move(QPoint(300, avail.bottom - 5))
             self.assertEqual(sidebar._dock_edge, "bottom")
             self.assertEqual(sidebar._orientation, "horizontal")
             self.assertEqual(sidebar.geometry().y(), avail.bottom - DEFAULT_BAR_SHORT + 1)
             sidebar._right_release()
             self.assertEqual(cfg.get("island_custom_position")["dock_edge"], "bottom")
+        finally:
+            sidebar.close()
+
+    def test_orientation_flip_cooldown_blocks_rapid_reflips(self):
+        """Cooldown: inversões em rajada (< 0.22s) são ignoradas."""
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        clock = {"t": 500.0}
+        sidebar._clock = lambda: clock["t"]
+        try:
+            avail = _available_rect()
+            self.assertGreater(ORIENTATION_FLIP_COOLDOWN_S, 0.0)
+            local = self._neutral_local(sidebar)
+            sidebar._right_press(sidebar.mapToGlobal(local), local)
+            sidebar._right_move(QPoint(avail.left + 8, 300))  # gira p/ vertical (1ª)
+            self.assertEqual(sidebar._orientation, "vertical")
+            # Tenta voltar a horizontal 0.02s depois (ainda no cooldown) -> bloqueado.
+            clock["t"] += 0.02
+            sidebar._right_move(QPoint(400, avail.top + 8))
+            self.assertEqual(sidebar._orientation, "vertical")
+            # Depois do cooldown a inversão é permitida.
+            clock["t"] += ORIENTATION_FLIP_COOLDOWN_S + 0.01
+            sidebar._right_move(QPoint(400, avail.top + 8))
+            self.assertEqual(sidebar._orientation, "horizontal")
+            sidebar._right_release()
         finally:
             sidebar.close()
 

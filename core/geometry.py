@@ -29,10 +29,14 @@ from typing import Optional, Tuple
 # --------------------------------------------------------------------------- #
 # Constantes de geometria e snap
 # --------------------------------------------------------------------------- #
-#: Distância (px) da barra à borda da tela que aciona o snap.
+#: Distância (px) da borda da tela que aciona o snap.
 SNAP_THRESHOLD_PX = 16
 #: Distância (px) mínima para *sair* da orientação/borda atual (anti-flicker).
 UNSNAP_HYSTERESIS_PX = 48
+#: Margem APERTADA (px) do **cursor** à borda para ativar a orientação (Modo Ilha).
+EDGE_SNAP_CURSOR_PX = 18
+#: Cooldown (s) após cada troca de orientação durante o arraste (anti-flicker).
+ORIENTATION_FLIP_COOLDOWN_S = 0.22
 #: Dimensões colapsadas da barra horizontal (largura x altura) — iguais à v1.2.0.
 DEFAULT_BAR_LONG = 270
 DEFAULT_BAR_SHORT = 50
@@ -208,6 +212,76 @@ def detect_snap_edge(
     return (nearest, orientation_for_edge(nearest))
 
 
+def _cursor_edge_distances(cursor: Point, bounds: Rect) -> dict:
+    """Distâncias do cursor às 4 bordas de ``bounds`` (>= 0 dentro da tela)."""
+    return {
+        "left": cursor.x - bounds.left,
+        "right": bounds.right - cursor.x,
+        "top": cursor.y - bounds.top,
+        "bottom": bounds.bottom - cursor.y,
+    }
+
+
+def detect_snap_edge_for_cursor(
+    cursor: Point,
+    bounds: Rect,
+    current_orientation: str,
+    current_edge: Optional[str] = None,
+    *,
+    edge_px: int = EDGE_SNAP_CURSOR_PX,
+    hysteresis: int = UNSNAP_HYSTERESIS_PX,
+) -> Tuple[Optional[str], str]:
+    """Detecta borda/orientação pela posição do **cursor** (Modo Ilha).
+
+    Regras (eliminam 100% do flicker):
+
+    - **Ativação estrita:** só vira ``"vertical"``/``"horizontal"`` quando o
+      **cursor** entra na faixa ``edge_px`` (18 px) de uma borda lateral (para
+      vertical) ou superior/inferior (para horizontal). Assim a barra de 270 px
+      não gira cedo só porque a *ponta* dela tocou a borda enquanto o cursor
+      ainda está no meio da tela.
+    - **Prioridade de canto:** se o cursor estiver simultaneamente perto de duas
+      bordas perpendiculares (canto da tela), **mantém** a orientação atual —
+      nenhuma alternância até o cursor sair claramente de uma delas.
+    - **Histerese:** para inverter a partir de uma trava, o cursor precisa estar
+      perto da borda perpendicular **e** já ter se afastado da borda travada por
+      mais de ``hysteresis`` px.
+
+    Returns:
+        ``(edge, orientation)`` — ``edge`` é ``None`` quando o cursor está longe
+        de todas as bordas (Ilha livre).
+    """
+    dist = _cursor_edge_distances(cursor, bounds)
+    near = {edge: dist[edge] <= edge_px for edge in VALID_EDGES}
+    near_horizontal = near["left"] or near["right"]
+    near_vertical = near["top"] or near["bottom"]
+
+    # Canto (duas bordas perpendiculares próximas): mantém a orientação atual.
+    if near_horizontal and near_vertical:
+        keep = current_edge if current_edge in VALID_EDGES else None
+        return (keep, current_orientation)
+
+    if near_horizontal:
+        edge = "left" if dist["left"] <= dist["right"] else "right"
+        if current_orientation == "vertical" and current_edge in ("left", "right"):
+            return (current_edge, "vertical")
+        # Histerese: só sai de uma trava superior/inferior após afastar-se dela.
+        if current_edge in ("top", "bottom") and dist[current_edge] <= hysteresis:
+            return (current_edge, "horizontal")
+        return (edge, "vertical")
+
+    if near_vertical:
+        edge = "top" if dist["top"] <= dist["bottom"] else "bottom"
+        if current_orientation == "horizontal" and current_edge in ("top", "bottom"):
+            return (current_edge, "horizontal")
+        if current_edge in ("left", "right") and dist[current_edge] <= hysteresis:
+            return (current_edge, "vertical")
+        return (edge, "horizontal")
+
+    # Longe de todas as bordas: Ilha livre — mantém a orientação e solta a trava.
+    return (None, current_orientation)
+
+
 def recenter_on_cursor(
     cursor: Point,
     new_w: int,
@@ -261,6 +335,7 @@ def constrain_drip_drag(
     bar_long: int = DEFAULT_BAR_LONG,
     bar_short: int = DEFAULT_BAR_SHORT,
     corner_switch_px: int = CORNER_SWITCH_PX,
+    allow_edge_switch: bool = True,
 ) -> Tuple[Point, str, str]:
     """Move a "Gota" **sempre colada** à borda, deslizando e trocando nos cantos.
 
@@ -282,14 +357,14 @@ def constrain_drip_drag(
     bounds_b = bounds.bottom
     cursor_x, cursor_y = cursor.x, cursor.y
 
-    if edge in ("top", "bottom"):
+    if allow_edge_switch and edge in ("top", "bottom"):
         inward = (cursor_y - bounds.top) if edge == "top" else (bounds_b - cursor_y)
         if inward >= corner_switch_px:
             if cursor_x <= bounds.left + corner_switch_px:
                 edge = "left"  # topo/base -> esquerda (vertical)
             elif cursor_x >= bounds_r - 1 - corner_switch_px:
                 edge = "right"
-    if edge in ("left", "right"):
+    if allow_edge_switch and edge in ("left", "right"):
         inward = (cursor_x - bounds.left) if edge == "left" else (bounds_r - cursor_x)
         if inward >= corner_switch_px:
             if cursor_y <= bounds.top + corner_switch_px:
