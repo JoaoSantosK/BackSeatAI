@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import traceback
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF, QSize, QPropertyAnimation, Qt, Signal
@@ -161,6 +162,10 @@ def build_panel_path(rect, dock_edge: Optional[str] = None, radius: float = 24.0
     - ``"bottom"``/``"left"``/``"right"``: mesmo princípio, simétrico.
     """
     rect = QRectF(rect)
+    # Guarda defensiva: retângulo degenerado nunca deve chegar ao
+    # ``addRoundedRect``/``arcTo`` (raio negativo/zero geraria path inválido).
+    if rect.width() <= 0.0 or rect.height() <= 0.0:
+        return QPainterPath()
     if dock_edge is None:
         r = min(radius, rect.width() / 2.0, rect.height() / 2.0)
         path = QPainterPath()
@@ -173,6 +178,9 @@ def build_panel_path(rect, dock_edge: Optional[str] = None, radius: float = 24.0
 def build_panel_border_path(rect, dock_edge: Optional[str] = None, radius: float = 24.0, flare: float = 10.0) -> QPainterPath:
     """Contorno (traço) da casca — sem a aresta encostada no Modo Gota."""
     rect = QRectF(rect)
+    # Mesma guarda de ``build_panel_path``: dimensão <= 0 -> contorno vazio.
+    if rect.width() <= 0.0 or rect.height() <= 0.0:
+        return QPainterPath()
     if dock_edge is None:
         r = min(radius, rect.width() / 2.0, rect.height() / 2.0)
         path = QPainterPath()
@@ -263,21 +271,39 @@ class AudioVisualizerWidget(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
+        if self.width() <= 0 or self.height() <= 0:
+            return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        self._paint_bars(painter, vertical=self._orientation == "vertical")
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            self._paint_bars(painter, vertical=self._orientation == "vertical")
+        except Exception:  # nunca deixar exceção escapar para o C++ do Shiboken
+            traceback.print_exc()
+        finally:
+            if painter.isActive():
+                painter.end()
 
     def _paint_bars(self, painter: QPainter, vertical: bool) -> None:
         """Pinta as 11 barras na orientação pedida (mesma lógica/cores)."""
         thickness, spacing = 4, 5
         total = 11 * thickness + 10 * spacing
-        limit = (self.width() if vertical else self.height()) - 2.0
-        start = ((self.height() if vertical else self.width()) - total) / 2
-        cross = (self.width() if vertical else self.height()) / 2
+        cross_axis = self.width() if vertical else self.height()
+        long_axis = self.height() if vertical else self.width()
+        # Guarda: widgets minúsculos (menores que a soma das barras) nunca podem
+        # gerar comprimento/raio negativos no ``drawRoundedRect``.
+        if cross_axis <= 0 or long_axis <= 0:
+            return
+        limit = max(0.0, long_axis - 2.0)
+        start = (cross_axis - total) / 2.0
+        cross = cross_axis / 2.0
+        radius = max(0.0, thickness / 2.0)
         active_color = self._bar_color("listening")
         for index, length in enumerate(self._heights):
-            length = max(3.0, min(limit, length))
+            length = max(3.0, min(limit, length)) if limit >= 3.0 else limit
+            length = max(0.0, length)
             offset = start + index * (thickness + spacing)
             if vertical:
                 rect = QRect(int(cross - length / 2), int(offset), int(length), thickness)
@@ -288,13 +314,14 @@ class AudioVisualizerWidget(QWidget):
                     halo_color = QColor(active_color)
                     halo_color.setAlpha(alpha)
                     painter.setBrush(halo_color)
+                    halo_radius = max(0.0, grow / 2.0)
                     if vertical:
                         halo = QRect(int(cross - length / 2), int(offset - (grow - thickness) / 2),
                                      int(length), grow)
                     else:
                         halo = QRect(int(offset - (grow - thickness) / 2), int(cross - length / 2),
                                      grow, int(length))
-                    painter.drawRoundedRect(halo, grow / 2, grow / 2)
+                    painter.drawRoundedRect(halo, halo_radius, halo_radius)
                 color = QColor(active_color)
             elif self._state == "processing":
                 wave = max(0.0, 1.0 - abs(index - self._phase) / 3.0)
@@ -302,7 +329,7 @@ class AudioVisualizerWidget(QWidget):
             else:
                 color = self._bar_color(self._state)
             painter.setBrush(color)
-            painter.drawRoundedRect(rect, thickness / 2, thickness / 2)
+            painter.drawRoundedRect(rect, radius, radius)
 
 
 class NeonSendButton(QPushButton):
@@ -339,39 +366,49 @@ class NeonSendButton(QPushButton):
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
+        if self.width() <= 0 or self.height() <= 0:
+            return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bounds = self.rect().adjusted(3, 3, -3, -3)
-        accent = QColor(self._palette.accent_on_primary)
-        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
-        if self._ready:
-            glow_alpha = 90 if self._hovered else 55
-            for inset, alpha in ((-2, glow_alpha), (0, glow_alpha + 35)):
-                halo = bounds.adjusted(inset, inset, -inset, -inset)
-                painter.setPen(Qt.PenStyle.NoPen)
-                halo_color = QColor(accent)
-                halo_color.setAlpha(min(190, alpha))
-                painter.setBrush(halo_color)
-                painter.drawEllipse(halo)
-            fill = accent.lighter(120) if self.isDown() else accent
-            icon = on_accent
-            button_bounds = bounds.adjusted(3, 3, -3, -3)
-            pen = QPen(accent, 1)
-        else:
-            fill = QColor(self._palette.surface_elevated)
-            icon = QColor(self._palette.muted_foreground)
-            button_bounds = bounds
-            pen = QPen(QColor(self._palette.border_inactive), 1)
-        painter.setPen(pen)
-        painter.setBrush(fill)
-        painter.drawEllipse(button_bounds)
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            bounds = self.rect().adjusted(3, 3, -3, -3)
+            accent = QColor(self._palette.accent_on_primary)
+            on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
+            if self._ready:
+                glow_alpha = 90 if self._hovered else 55
+                for inset, alpha in ((-2, glow_alpha), (0, glow_alpha + 35)):
+                    halo = bounds.adjusted(inset, inset, -inset, -inset)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    halo_color = QColor(accent)
+                    halo_color.setAlpha(min(190, alpha))
+                    painter.setBrush(halo_color)
+                    painter.drawEllipse(halo)
+                fill = accent.lighter(120) if self.isDown() else accent
+                icon = on_accent
+                button_bounds = bounds.adjusted(3, 3, -3, -3)
+                pen = QPen(accent, 1)
+            else:
+                fill = QColor(self._palette.surface_elevated)
+                icon = QColor(self._palette.muted_foreground)
+                button_bounds = bounds
+                pen = QPen(QColor(self._palette.border_inactive), 1)
+            painter.setPen(pen)
+            painter.setBrush(fill)
+            painter.drawEllipse(button_bounds)
 
-        center_x = self.width() / 2
-        center_y = self.height() / 2
-        painter.setPen(QPen(icon, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.drawLine(int(center_x), int(center_y + 5), int(center_x), int(center_y - 5))
-        painter.drawLine(int(center_x), int(center_y - 5), int(center_x - 4), int(center_y - 1))
-        painter.drawLine(int(center_x), int(center_y - 5), int(center_x + 4), int(center_y - 1))
+            center_x = self.width() / 2
+            center_y = self.height() / 2
+            painter.setPen(QPen(icon, 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawLine(int(center_x), int(center_y + 5), int(center_x), int(center_y - 5))
+            painter.drawLine(int(center_x), int(center_y - 5), int(center_x - 4), int(center_y - 1))
+            painter.drawLine(int(center_x), int(center_y - 5), int(center_x + 4), int(center_y - 1))
+        except Exception:  # nunca deixar exceção escapar para o C++ do Shiboken
+            traceback.print_exc()
+        finally:
+            if painter.isActive():
+                painter.end()
 
 
 class CircularCloseButton(QPushButton):
@@ -404,42 +441,52 @@ class CircularCloseButton(QPushButton):
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
+        if self.width() <= 0 or self.height() <= 0:
+            return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        margin = 3.0
-        diameter = max(0.0, min(self.width(), self.height()) - 2.0 * margin)
-        radius = diameter / 2.0
-        bounds = QRectF(cx - radius, cy - radius, diameter, diameter)
-        pressed = self.isDown()
-        accent = QColor(self._palette.accent_on_primary)
-        accent_soft = QColor(accent)
-        accent_soft.setAlpha(150)
-        on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
-        surface = QColor(self._palette.surface_elevated)
-        foreground = QColor(self._palette.foreground)
-        if pressed:
-            fill, border, icon = accent, accent, on_accent
-        elif self._hovered:
-            fill = QColor(mix_colors(self._palette.surface_elevated, self._palette.accent_on_primary, 0.35))
-            border, icon = accent, foreground
-            painter.setPen(Qt.PenStyle.NoPen)
-            halo = QColor(accent)
-            halo.setAlpha(95)
-            painter.setBrush(halo)
-            painter.drawEllipse(bounds.adjusted(-1, -1, 1, 1))
-        else:
-            fill, border, icon = surface, accent_soft, foreground
-        painter.setPen(QPen(border, 1))
-        painter.setBrush(fill)
-        painter.drawEllipse(bounds)
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            margin = 3.0
+            diameter = max(0.0, min(self.width(), self.height()) - 2.0 * margin)
+            radius = diameter / 2.0
+            bounds = QRectF(cx - radius, cy - radius, diameter, diameter)
+            pressed = self.isDown()
+            accent = QColor(self._palette.accent_on_primary)
+            accent_soft = QColor(accent)
+            accent_soft.setAlpha(150)
+            on_accent = QColor(pick_contrasting_foreground(self._palette.accent_on_primary))
+            surface = QColor(self._palette.surface_elevated)
+            foreground = QColor(self._palette.foreground)
+            if pressed:
+                fill, border, icon = accent, accent, on_accent
+            elif self._hovered:
+                fill = QColor(mix_colors(self._palette.surface_elevated, self._palette.accent_on_primary, 0.35))
+                border, icon = accent, foreground
+                painter.setPen(Qt.PenStyle.NoPen)
+                halo = QColor(accent)
+                halo.setAlpha(95)
+                painter.setBrush(halo)
+                painter.drawEllipse(bounds.adjusted(-1, -1, 1, 1))
+            else:
+                fill, border, icon = surface, accent_soft, foreground
+            painter.setPen(QPen(border, 1))
+            painter.setBrush(fill)
+            painter.drawEllipse(bounds)
 
-        cross_half = radius * 0.34
-        left, right = cx - cross_half, cx + cross_half
-        top, bottom = cy - cross_half, cy + cross_half
-        painter.setPen(QPen(icon, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        painter.drawLine(QPointF(left, top), QPointF(right, bottom))
-        painter.drawLine(QPointF(left, bottom), QPointF(right, top))
+            cross_half = radius * 0.34
+            left, right = cx - cross_half, cx + cross_half
+            top, bottom = cy - cross_half, cy + cross_half
+            painter.setPen(QPen(icon, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(left, top), QPointF(right, bottom))
+            painter.drawLine(QPointF(left, bottom), QPointF(right, top))
+        except Exception:  # nunca deixar exceção escapar para o C++ do Shiboken
+            traceback.print_exc()
+        finally:
+            if painter.isActive():
+                painter.end()
 
 
 class IslandPanel(QFrame):
@@ -476,41 +523,53 @@ class IslandPanel(QFrame):
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
+        # O corpo usa ``.adjusted(1.0, 1.0, -1.0, -1.0)``: com largura/altura
+        # <= 2 o retângulo fica degenerado -> nunca instanciar QPainter nele.
+        if self.width() <= 2 or self.height() <= 2:
+            return
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
-        # No Modo Gota a aresta encostada alcança a borda real da tela.
-        if self._dock_edge == "top":
-            rect.setTop(0.0)
-        elif self._dock_edge == "bottom":
-            rect.setBottom(float(self.height()))
-        elif self._dock_edge == "left":
-            rect.setLeft(0.0)
-        elif self._dock_edge == "right":
-            rect.setRight(float(self.width()))
+        if not painter.isActive():
+            return
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
+            # No Modo Gota a aresta encostada alcança a borda real da tela.
+            if self._dock_edge == "top":
+                rect.setTop(0.0)
+            elif self._dock_edge == "bottom":
+                rect.setBottom(float(self.height()))
+            elif self._dock_edge == "left":
+                rect.setLeft(0.0)
+            elif self._dock_edge == "right":
+                rect.setRight(float(self.width()))
 
-        fill = QColor(self._palette.primary)
-        fill.setAlpha(246)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(fill)
-        painter.drawPath(build_panel_path(rect, self._dock_edge, self._radius, self._flare))
+            fill = QColor(self._palette.primary)
+            fill.setAlpha(246)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPath(build_panel_path(rect, self._dock_edge, self._radius, self._flare))
 
-        border_path = build_panel_border_path(rect, self._dock_edge, self._radius, self._flare)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        accent = QColor(self._palette.accent_on_primary)
-        if self._active:
-            glow = QColor(accent)
-            glow.setAlpha(80)
-            painter.setPen(QPen(glow, 4))
+            border_path = build_panel_border_path(rect, self._dock_edge, self._radius, self._flare)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            accent = QColor(self._palette.accent_on_primary)
+            if self._active:
+                glow = QColor(accent)
+                glow.setAlpha(80)
+                painter.setPen(QPen(glow, 4))
+                painter.drawPath(border_path)
+                painter.setPen(QPen(accent, 2))
+            else:
+                # Repouso: acento visível (alpha ~160) para a cor secundária refletir
+                # na casca mesmo quando ociosa.
+                rest = QColor(self._palette.border_idle)
+                rest.setAlpha(160)
+                painter.setPen(QPen(rest, 1))
             painter.drawPath(border_path)
-            painter.setPen(QPen(accent, 2))
-        else:
-            # Repouso: acento visível (alpha ~160) para a cor secundária refletir
-            # na casca mesmo quando ociosa.
-            rest = QColor(self._palette.border_idle)
-            rest.setAlpha(160)
-            painter.setPen(QPen(rest, 1))
-        painter.drawPath(border_path)
+        except Exception:  # nunca deixar exceção escapar para o C++ do Shiboken
+            traceback.print_exc()
+        finally:
+            if painter.isActive():
+                painter.end()
 
     # A casca não trata cliques: ignora tudo para que os eventos propaguem ao
     # ``SidebarWindow``, que centraliza o arraste com botão direito e o clique
@@ -829,14 +888,89 @@ class SidebarWindow(QWidget):
             return QRect(expanded_geo.x, expanded_geo.y, expanded_geo.width, expanded_geo.height)
         return self._anchor_rect(width, self._expanded_height)
 
+    def _stop_animation(self) -> None:
+        """Para e descarta com segurança qualquer ``QPropertyAnimation`` ativa.
+
+        Chamado antes de qualquer ``setGeometry()`` direto (fora de
+        ``_animate_geometry``) para impedir que a animação assíncrona de 220 ms
+        continue sobrescrevendo a geometria durante o arraste com botão direito.
+        """
+        anim = self._anim
+        self._anim = None
+        if anim is not None:
+            try:
+                anim.stop()
+            except RuntimeError:  # objeto C++ já deletado
+                pass
+
+    def _reset_drag_state(self) -> None:
+        """Zera o estado de arraste (nunca deixa a janela travada arrastando)."""
+        self._drag_pending = False
+        self._dragging = False
+
+    def _collapse_immediately(self, cursor_global: Optional[QPoint] = None) -> None:
+        """Colapsa o Log de forma SÍNCRONA (sem a animação assíncrona de 220 ms).
+
+        Usado quando o arraste começa com o Log aberto: para qualquer animação,
+        esconde ``_content``, marca ``_expanded = False``, reaplica o layout e
+        redimensiona para o tamanho colapsado **mantendo a barra ancorada sob o
+        cursor atual**. Em seguida recalcula/clampa ``_drag_offset`` para dentro
+        do retângulo colapsado ``(w, h)`` — é isso que elimina o "salto" ao
+        colapsar a partir de ``middle_right`` ou ``bottom_*``.
+        """
+        self._stop_animation()
+        self._expanded = False
+        self._content.hide()
+        self._apply_layout()
+        width, height = self._collapsed_size()
+
+        if cursor_global is not None:
+            cursor = Point(int(cursor_global.x()), int(cursor_global.y()))
+            bounds = self._available_rect()
+            top_left = recenter_on_cursor(cursor, width, height, bounds, self._snap_edge)
+            self.setGeometry(QRect(top_left.x, top_left.y, width, height))
+            offset_x = cursor.x - top_left.x
+            offset_y = cursor.y - top_left.y
+        else:
+            self._apply_position()
+            offset_x = self._drag_offset.x()
+            offset_y = self._drag_offset.y()
+
+        # Clampa o offset ao retângulo colapsado (o ponto de pega nunca sai da barra).
+        self._drag_offset = QPoint(
+            max(0, min(int(offset_x), max(0, width - 1))),
+            max(0, min(int(offset_y), max(0, height - 1))),
+        )
+
+    def _dismiss_close_popup(self) -> None:
+        """Fecha e descarta o ``ClosePopup`` atual, se houver (evita leak/grab)."""
+        popup = getattr(self, "_close_popup", None)
+        self._close_popup = None
+        if popup is None:
+            return
+        try:
+            popup.close()
+        except RuntimeError:  # objeto C++ já deletado
+            return
+        try:
+            popup.deleteLater()
+        except RuntimeError:  # objeto C++ já deletado
+            pass
+
     def _apply_position(self) -> None:
+        self._stop_animation()
         width, height = self._collapsed_size()
         self.setGeometry(self._anchor_rect(width, height))
 
     def _animate_geometry(self, expanded: bool) -> None:
         target = self._target_rect(expanded)
-        if self._anim is not None:
-            self._anim.stop()
+        # Durante o arraste NUNCA anima: a geometria é aplicada diretamente para
+        # não competir com o ``setGeometry`` de cada passo do mouse.
+        if self._dragging:
+            self._stop_animation()
+            self.setGeometry(target)
+            return
+        self._stop_animation()
         self._anim = QPropertyAnimation(self, b"geometry", self)
         self._anim.setDuration(220)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -859,6 +993,9 @@ class SidebarWindow(QWidget):
         self.collapse() if self._expanded else self.expand()
 
     def _show_close_popup(self) -> None:
+        # Nunca deixa uma instância anterior viva (leak de janelas + conflito de
+        # mouse grab no X11): fecha/descarta antes de criar a nova.
+        self._dismiss_close_popup()
         self._close_popup = ClosePopup(self)
         self._close_popup.confirmed.connect(self.close_confirmed.emit)
         # Garante que o tamanho já esteja calculado antes de posicionar.
@@ -1136,6 +1273,8 @@ class SidebarWindow(QWidget):
 
     def apply_settings(self) -> None:
         """Hot-reload sem reiniciar: recarrega modo/cores, aplica tema e reposiciona."""
+        # Uma animação em voo continuaria sobrescrevendo a geometria reposicionada.
+        self._stop_animation()
         self._reload_style()
         self._panel.set_dock_edge(self._dock_edge)
         self._panel.apply_theme(self._palette)
@@ -1183,6 +1322,10 @@ class SidebarWindow(QWidget):
 
     def _right_press(self, global_pos: QPoint, local_pos: QPoint) -> bool:
         """Inicia (talvez) um arraste. Retorna ``False`` se o alvo não é neutro."""
+        # Fecha um popup de fechar pendente e para a animação ANTES de medir o
+        # alvo: qualquer clique com botão direito cancela o estado assíncrono.
+        self._dismiss_close_popup()
+        self._stop_animation()
         if not self.is_neutral_drag_target(local_pos):
             return False
         self._drag_pending = True
@@ -1205,13 +1348,17 @@ class SidebarWindow(QWidget):
         """Atualiza o movimento; promove clique->arraste ao passar do limiar."""
         if not self._drag_pending:
             return False
+        # Durante o arraste a geometria é sagrada: nenhuma animação pode rodar.
+        self._stop_animation()
         dx = global_pos.x() - self._drag_press_global.x()
         dy = global_pos.y() - self._drag_press_global.y()
         if not self._dragging and max(abs(dx), abs(dy)) >= self._drag_threshold():
             self._dragging = True
-            # Colapsa o Log ao começar a arrastar (ergonomia).
+            # Colapsa o Log de forma SÍNCRONA ao começar a arrastar (ergonomia):
+            # ``collapse()`` iniciaria uma animação de 220 ms que brigaria com o
+            # ``setGeometry`` de cada passo do mouse.
             if self._expanded:
-                self.collapse()
+                self._collapse_immediately(global_pos)
         if self._dragging:
             self._perform_drag(global_pos)
         return True
@@ -1220,6 +1367,7 @@ class SidebarWindow(QWidget):
         """Finaliza: arraste longo persiste; clique rápido volta ao preset."""
         if not self._drag_pending:
             return False
+        self._stop_animation()
         self._drag_pending = False
         if self._dragging:
             self._dragging = False
@@ -1242,6 +1390,7 @@ class SidebarWindow(QWidget):
 
     def _perform_island_drag(self, cursor: Point, bounds: Rect) -> None:
         """Arraste livre (Modo Ilha) com snap orientado pelo cursor + anti-flicker."""
+        self._stop_animation()
         new_edge, orientation = detect_snap_edge_for_cursor(
             cursor, bounds, self._orientation, self._snap_edge
         )
@@ -1270,6 +1419,7 @@ class SidebarWindow(QWidget):
 
     def _perform_drip_drag(self, cursor: Point, bounds: Rect) -> None:
         """Arraste preso à borda (Modo Gota) com troca de canto + anti-flicker."""
+        self._stop_animation()
         offset = Point(self._drag_offset.x(), self._drag_offset.y())
         edge = self._dock_edge or self._snap_edge or "top"
         top_left, new_edge, orientation = constrain_drip_drag(
@@ -1303,6 +1453,7 @@ class SidebarWindow(QWidget):
 
     def _reset_to_preset(self) -> None:
         """Clique rápido: volta à posição preset (limpa a posição custom)."""
+        self._stop_animation()
         self._custom_position = None
         self.config.set("island_custom_position", None)
         try:
@@ -1315,30 +1466,47 @@ class SidebarWindow(QWidget):
         self._apply_position()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.RightButton:
-            if self._right_press(event.globalPosition().toPoint(), event.position().toPoint()):
-                event.accept()
-                return
-        super().mousePressEvent(event)
+        try:
+            if event.button() == Qt.MouseButton.RightButton:
+                if self._right_press(event.globalPosition().toPoint(), event.position().toPoint()):
+                    event.accept()
+                    return
+            super().mousePressEvent(event)
+        except Exception:
+            # Nunca deixar uma exceção escapar para o C++ do Shiboken (crash).
+            traceback.print_exc()
+            self._reset_drag_state()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drag_pending and (event.buttons() & Qt.MouseButton.RightButton):
-            if self._right_move(event.globalPosition().toPoint()):
-                event.accept()
-                return
-        super().mouseMoveEvent(event)
+        try:
+            if self._drag_pending and (event.buttons() & Qt.MouseButton.RightButton):
+                if self._right_move(event.globalPosition().toPoint()):
+                    event.accept()
+                    return
+            super().mouseMoveEvent(event)
+        except Exception:
+            traceback.print_exc()
+            self._reset_drag_state()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.RightButton and self._drag_pending:
-            self._right_release()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
+        try:
+            if event.button() == Qt.MouseButton.RightButton and self._drag_pending:
+                self._right_release()
+                event.accept()
+                return
+            super().mouseReleaseEvent(event)
+        except Exception:
+            traceback.print_exc()
+            self._reset_drag_state()
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         # Sem menu fantasma do sistema na área neutra; dentro do Log o QTextEdit
         # trata o próprio menu de copiar/colar (nunca chega aqui).
-        if self.is_neutral_drag_target(event.pos()):
-            event.accept()
-            return
-        super().contextMenuEvent(event)
+        try:
+            if self.is_neutral_drag_target(event.pos()):
+                event.accept()
+                return
+            super().contextMenuEvent(event)
+        except Exception:
+            traceback.print_exc()
+            self._reset_drag_state()

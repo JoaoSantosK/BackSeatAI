@@ -10,16 +10,20 @@ Cobrem 100% offline (``QT_QPA_PLATFORM=offscreen``):
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QPointF, QRectF
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QGuiApplication, QPainter
 from PySide6.QtWidgets import QApplication, QBoxLayout
 
 from core.config_manager import ConfigManager, DEFAULT_CONFIG
@@ -44,7 +48,17 @@ from core.geometry import (
     validate_custom_position,
 )
 from ui.settings_dialog import SettingsDialog
-from ui.sidebar import AudioVisualizerWidget, SidebarWindow, build_panel_path
+from ui.sidebar import (
+    AudioVisualizerWidget,
+    CircularCloseButton,
+    IslandPanel,
+    NeonSendButton,
+    SidebarWindow,
+    build_panel_border_path,
+    build_panel_path,
+)
+
+import main as main_module
 
 APP = QApplication.instance() or QApplication([])
 
@@ -1226,6 +1240,360 @@ class ExpandedLogContainmentTests(unittest.TestCase):
             sidebar.close()
 
 
+
+
+class _FakeMouseEvent:
+    """Evento de mouse mínimo para exercitar os overrides virtuais sem display."""
+
+    def __init__(self, button, pos=None):
+        self._button = button
+        self._pos = pos or QPointF(0.0, 0.0)
+        self.accepted = None
+
+    def button(self):
+        return self._button
+
+    def buttons(self):
+        return self._button
+
+    def globalPosition(self):
+        return self._pos
+
+    def position(self):
+        return self._pos
+
+    def pos(self):
+        return self._pos.toPoint()
+
+    def accept(self):
+        self.accepted = True
+
+    def ignore(self):
+        self.accepted = False
+
+
+def _neutral_drag_point(sidebar):
+    """Primeiro ponto neutro (não botão/input/log) para iniciar um arraste."""
+    w, h = sidebar.width(), sidebar.height()
+    candidates = [QPoint(w // 2, h // 2), QPoint(w - 8, h - 8), QPoint(8, h - 8),
+                  QPoint(w - 8, 8), QPoint(8, 8), QPoint(w // 2, 8)]
+    for cand in candidates:
+        if sidebar.is_neutral_drag_target(cand):
+            return cand
+    for y in range(2, max(3, h - 2), 3):
+        for x in range(2, max(3, w - 2), 3):
+            if sidebar.is_neutral_drag_target(QPoint(x, y)):
+                return QPoint(x, y)
+    raise AssertionError("nenhum ponto neutro encontrado para arraste")
+
+
+def _make_painter_spy(real_painter, spies):
+    """Cria um wrapper de ``QPainter`` que registra ``end()``/``isActive()``.
+
+    Usado para provar que nenhum ``paintEvent`` deixa um ``QPainter`` pendente.
+    """
+
+    class _PainterSpy:
+        RenderHint = real_painter.RenderHint
+
+        def __init__(self, *args, **kwargs):
+            self.real = real_painter(*args, **kwargs)
+            self.ended = False
+            spies.append(self)
+
+        def end(self):
+            self.ended = True
+            return self.real.end()
+
+        def isActive(self):
+            return self.real.isActive()
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    return _PainterSpy
+
+
+class DragAnimationRaceTests(unittest.TestCase):
+    """Blindagem v1.3.0 PR#2: animação vs arraste, colapso síncrono e ClosePopup."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _sidebar(self, ui_mode="island", position="top_center", custom=None):
+        cfg = _make_config(self._tmp.name, ui_mode, position)
+        if custom is not None:
+            cfg._config["island_custom_position"] = custom
+            cfg.save()
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        return cfg, sidebar
+
+    def test_drag_with_open_log_stops_animation_and_collapses_synchronously(self):
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            sidebar.expand()
+            APP.processEvents()
+            self.assertTrue(sidebar._expanded)
+            self.assertTrue(sidebar._content.isVisible())
+            local = _neutral_drag_point(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            # ``_right_press`` já para a animação de expansão em voo.
+            self.assertIsNone(sidebar._anim)
+            sidebar._right_move(QPoint(avail.left + 8, 300))
+            self.assertTrue(sidebar._dragging)
+            # Colapso SÍNCRONO: nenhuma QPropertyAnimation ativa durante o drag.
+            self.assertFalse(sidebar._expanded)
+            self.assertIsNone(sidebar._anim)
+            self.assertFalse(sidebar._content.isVisible())
+            sidebar._right_release()
+            self.assertIsNone(sidebar._anim)
+        finally:
+            sidebar.close()
+
+    def test_collapse_immediately_clamps_drag_offset_from_middle_and_bottom_right(self):
+        avail = _available_rect()
+        for position in ("middle_right", "bottom_right"):
+            _cfg, sidebar = self._sidebar("island", position)
+            try:
+                sidebar.expand()
+                APP.processEvents()
+                local = _neutral_drag_point(sidebar)
+                self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+                cursor = QPoint(avail.right - 4, avail.bottom - 4)
+                sidebar._right_move(cursor)
+                self.assertTrue(sidebar._dragging, position)
+                self.assertFalse(sidebar._expanded, position)
+                self.assertIsNone(sidebar._anim, position)
+                width, height = sidebar._collapsed_size()
+                self.assertTrue(0 <= sidebar._drag_offset.x() < width, position)
+                self.assertTrue(0 <= sidebar._drag_offset.y() < height, position)
+                # Sem salto: mover +1px não desloca a barra colapsada mais de 2px.
+                before = sidebar.geometry()
+                sidebar._right_move(QPoint(cursor.x() + 1, cursor.y() + 1))
+                after = sidebar.geometry()
+                self.assertEqual((after.width(), after.height()), (width, height), position)
+                self.assertLessEqual(abs(after.x() - before.x()), 2, position)
+                self.assertLessEqual(abs(after.y() - before.y()), 2, position)
+                sidebar._right_release()
+            finally:
+                sidebar.close()
+
+    def test_no_animation_is_active_at_any_point_of_the_drag(self):
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            avail = _available_rect()
+            sidebar.expand()
+            APP.processEvents()
+            local = _neutral_drag_point(sidebar)
+            sidebar._right_press(sidebar.mapToGlobal(local), local)
+            for step in range(12):
+                sidebar._right_move(QPoint(avail.left + 8 + step, 200 + step * 3))
+                self.assertIsNone(sidebar._anim, f"passo {step}")
+                self.assertFalse(sidebar._expanded, f"passo {step}")
+            sidebar._right_release()
+        finally:
+            sidebar.close()
+
+    def test_close_popup_dismissed_before_new_popup_and_before_drag(self):
+        _cfg, sidebar = self._sidebar("island", "top_center")
+        try:
+            sidebar._show_close_popup()
+            first = sidebar._close_popup
+            self.assertIsNotNone(first)
+            sidebar._show_close_popup()
+            second = sidebar._close_popup
+            self.assertIsNotNone(second)
+            self.assertIsNot(first, second)
+            APP.processEvents()  # processa o deleteLater do popup antigo
+            local = _neutral_drag_point(sidebar)
+            self.assertTrue(sidebar._right_press(sidebar.mapToGlobal(local), local))
+            # Ao iniciar o arraste o popup é fechado/descartado e a referência zera.
+            self.assertIsNone(sidebar._close_popup)
+            sidebar._right_release()
+        finally:
+            sidebar.close()
+
+
+class SaveConfigSafeTests(unittest.TestCase):
+    """``_save_config_safe`` nunca deixa uma falha de I/O escapar da thread."""
+
+    def test_save_config_safe_swallows_io_error(self):
+        calls = []
+
+        class _BadConfig:
+            def save(self):
+                calls.append(True)
+                raise OSError("disco cheio")
+
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            main_module._save_config_safe(_BadConfig())  # não propaga
+        self.assertEqual(calls, [True])
+        self.assertIn("disco cheio", captured.getvalue())
+
+    def test_save_config_safe_invokes_save_on_success(self):
+        calls = []
+
+        class _GoodConfig:
+            def save(self):
+                calls.append(True)
+
+        main_module._save_config_safe(_GoodConfig())
+        self.assertEqual(calls, [True])
+
+    def test_daemon_config_saves_are_wrapped_by_safe_helper(self):
+        source = Path(main_module.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("target=self.config.save", source)
+        self.assertIn("target=_save_config_safe", source)
+
+
+class DevExcepthookTests(unittest.TestCase):
+    """Blindagem de dev: ``faulthandler`` + hook de exceção stderr/log."""
+
+    def test_enable_faulthandler_never_raises(self):
+        main_module._enable_faulthandler()  # idempotente e best-effort
+
+    def test_dev_excepthook_writes_stderr_and_log(self):
+        original = sys.excepthook
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "logs" / "backseatai.log"
+            try:
+                with patch.object(main_module.sys, "frozen", False, create=True), \
+                        patch("core.win_runtime.log_path", return_value=log_file):
+                    main_module._install_dev_excepthook()
+                    self.assertIsNot(sys.excepthook, original)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stderr(buf):
+                        try:
+                            raise ValueError("dev-boom")
+                        except ValueError:
+                            sys.excepthook(*sys.exc_info())
+                self.assertIn("dev-boom", buf.getvalue())
+                self.assertIn("dev-boom", log_file.read_text(encoding="utf-8"))
+            finally:
+                sys.excepthook = original
+
+    def test_dev_excepthook_noop_when_frozen(self):
+        original = sys.excepthook
+        try:
+            with patch.object(main_module.sys, "frozen", True, create=True):
+                main_module._install_dev_excepthook()
+            self.assertIs(sys.excepthook, original)
+        finally:
+            sys.excepthook = original
+
+
+class DegeneratePaintTests(unittest.TestCase):
+    """``paintEvent``/``build_panel_path`` em tamanhos degenerados (Blindagem PR#2)."""
+
+    SIZE_CASES = ((0, 0), (1, 1), (2, 2), (10, 10), (50, 270), (270, 50))
+    _MAX = 16777215
+
+    def _widgets(self):
+        viz_v = AudioVisualizerWidget()
+        viz_v.set_orientation("vertical")
+        return [IslandPanel(), AudioVisualizerWidget(), viz_v, CircularCloseButton(), NeonSendButton()]
+
+    def _force_size(self, widget, w, h):
+        widget.setMinimumSize(0, 0)
+        widget.setMaximumSize(self._MAX, self._MAX)
+        widget.resize(w, h)
+
+    def test_build_paths_empty_for_degenerate_rects(self):
+        for w, h in ((0, 0), (1, 0), (-5, 10), (10, -5), (0, 50)):
+            rect = QRectF(0, 0, w, h)
+            self.assertTrue(build_panel_path(rect).isEmpty(), f"fill {w}x{h}")
+            self.assertTrue(build_panel_border_path(rect).isEmpty(), f"border {w}x{h}")
+            for dock in ("top", "bottom", "left", "right"):
+                self.assertTrue(build_panel_path(rect, dock).isEmpty(), f"fill {w}x{h}/{dock}")
+                self.assertTrue(build_panel_border_path(rect, dock).isEmpty(), f"border {w}x{h}/{dock}")
+
+    def test_paint_at_degenerate_sizes_leaves_no_active_painter(self):
+        import ui.sidebar as sidebar_module
+
+        widgets = self._widgets()
+        spies = []
+        real = sidebar_module.QPainter
+        sidebar_module.QPainter = _make_painter_spy(real, spies)
+        try:
+            for w, h in self.SIZE_CASES:
+                for widget in widgets:
+                    self._force_size(widget, w, h)
+                    widget.repaint()
+                    widget.grab()  # força o ``paintEvent`` mesmo em widget oculto
+        finally:
+            sidebar_module.QPainter = real
+        self.assertTrue(spies, "nenhum QPainter foi observado durante o paint")
+        for spy in spies:
+            self.assertTrue(
+                spy.ended or not spy.real.isActive(),
+                "QPainter ativo/pendente após o paintEvent",
+            )
+        # Com o QPainter real restaurado, a pintura normal continua funcionando.
+        panel = widgets[0]
+        self._force_size(panel, 140, 70)
+        self.assertFalse(panel.grab().isNull())
+
+    def test_paint_event_survives_internal_path_error(self):
+        import ui.sidebar as sidebar_module
+
+        panel = IslandPanel()
+        self._force_size(panel, 140, 70)
+        calls = {"n": 0}
+        original = sidebar_module.build_panel_path
+
+        def _boom(*args, **kwargs):
+            calls["n"] += 1
+            raise RuntimeError("boom-panel-path")
+
+        sidebar_module.build_panel_path = _boom
+        captured = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(captured):
+                # Sem a blindagem a exceção escaparia para o C++ do Shiboken e o
+                # teste explodiria aqui em vez de ser capturada internamente.
+                self.assertFalse(panel.grab().isNull())
+        finally:
+            sidebar_module.build_panel_path = original
+        self.assertGreaterEqual(calls["n"], 1)
+        self.assertIn("RuntimeError", captured.getvalue())
+        # QPainter foi encerrado com segurança: nova pintura funciona normalmente.
+        self.assertFalse(panel.grab().isNull())
+
+
+class VirtualOverrideGuardTests(unittest.TestCase):
+    """Overrides virtuais: exceção interna nunca escapa para o C++ do Shiboken."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_mouse_press_override_swallows_exception_and_resets_drag(self):
+        cfg = _make_config(self._tmp.name, "island", "top_center")
+        sidebar = SidebarWindow(cfg, object())
+        sidebar.show()
+        APP.processEvents()
+        try:
+            sidebar._drag_pending = True
+            sidebar._dragging = True
+            event = _FakeMouseEvent(Qt.MouseButton.RightButton, QPointF(5.0, 5.0))
+            captured = io.StringIO()
+            with patch.object(SidebarWindow, "_right_press", side_effect=RuntimeError("boom-mouse")):
+                with contextlib.redirect_stderr(captured):
+                    sidebar.mousePressEvent(event)
+            self.assertIn("RuntimeError", captured.getvalue())
+            self.assertFalse(sidebar._drag_pending)
+            self.assertFalse(sidebar._dragging)
+        finally:
+            sidebar.close()
 
 
 class VersionLiteralTests(unittest.TestCase):
