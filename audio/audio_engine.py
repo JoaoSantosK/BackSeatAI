@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import collections
 import math
+import importlib
 import io
+import os
 import queue
 import re
 import socket
@@ -74,7 +76,11 @@ class AudioEngine(QObject):
     mute_changed = Signal(bool)
     audio_level_changed = Signal(float)
     command_recognized = Signal(str)
-    audio_command_captured = Signal(bytes, str)
+    # Payload: PCM int16 bruto (np.ndarray) capturado pelo motor, ou bytes de um
+    # WAV já pronto (chamadores legados/testes). O pré-processamento pesado
+    # (noise reduction/passa-alta) roda no worker do controller, nunca na thread
+    # de captura.
+    audio_command_captured = Signal(object, str)
     status_message = Signal(str)
     speaking_finished = Signal()
     # Emitido no finally de _tts_thread SOMENTE quando o turno ainda é o atual e
@@ -92,16 +98,24 @@ class AudioEngine(QObject):
     # Curto cooldown (s) armado no detector de wake word após o término do TTS,
     # evitando que o eco residual da resposta dispare uma nova escuta.
     POST_TTS_WAKE_COOLDOWN = 0.5
+    # Guarda anti-bipe (s) após abrir a escuta: o chime dura ~85 ms
+    # (35 ms + 50 ms em ``play_chime``); 120 ms evita que o bipe dispare o VAD
+    # sem atrasar o começo da fala (os frames seguem preservados no pre-roll).
+    _CHIME_GUARD_SECONDS = 0.120
     # Pico int16 abaixo disto = áudio praticamente silencioso (descarta antes do STT).
     _MIN_STT_PEAK = 60
-    # Limite de entradas no cache de TTS em disco (LRU por mtime).
-    _TTS_CACHE_MAX = 60
+    # Limite de entradas no cache de TTS em disco (LRU real por mtime, tocado
+    # no hit por ``os.utime``). 150 slots comportam o warmup (~47 frases) e
+    # ainda deixam folga para as respostas dinâmicas do modelo.
+    _TTS_CACHE_MAX = 150
     # Timeouts/retry do edge-tts (v1.4.0): ``connect_timeout``/``receive_timeout``
-    # curtos falham rápido em socket morto e ``max_retries``/``retry_delay``
-    # limitam o backoff interno (default 1s+2s somava ~3s por candidato).
+    # curtos falham rápido em socket morto. ``max_retries=0`` desliga o retry
+    # INTERNO (silencioso, sem log) do edge-tts: o retry de conexão fica 100%
+    # visível no laço externo de ``_render_sentence_mp3``, que ainda descarta o
+    # connector antes de repetir na mesma voz.
     _TTS_CONNECT_TIMEOUT_SECONDS = 4
     _TTS_RECEIVE_TIMEOUT_SECONDS = 10
-    _TTS_MAX_RETRIES = 1
+    _TTS_MAX_RETRIES = 0
     _TTS_RETRY_DELAY_SECONDS = 0.25
     # Teto de espera por frase (síntese e fila de resultados): falha mais rápido
     # que os 30s antigos sem cortar respostas longas do Gemini.
@@ -136,7 +150,7 @@ class AudioEngine(QObject):
         self._barge_in_enabled = bool(config_manager.get("barge_in_enabled", True))
         self._vad: NeuralVAD | None = None
         self._vad_threshold = float(config_manager.get("vad_threshold", 0.30))
-        self._vad_silence_seconds = max(0.5, float(config_manager.get("vad_silence_seconds", 0.7)))
+        self._vad_silence_seconds = max(0.40, float(config_manager.get("vad_silence_seconds", 0.6)))
         self._mic_sensitivity = float(config_manager.get("mic_sensitivity", 1.0))
         self._pre_roll = collections.deque(maxlen=math.ceil(0.450 * SAMPLE_RATE / FRAME_SAMPLES))  # >=450 ms
         self._recording: list[np.ndarray] = []
@@ -195,9 +209,17 @@ class AudioEngine(QObject):
         self._last_tts_first_chunk_ms = 0.0
         self._last_tts_download_ms = 0.0
         self._last_tts_decode_ms = 0.0
+        # Tentativas reais por frase e tempo total gasto em tentativas falhas
+        # (inclui o reset do connector). Deixa o retry visível no [TTS]/[Perf].
+        self._last_tts_attempts = 0
+        self._last_tts_retry_ms = 0.0
         # Warmup silencioso do cache de TTS (daemon, ~2s após start()).
         self._warmup_thread: threading.Thread | None = None
         self._warmup_stop = threading.Event()
+        self._warmup_lock = threading.Lock()
+        # Geração do warmup: invalidar o cache incrementa e encerra
+        # cooperativamente qualquer warmup anterior (nunca 2 concorrentes).
+        self._warmup_generation = 0
 
     @property
     def state(self) -> str:
@@ -343,12 +365,17 @@ class AudioEngine(QObject):
         self._thread.start()
         # Pré-aquece o cache de TTS em background (~2s após o boot) para que os
         # comandos estáticos mais comuns já saiam em cache=hit na 1ª execução.
-        if self._warmup_thread is None or not self._warmup_thread.is_alive():
-            self._warmup_stop.clear()
-            self._warmup_thread = threading.Thread(
-                target=self._warmup_tts_cache, daemon=True, name="BackseatTtsWarmup"
-            )
-            self._warmup_thread.start()
+        with self._warmup_lock:
+            if self._warmup_thread is None or not self._warmup_thread.is_alive():
+                self._warmup_stop.clear()
+                warmup_generation = self._warmup_generation
+                self._warmup_thread = threading.Thread(
+                    target=self._warmup_tts_cache,
+                    args=(warmup_generation,),
+                    daemon=True,
+                    name="BackseatTtsWarmup",
+                )
+                self._warmup_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -511,7 +538,7 @@ class AudioEngine(QObject):
                 detected, _ = self._wake.process_frame(frame)
             if detected:
                 print("[WakeWord] Wake word detectada; iniciando captura multimodal", flush=True)
-                self._capture_after = time.monotonic() + 0.200
+                self._capture_after = time.monotonic() + self._CHIME_GUARD_SECONDS
                 self._discard_queued_audio()
                 self._begin_listening(is_follow_up=False, keep_preroll=False)
                 self.play_chime()
@@ -641,7 +668,7 @@ class AudioEngine(QObject):
             return
         tag = self.ORIGIN_TAGS.get(origin, "[Audio]")
         print(f"{tag} Escuta iniciada (origem={origin}, follow_up={is_follow_up})", flush=True)
-        self._capture_after = time.monotonic() + 0.200
+        self._capture_after = time.monotonic() + self._CHIME_GUARD_SECONDS
         self._discard_queued_audio()
         self._begin_listening(
             is_follow_up=is_follow_up,
@@ -670,7 +697,7 @@ class AudioEngine(QObject):
         if detected:
             # Wake word durante raciocínio/TTS: corta e já entra em escuta.
             self._trigger_interrupt("wake_word")
-            self._capture_after = time.monotonic() + 0.200
+            self._capture_after = time.monotonic() + self._CHIME_GUARD_SECONDS
             self._begin_listening(is_follow_up=False, keep_preroll=False)
             self.play_chime()
 
@@ -717,6 +744,36 @@ class AudioEngine(QObject):
         speech_end = max(1, len(self._recording) - self._silence_frames)
         keep_until = min(len(self._recording), speech_end + tail_frames)
         pcm = np.concatenate(self._recording[:keep_until]).astype(np.int16, copy=False)
+        # VAD/latência: tempo entre o início da fala e a confirmação do fim.
+        base = self._speech_started_at or self._listen_started_at
+        self._last_vad_ms = (time.monotonic() - base) * 1000.0 if base else 0.0
+        # Trim leve de silêncio nas pontas (margem de 120 ms) antes do STT.
+        pcm = self._trim_silence_edges(pcm, margin_ms=120)
+        peak = int(np.max(np.abs(pcm.astype(np.int32)))) if pcm.size else 0
+        if self._started_speech and peak < self._MIN_STT_PEAK:
+            print(f"[Audio] Áudio praticamente silencioso (peak={peak}); descartando antes do STT.", flush=True)
+            self.status_message.emit("Não detectei fala. Tente novamente.")
+            self._set_state("idle")
+            self._reset_capture()
+            return
+        seconds = pcm.size / SAMPLE_RATE
+        rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)) / 32768.0) if pcm.size else 0.0
+        print(f"[Audio] Capturado: {seconds:.1f}s | rate={SAMPLE_RATE} | peak_int16={peak} | rms={rms:.2f} | max_vad_prob={self._attempt_max_vad_prob:.2f}", flush=True)
+        self._set_state("processing")
+        # Entrega o PCM BRUTO: noise reduction, passa-alta, ganho, padding e
+        # WAV rodam no worker do controller (``prepare_wav_for_stt``), nunca na
+        # thread de captura — assim o retorno ao estado ocioso/barge-in não
+        # espera ~660 ms de import frio do noisereduce nem ~25 ms de DSP.
+        self.audio_command_captured.emit(pcm, "")
+        self._reset_capture()
+
+    def prepare_wav_for_stt(self, pcm_audio) -> bytes:
+        """Noise reduction + passa-alta + ganho + padding + WAV para o STT.
+
+        Executa fora da thread de captura (worker ``BackseatVoiceCommand``).
+        Aceita o PCM int16 bruto entregue por ``_finish_capture``.
+        """
+        pcm = np.asarray(pcm_audio, dtype=np.int16)
         audio_float = pcm.astype(np.float32) / 32768.0
         if self.config.get("enable_noise_reduction", True):
             try:
@@ -748,18 +805,7 @@ class AudioEngine(QObject):
             print(f"[Audio] Filtro passa-alta indisponível: {exc}", flush=True)
         audio_float = np.nan_to_num(audio_float, nan=0.0, posinf=0.0, neginf=0.0)
         pcm = np.clip(np.rint(audio_float * 32768.0), -32768, 32767).astype(np.int16)
-        # VAD/latência: tempo entre o início da fala e a confirmação do fim.
-        base = self._speech_started_at or self._listen_started_at
-        self._last_vad_ms = (time.monotonic() - base) * 1000.0 if base else 0.0
-        # Trim leve de silêncio nas pontas (margem de 120 ms) antes do STT.
-        pcm = self._trim_silence_edges(pcm, margin_ms=120)
         peak = int(np.max(np.abs(pcm.astype(np.int32)))) if pcm.size else 0
-        if self._started_speech and peak < self._MIN_STT_PEAK:
-            print(f"[Audio] Áudio praticamente silencioso (peak={peak}); descartando antes do STT.", flush=True)
-            self.status_message.emit("Não detectei fala. Tente novamente.")
-            self._set_state("idle")
-            self._reset_capture()
-            return
         if peak:
             gain = min((0.70 * 32767.0) / peak, 5.0)
             pcm = np.clip(np.rint(pcm.astype(np.float32) * gain), -32768, 32767).astype(np.int16)
@@ -769,14 +815,7 @@ class AudioEngine(QObject):
         wav_bytes = pcm_to_wav(pcm)
         self._last_audio_encode_ms = (time.perf_counter() - encode_start) * 1000.0
         print(f"[AudioEncode] WAV={self._last_audio_encode_ms:.1f}ms", flush=True)
-        seconds = pcm.size / SAMPLE_RATE
-        peak = int(np.max(np.abs(pcm.astype(np.int32)))) if pcm.size else 0
-        self._save_debug_capture(pcm)
-        rms = float(np.sqrt(np.mean(pcm.astype(np.float64) ** 2)) / 32768.0) if pcm.size else 0.0
-        print(f"[Audio] Capturado: {seconds:.1f}s | rate={SAMPLE_RATE} | peak_int16={peak} | rms={rms:.2f} | max_vad_prob={self._attempt_max_vad_prob:.2f}", flush=True)
-        self._set_state("processing")
-        self.audio_command_captured.emit(wav_bytes, "")
-        self._reset_capture()
+        return wav_bytes
 
     @staticmethod
     def _trim_silence_edges(pcm: np.ndarray, margin_ms: int = 120) -> np.ndarray:
@@ -799,7 +838,13 @@ class AudioEngine(QObject):
         return pcm[start:end]
 
     @staticmethod
-    def _save_debug_capture(pcm: np.ndarray) -> None:
+    def _save_debug_capture(pcm) -> None:
+        """Grava o último comando em ``debug_last_command.wav`` (best-effort).
+
+        Aceita tanto o WAV já pronto (``bytes`` devolvido por
+        ``prepare_wav_for_stt``) quanto PCM int16 bruto (compatibilidade com
+        chamadores/testes antigos). Nunca roda na thread de captura.
+        """
         # Nunca gravar dentro de _MEIPASS (temporário); usa o diretório
         # persistente de config (raiz do projeto em dev).
         try:
@@ -811,7 +856,10 @@ class AudioEngine(QObject):
         path = base_dir / "debug_last_command.wav"
         try:
             base_dir.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(pcm_to_wav(np.asarray(pcm, dtype=np.int16)))
+            if isinstance(pcm, (bytes, bytearray, memoryview)):
+                path.write_bytes(bytes(pcm))
+            else:
+                path.write_bytes(pcm_to_wav(np.asarray(pcm, dtype=np.int16)))
         except OSError as exc:
             print(f"[Audio] Não foi possível salvar {path.name}: {exc}", flush=True)
 
@@ -1130,11 +1178,21 @@ class AudioEngine(QObject):
             "Modo silencioso ativado.",
             "Modo silencioso desativado.",
             "Nenhum timer ativo.",
-            # Controle de energia (PowerController): 8 frases estáticas
-            # principais. As perguntas com duração ("... em 10 minutos?") são
-            # dinâmicas e não são aquecidas no boot (evita 12+ sínteses).
+            # Controle de energia (PowerController): 8 frases estáticas + as 10
+            # perguntas paramétricas mais comuns (durações usuais). As demais
+            # durações continuam dinâmicas (miss de cache).
             "Tem certeza de que deseja desligar o computador?",
             "Tem certeza de que deseja reiniciar o computador?",
+            "Tem certeza de que deseja desligar o computador em 1 minuto?",
+            "Tem certeza de que deseja desligar o computador em 5 minutos?",
+            "Tem certeza de que deseja desligar o computador em 10 minutos?",
+            "Tem certeza de que deseja desligar o computador em 15 minutos?",
+            "Tem certeza de que deseja desligar o computador em 30 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 1 minuto?",
+            "Tem certeza de que deseja reiniciar o computador em 5 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 10 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 15 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 30 minutos?",
             "Confirmado. Fechando aplicativos e desligando o computador.",
             "Confirmado. Fechando aplicativos e reiniciando o computador.",
             "Certo, desligamento cancelado.",
@@ -1143,19 +1201,30 @@ class AudioEngine(QObject):
             "Não entendi uma confirmação clara. Comando cancelado por segurança.",
         ]
 
-    def _warmup_tts_cache(self) -> None:
+    def _warmup_tts_cache(self, warmup_generation: int | None = None) -> None:
         """Pré-sintetiza (sem tocar) as confirmações estáticas mais usadas.
 
         Roda em thread daemon ~2s após ``start()``, cede a vez quando o TTS real
         está ocupado e respeita ``cancel_tts``/``stop`` (via ``_warmup_stop`` e a
-        checagem de geração dentro de ``_synthesize_sentence``).
+        checagem de geração dentro de ``_synthesize_sentence``). O parâmetro
+        ``warmup_generation`` (``_warmup_generation``) encerra cooperativamente
+        este warmup quando o cache é invalidado e outro é iniciado.
         """
+        # Pré-importa o DSP pesado já no boot (thread de warmup) para tirar o
+        # import frio (~660 ms do noisereduce) do caminho do 1º comando de voz.
+        for module_name in ("noisereduce", "scipy.signal"):
+            try:
+                importlib.import_module(module_name)
+            except Exception:
+                pass
         if self._warmup_stop.wait(2.0):
             return
         phrases = list(self._warmup_phrases())
         index = 0
         while index < len(phrases):
             if self._warmup_stop.is_set():
+                return
+            if warmup_generation is not None and warmup_generation != self._warmup_generation:
                 return
             if self._tts_busy.is_set():
                 # Resposta ao vivo em andamento: PAUSA sem sintetizar em
@@ -1190,13 +1259,56 @@ class AudioEngine(QObject):
             if self._warmup_stop.wait(0.25):
                 return
 
+    def invalidate_tts_cache(self, restart_warmup: bool = True) -> None:
+        """Descarta o cache de TTS em disco e (opcionalmente) reaquece.
+
+        Chamado quando ``tts_rate``/voz mudam (a chave do cache inclui voz,
+        rate e pitch, então todas as entradas antigas viram lixo). Um contador
+        de geração encerra cooperativamente qualquer warmup em andamento antes
+        de subir outro — nunca existem dois warmups concorrentes. A remoção dos
+        ``*.mp3`` é best-effort (tolera ``OSError``/lock de arquivo no Windows).
+        """
+        with self._warmup_lock:
+            self._warmup_generation += 1
+            new_generation = self._warmup_generation
+            previous_thread = self._warmup_thread
+            self._warmup_stop.set()
+        if (
+            previous_thread is not None
+            and previous_thread.is_alive()
+            and previous_thread is not threading.current_thread()
+        ):
+            previous_thread.join(timeout=5.0)
+        removed = 0
+        cache_dir = self._tts_cache_dir()
+        if cache_dir is not None:
+            for old in cache_dir.glob("*.mp3"):
+                try:
+                    old.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        print(f"[Audio] Cache de TTS invalidado ({removed} arquivo(s)).", flush=True)
+        if not restart_warmup or self._stop_event.is_set():
+            return
+        with self._warmup_lock:
+            self._warmup_stop.clear()
+            self._warmup_thread = threading.Thread(
+                target=self._warmup_tts_cache,
+                args=(new_generation,),
+                daemon=True,
+                name="BackseatTtsWarmup",
+            )
+            self._warmup_thread.start()
+
     @classmethod
     def _build_tts_communicate(cls, sentence, voice, rate, pitch, connector):
-        """Cria o ``edge_tts.Communicate`` com timeouts curtos e retry limitado.
+        """Cria o ``edge_tts.Communicate`` com timeouts curtos e retry no laço.
 
         ``connect_timeout``/``receive_timeout`` curtos falham rápido em socket
-        morto; ``max_retries=1``/``retry_delay=0.25`` limitam o backoff interno
-        do edge-tts (default 1s+2s somava ~3s por candidato). Fakes/legados de
+        morto. ``max_retries=0`` desliga o retry interno (silencioso) do
+        edge-tts: o retry de conexão fica visível em ``_render_sentence_mp3``,
+        que descarta o connector antes de repetir na mesma voz. Fakes/legados de
         teste que não aceitam os kwargs novos continuam funcionando via
         ``TypeError``.
         """
@@ -1264,12 +1376,18 @@ class AudioEngine(QObject):
 
         loop = self._ensure_tts_loop()
         last_error: Exception | None = None
+        # Telemetria por frase: nº real de tentativas e tempo gasto em falhas
+        # (inclui o reset do connector). Antes o retry interno do edge-tts era
+        # silencioso e inflava ``first_chunk`` sem deixar rastro.
+        attempts_used = 0
+        retry_ms = 0.0
         for selected_voice, selected_rate in candidates:
             if not self._is_current_tts(generation):
                 return None
             attempts = 2  # 1 tentativa + 1 reconexão limpa na MESMA voz
             for attempt in range(attempts):
                 future = None
+                attempt_started = time.perf_counter()
                 try:
                     future = asyncio.run_coroutine_threadsafe(
                         synth(selected_voice, selected_rate), loop
@@ -1281,6 +1399,7 @@ class AudioEngine(QObject):
                     if future is not None:
                         future.cancel()
                     last_error = exc
+                    attempts_used += 1
                     print(
                         f"[Audio] TTS falhou voz={selected_voice} "
                         f"rate={selected_rate} tentativa={attempt + 1}: "
@@ -1289,19 +1408,26 @@ class AudioEngine(QObject):
                     )
                     if attempt + 1 < attempts and self._is_connection_tts_error(exc):
                         self._reset_tts_connector_async()
+                        retry_ms += (time.perf_counter() - attempt_started) * 1000.0
                         continue
+                    retry_ms += (time.perf_counter() - attempt_started) * 1000.0
                     break
+                attempts_used += 1
                 if not self._is_current_tts(generation):
                     return None
                 if mp3:
                     self._last_tts_first_chunk_ms = first_chunk_ms or 0.0
                     self._last_tts_download_ms = download_ms or 0.0
+                    self._last_tts_attempts = attempts_used
+                    self._last_tts_retry_ms = retry_ms
                     return mp3
                 if first_chunk_ms is None and download_ms is None:
                     # Cancelado durante a síntese: não tenta outras vozes.
                     return None
                 last_error = RuntimeError("edge-tts retornou áudio vazio")
                 break
+        self._last_tts_attempts = attempts_used
+        self._last_tts_retry_ms = retry_ms
         if last_error is not None:
             print(f"[Audio] TTS: todas as tentativas falharam: {last_error}", flush=True)
         return None
@@ -1321,6 +1447,13 @@ class AudioEngine(QObject):
             except OSError:
                 cached = b""
             if cached:
+                # LRU real: a poda usa mtime, então o hit precisa "tocar" o
+                # arquivo (read_bytes não atualiza mtime). Best-effort: nunca
+                # derruba o cache hit (< 30 ms) por causa de um OSError.
+                try:
+                    os.utime(path, None)
+                except OSError:
+                    pass
                 return cached, True
             # Cache corrompido/vazio (0 bytes): descarta e ressintetiza.
             try:
@@ -1432,11 +1565,19 @@ class AudioEngine(QObject):
                     if self._last_tts_cache == "hit":
                         print(f"[TTS] ttfa={self._last_ttfa_ms:.1f}ms cache=hit", flush=True)
                     else:
+                        # Tentativas reais + tempo perdido em falhas: distingue
+                        # "servidor lento" de "retry silencioso".
+                        retry_part = (
+                            f" retry={self._last_tts_retry_ms:.0f}ms"
+                            if self._last_tts_retry_ms > 0
+                            else ""
+                        )
                         print(
                             f"[TTS] ttfa={self._last_ttfa_ms:.1f}ms "
                             f"first_chunk={self._last_tts_first_chunk_ms:.1f}ms "
                             f"download={self._last_tts_download_ms:.1f}ms "
-                            f"decode={self._last_tts_decode_ms:.1f}ms cache=miss",
+                            f"decode={self._last_tts_decode_ms:.1f}ms "
+                            f"attempts={self._last_tts_attempts}{retry_part} cache=miss",
                             flush=True,
                         )
                     self.first_audio_played.emit(int(self._last_ttfa_ms), self._last_tts_cache)

@@ -192,6 +192,9 @@ class BackseatController(QObject):
         # ToolsRegistry/FastCommandRouter); conecta agora.
         self.power.set_audio(self.audio)
         self.stt = STTRouter(self.config)
+        # Assinatura voz/ritmo aplicada: se mudar em Configurações, o cache de
+        # TTS (cuja chave inclui voz+rate+pitch) é invalidado e reaquecido.
+        self._applied_tts_signature = self._tts_signature()
 
         # --- UI ---
         self.sidebar = SidebarWindow(self.config, self.os)
@@ -490,11 +493,17 @@ class BackseatController(QObject):
             return
         self._process_command(text)
 
-    def _on_audio_command_captured(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+    def _on_audio_command_captured(self, wav_payload, fallback_text: str = "") -> None:
         """Inicia a transcrição no worker, sem enviar wake-word isolada ao modelo."""
-        self._process_audio_command(wav_bytes, fallback_text)
+        self._process_audio_command(wav_payload, fallback_text)
 
-    def _process_audio_command(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+    def _process_audio_command(self, wav_payload, fallback_text: str = "") -> None:
+        """Processa o comando de voz capturado.
+
+        ``wav_payload`` pode ser o PCM int16 bruto entregue por
+        ``AudioEngine._finish_capture`` (pré-processado aqui, no worker) ou um
+        WAV ``bytes`` já pronto (chamadores legados/testes) — retrocompatível.
+        """
         self._last_command_text = ""
         self._last_command_typed = False
         self.update_state.emit("processing")
@@ -503,13 +512,33 @@ class BackseatController(QObject):
             BackseatController._busy = True
             turn_id = self._turn_id
             command_start = time.perf_counter()
+            prep_ms = 0.0
             stt_ms = 0.0
             router_ms = 0.0
             llm_ms = 0.0
             tool_exec_ms = 0.0
             llm_attempts = 0
             skip_tts = False
+            wav_bytes = b""
             try:
+                if isinstance(wav_payload, (bytes, bytearray, memoryview)):
+                    wav_bytes = bytes(wav_payload)
+                else:
+                    # Noise reduction + passa-alta + ganho + padding + WAV saem
+                    # da thread de captura e passam a ser medidos aqui.
+                    prep_start = time.perf_counter()
+                    try:
+                        wav_bytes = self.audio.prepare_wav_for_stt(wav_payload) or b""
+                    except Exception as prep_exc:
+                        print(f"[Audio] Falha no pré-processamento do áudio: {prep_exc}", flush=True)
+                        wav_bytes = b""
+                    prep_ms = (time.perf_counter() - prep_start) * 1000.0
+                    if wav_bytes:
+                        # Gravação de debug em best-effort, já fora da captura.
+                        try:
+                            self.audio._save_debug_capture(wav_bytes)
+                        except Exception:
+                            pass
                 stt_start = time.perf_counter()
                 transcript = self.stt.transcribe(wav_bytes)
                 stt_ms = (time.perf_counter() - stt_start) * 1000.0
@@ -580,6 +609,7 @@ class BackseatController(QObject):
                 BackseatController._busy = False
                 self._perf_metrics = {
                     "vad_ms": float(getattr(self.audio, "_last_vad_ms", 0.0)),
+                    "prep_ms": prep_ms,
                     "encode_ms": float(getattr(self.audio, "_last_audio_encode_ms", 0.0)),
                     "stt_ms": stt_ms,
                     "route_ms": router_ms,
@@ -760,11 +790,19 @@ class BackseatController(QObject):
             return
         self._perf_metrics = {}
         total = f"{total_to_audio_ms:.0f}ms" if total_to_audio_ms is not None else "n/a"
+        audio = getattr(self, "audio", None)
+        tts_attempts = int(getattr(audio, "_last_tts_attempts", 0) or 0)
+        tts_retry_ms = float(getattr(audio, "_last_tts_retry_ms", 0.0) or 0.0)
+        tts_detail = f"tts_attempts={tts_attempts}"
+        if tts_retry_ms > 0:
+            tts_detail += f"/retry={tts_retry_ms:.0f}ms"
         print(
-            f"[Perf] vad={metrics.get('vad_ms', 0.0):.0f}ms | encode={metrics.get('encode_ms', 0.0):.0f}ms | "
+            f"[Perf] vad={metrics.get('vad_ms', 0.0):.0f}ms | prep={metrics.get('prep_ms', 0.0):.0f}ms | "
+            f"encode={metrics.get('encode_ms', 0.0):.0f}ms | "
             f"stt={metrics.get('stt_ms', 0.0):.0f}ms | route={metrics.get('route_ms', 0.0):.0f}ms | "
             f"llm={metrics.get('llm_ms', 0.0):.0f}ms | tool={metrics.get('tool_exec_ms', 0.0):.0f}ms | "
-            f"tts_ttfa={tts_ttfa_ms:.0f}ms | total_to_audio={total} | tts_cache={tts_cache}",
+            f"tts_ttfa={tts_ttfa_ms:.0f}ms | total_to_audio={total} | tts_cache={tts_cache} | "
+            f"{tts_detail}",
             flush=True,
         )
 
@@ -825,6 +863,14 @@ class BackseatController(QObject):
     # ------------------------------------------------------------------ #
     # Aplicacao de configuracoes (salvo no SettingsDialog)
     # ------------------------------------------------------------------ #
+    def _tts_signature(self) -> tuple[str, str, str]:
+        """Identidade da voz/ritmo aplicados (chave do cache de TTS)."""
+        return (
+            str(self.config.get("tts_voice", "") or ""),
+            str(self.config.get("tts_profile", "") or ""),
+            str(self.config.get("tts_rate", "") or ""),
+        )
+
     def apply_settings(self) -> None:
         name = self.config.get("assistant_name", "BackseatAI")
         self.app.setApplicationName(name)
@@ -835,6 +881,13 @@ class BackseatController(QObject):
         self.spotify.reset_client()
         self.audio.reload_engines()
         self._reload_hotkeys()
+        tts_signature = self._tts_signature()
+        if tts_signature != self._applied_tts_signature:
+            self._applied_tts_signature = tts_signature
+            try:
+                self.audio.invalidate_tts_cache(restart_warmup=True)
+            except Exception as exc:
+                print(f"[Audio] Falha ao invalidar o cache de TTS: {exc}", flush=True)
         if self.config.get("stealth_mode", False):
             self.audio.cancel_tts()
         self.sidebar.apply_settings()

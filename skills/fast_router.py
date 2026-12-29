@@ -17,7 +17,11 @@ from skills.text_normalizer import (
 
 
 _WAKE_WORDS = ("backseat", "ohana", "pensar", "jarvis", "jarves", "alexa", "hey jarvis", "ray jarvis", "hey mycroft")
-_LOCK_COMMAND_RE = re.compile(r"(?:bloquear (?:a )?tela|trava(?:r)? (?:a tela|o pc|o computador)|lock(?: screen)?)")
+_LOCK_COMMAND_RE = re.compile(
+    r"(?:bloquear|bloqueia|bloqueie|travar|trava|trave)\s+(?:a\s+|o\s+)?"
+    r"(?:tela|pc|computador|notebook|note|sistema)"
+    r"|lock(?: screen)?"
+)
 # Controle de energia (v1.4.0): só casa com o objeto de máquina/sistema. Nunca
 # capturar "desliga o monitor", "desligar o som", "desliga a música" etc.
 _POWER_SHUTDOWN_RE = re.compile(
@@ -54,10 +58,78 @@ _POWER_CANCEL_RE = re.compile(
 _POWER_TRAILING_COURTESY_RE = re.compile(
     r"(?:\s+(?:por favor|por gentileza|pra mim|para mim|ai|agora mesmo|obrigado|obrigada))+$"
 )
-_MEDIA_TOGGLE_RE = re.compile(r"(?:pausar|pausa|play|continuar|tocar|pause|resume)(?: musica| spotify)?")
-_MEDIA_NEXT_RE = re.compile(r"(?:proxima|pular|next)(?: musica| faixa)?")
-_MEDIA_PREVIOUS_RE = re.compile(r"(?:anterior|voltar musica|previous)(?: faixa)?")
+# Duração de energia sem objeto explícito ("reinicia em 10 minutos"): só é
+# aceita quando a duração vem logo após o verbo ("em"/"daqui a"/"após"/
+# "depois de"), então "reinicia o spotify"/"desliga o monitor" continuam
+# fora do roteamento local.
+_POWER_SHUTDOWN_DURATION_RE = re.compile(
+    r"(?:desliga|desligar|desligue)\s+(?:em|daqui\s+a|apos|depois\s+de)\s+(?P<duration>.+)"
+)
+_POWER_RESTART_DURATION_RE = re.compile(
+    r"(?:reinicia|reiniciar|reinicie)\s+(?:em|daqui\s+a|apos|depois\s+de)\s+(?P<duration>.+)"
+)
+_MEDIA_OBJECT = r"(?:musica|spotify|faixa|video|playlist|album)"
+_MEDIA_TOGGLE_RE = re.compile(
+    r"(?:"
+    r"(?:pausar|pausa|pause|play|continuar|continua|tocar|resume|despausar|despausa|retomar|retoma)"
+    r"(?:\s+(?:a|o|essa|esta)?\s*" + _MEDIA_OBJECT + r")?"
+    r"|para\s+(?:a|o|essa|esta)?\s*" + _MEDIA_OBJECT +
+    r")"
+)
+_MEDIA_NEXT_RE = re.compile(
+    r"(?:"
+    r"(?:proxima|next|avancar|avanca|pular|pula|pule)(?:\s+(?:a|o)?\s*" + _MEDIA_OBJECT + r")?"
+    r"|pula\s+(?:essa|esta)"
+    r"|toca\s+(?:a\s+)?proxima"
+    r")"
+)
+_MEDIA_PREVIOUS_RE = re.compile(
+    r"(?:"
+    r"(?:voltar|volta|retroceder)\s+(?:a\s+)?(?:faixa|musica)\s+anterior"
+    r"|(?:voltar|volta|retroceder)\s+(?:para\s+)?a\s+anterior"
+    r"|(?:anterior|previous)(?:\s+(?:a|o)?\s*" + _MEDIA_OBJECT + r")?"
+    r"|voltar\s+musica"
+    r")"
+)
 _SCREENSHOT_RE = re.compile(r"(?:tirar|tira|faz|fazer) (?:um )?(?:print|screenshot|captura de tela)")
+# --- Volume / áudio do sistema -------------------------------------------- #
+# Verbos de DIREÇÃO (aumenta/abaixa/sobe/desce...) só viram ``set`` com
+# preposição de destino (para/pra/pro/no). "aumenta o volume em 10" é delta
+# relativo e NUNCA pode ser interpretado como set(10).
+_VOLUME_DIRECTION_SET_RE = re.compile(
+    r"(?:aumenta|aumentar|aumente|abaixa|abaixar|abaixe|diminui|diminuir|diminua|"
+    r"baixa|baixar|baixe|sobe|subir|suba|desce|descer|desca|desça)"
+    r"\s+(?:o\s+|a\s+)?(?:volume|som)(?:\s+(?:do\s+sistema|do\s+pc|geral))?"
+    r"\s+(?:para|pra|pro|no)\s+(?P<level>\d{1,3})\s*%?"
+)
+# Verbos de DEFINIÇÃO aceitam também "em"/"no" ("deixa o volume em 50%",
+# "coloca o volume no 30").
+_VOLUME_DEFINE_SET_RE = re.compile(
+    r"(?:coloca|colocar|coloque|deixa|deixar|deixe|bota|botar|bote|define|definir|defina|"
+    r"ajusta|ajustar|ajuste|poe|por|ponha|muda|mudar|mude|configura|configurar|configure)"
+    r"\s+(?:o\s+|a\s+)?(?:volume|som)(?:\s+(?:do\s+sistema|do\s+pc|geral))?"
+    r"\s+(?:para|pra|pro|no|na|em)\s+(?P<level>\d{1,3})\s*%?"
+)
+# Forma curta: "volume 50" / "volume 50%".
+_VOLUME_SHORT_SET_RE = re.compile(
+    r"(?:volume|som)(?:\s+(?:do\s+sistema|do\s+pc|geral))?"
+    r"\s+(?:para|pra|pro|no|em)?\s*(?P<level>\d{1,3})\s*%?"
+)
+_VOLUME_UP_RE = re.compile(
+    r"(?:aumenta|aumentar|aumente|sobe|subir|suba)\s+(?:o\s+|a\s+)?(?:volume|som)"
+)
+_VOLUME_DOWN_RE = re.compile(
+    r"(?:diminui|diminuir|diminua|abaixa|abaixar|abaixe|baixa|baixar|baixe|desce|descer|desca|desça)"
+    r"\s+(?:o\s+|a\s+)?(?:volume|som)"
+)
+_AUDIO_MUTE_RE = re.compile(
+    r"(?:muta|mutar|mute|silencia|silenciar|silencie|tira|tirar|tire)"
+    r"\s+(?:o\s+|a\s+)?(?:audio|som|volume)"
+)
+_AUDIO_UNMUTE_RE = re.compile(
+    r"(?:desmuta|desmutar|desmute|liga|ligar|ligue|reativa|reativar|reative)"
+    r"\s+(?:o\s+|a\s+)?(?:audio|som|volume)"
+)
 _DATE_TIME_RE = re.compile(
     r"(?:que horas sao(?: agora)?|qual a hora(?: atual)?|qual o horario atual|"
     r"que dia e hoje|qual a data de hoje)"
@@ -400,10 +472,23 @@ class FastCommandRouter:
         if _MEDIA_PREVIOUS_RE.fullmatch(command):
             return True, self.tools.execute("control_media", action="previous"), True
 
-        if re.fullmatch(r"(?:aumentar|subir) (?:o )?volume", command):
+        for volume_pattern in (
+            _VOLUME_DIRECTION_SET_RE,
+            _VOLUME_DEFINE_SET_RE,
+            _VOLUME_SHORT_SET_RE,
+        ):
+            volume_match = volume_pattern.fullmatch(command)
+            if volume_match:
+                level = max(0, min(100, int(volume_match.group("level"))))
+                return True, self.tools.execute("control_system_audio", action="set", level=level), True
+        if _VOLUME_UP_RE.fullmatch(command):
             return True, self.tools.execute("control_system_audio", action="up"), True
-        if re.fullmatch(r"(?:diminuir|abaixar|baixar) (?:o )?volume", command):
+        if _VOLUME_DOWN_RE.fullmatch(command):
             return True, self.tools.execute("control_system_audio", action="down"), True
+        if _AUDIO_MUTE_RE.fullmatch(command):
+            return True, self.tools.execute("control_system_audio", action="mute"), True
+        if _AUDIO_UNMUTE_RE.fullmatch(command):
+            return True, self.tools.execute("control_system_audio", action="unmute"), True
         match = re.fullmatch(r"(?:mutar|silenciar|desmutar) (?:o )?(?:audio|som|volume)", command)
         if match:
             action = "unmute" if command.startswith("desmutar") else "mute"
@@ -603,6 +688,8 @@ class FastCommandRouter:
             for regex, candidate_action, candidate_immediate in (
                 (_POWER_SHUTDOWN_RE, "shutdown", False),
                 (_POWER_RESTART_RE, "restart", False),
+                (_POWER_SHUTDOWN_DURATION_RE, "shutdown", False),
+                (_POWER_RESTART_DURATION_RE, "restart", False),
                 (_POWER_SHUTDOWN_IMMEDIATE_RE, "shutdown", True),
                 (_POWER_RESTART_IMMEDIATE_RE, "restart", True),
             ):
