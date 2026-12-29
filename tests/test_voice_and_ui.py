@@ -1927,6 +1927,124 @@ class TtsAccelerationTests(unittest.TestCase):
             engine._shutdown_tts_loop()
             engine._wake.close()
 
+    def test_tts_connector_uses_force_close(self):
+        import asyncio
+
+        engine = AudioEngine(FakeConfig())
+        try:
+            loop = engine._ensure_tts_loop()
+
+            async def _get():
+                return engine._get_tts_connector()
+
+            connector = asyncio.run_coroutine_threadsafe(_get(), loop).result(timeout=5.0)
+            # force_close elimina o socket ocioso que somava 4-6s no first_chunk.
+            self.assertTrue(connector.force_close)
+            self.assertEqual(connector._family, socket.AF_INET)
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+    def test_build_tts_communicate_passes_short_timeouts(self):
+        captured = {}
+
+        class _FakeCommunicate:
+            def __init__(self, text, **kwargs):
+                captured["text"] = text
+                captured.update(kwargs)
+
+        with patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate):
+            AudioEngine._build_tts_communicate(
+                "Frase.", "pt-BR-AntonioNeural", "+10%", "+0Hz", None
+            )
+        self.assertEqual(captured["connect_timeout"], 4)
+        self.assertEqual(captured["receive_timeout"], 10)
+        self.assertEqual(captured["max_retries"], 1)
+        self.assertEqual(captured["retry_delay"], 0.25)
+
+    def test_build_tts_communicate_falls_back_for_legacy_fake(self):
+        class _LegacyCommunicate:
+            def __init__(self, text, voice=None, rate=None, pitch=None, connector=None):
+                self.text = text
+
+        with patch("audio.audio_engine.edge_tts.Communicate", _LegacyCommunicate):
+            obj = AudioEngine._build_tts_communicate("Frase.", "v", "+0%", "+0Hz", None)
+        self.assertIsInstance(obj, _LegacyCommunicate)
+
+    def test_render_sentence_mp3_resets_connector_and_retries_same_voice(self):
+        engine = AudioEngine(FakeConfig())
+        calls: list = []
+        resets: list = []
+
+        class ConnectionClosedBeforeAudio(Exception):
+            pass
+
+        class _FakeCommunicate:
+            def __init__(self, text, voice=None, rate=None, pitch=None, connector=None, **_kw):
+                self.voice = voice
+                calls.append(voice)
+
+            async def stream(self):
+                if len(calls) == 1:
+                    raise ConnectionClosedBeforeAudio("The service closed the connection")
+                yield {"type": "audio", "data": b"mp3-bytes"}
+
+        try:
+            with patch.object(
+                engine, "_reset_tts_connector_async", lambda: resets.append(1)
+            ), patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate):
+                result = engine._render_sentence_mp3(
+                    "Frase.",
+                    [("pt-BR-AntonioNeural", "+10%"), ("pt-BR-FallbackNeural", "+10%")],
+                    "+0Hz",
+                    engine._tts_generation,
+                )
+            self.assertEqual(result, b"mp3-bytes")
+            # 1 retry na MESMA voz (não cai para o fallback) + reset do connector.
+            self.assertEqual(calls, ["pt-BR-AntonioNeural", "pt-BR-AntonioNeural"])
+            self.assertEqual(resets, [1])
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+    def test_warmup_phrases_include_power_controller_static_responses(self):
+        phrases = AudioEngine._warmup_phrases()
+        for expected in (
+            "Tem certeza de que deseja desligar o computador?",
+            "Tem certeza de que deseja reiniciar o computador?",
+            "Confirmado. Fechando aplicativos e desligando o computador.",
+            "Confirmado. Fechando aplicativos e reiniciando o computador.",
+            "Certo, desligamento cancelado.",
+            "Certo, reinício cancelado.",
+            "Não recebi uma resposta a tempo. Comando cancelado por segurança.",
+            "Não entendi uma confirmação clara. Comando cancelado por segurança.",
+        ):
+            self.assertIn(expected, phrases)
+        # Perguntas com duração são dinâmicas: NÃO inflam o warmup do boot.
+        self.assertFalse(any("em 10 minutos" in phrase for phrase in phrases))
+
+    def test_warmup_pauses_while_tts_busy_and_never_synthesizes_in_parallel(self):
+        engine = AudioEngine(FakeConfig())
+        calls: list = []
+        fake_stop = MagicMock()
+        # wait(): 2x False (busy) e depois True (para o warmup).
+        fake_stop.wait.side_effect = [False, False, True]
+        fake_stop.is_set.return_value = False
+        try:
+            engine._tts_busy.set()
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch.object(
+                        engine,
+                        "_synthesize_sentence",
+                        lambda *a, **k: calls.append(a) or (b"x", False),
+                    ):
+                engine._warmup_tts_cache()
+        finally:
+            engine._tts_busy.clear()
+            engine._wake.close()
+        self.assertEqual(calls, [])
+
     def test_tts_loop_shutdown_is_clean(self):
         engine = AudioEngine(FakeConfig())
         try:

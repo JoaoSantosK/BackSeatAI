@@ -13,12 +13,16 @@ from skills.text_normalizer import canonicalize_app_name
 class ToolsRegistry:
     """Registro de todas as funções executáveis pelo Gemini via Function Calling."""
 
-    def __init__(self, config_manager, os_adapter, timer_manager, spotify_skill, brain=None):
+    def __init__(self, config_manager, os_adapter, timer_manager, spotify_skill, brain=None, power_controller=None):
         self.config = config_manager
         self.os = os_adapter
         self.timers = timer_manager
         self.spotify = spotify_skill
         self.brain = brain
+        # Controlador de energia (confirmação obrigatória por voz + timer
+        # interno). Opcional para retrocompatibilidade de testes/fakes: quando
+        # ausente, vale o caminho legado via ``os.power_action``.
+        self.power = power_controller
         self._stealth_callback: Optional[Callable[[bool], None]] = None
         self._functions: Dict[str, Callable[..., str]] = {}
         self._register_functions()
@@ -237,20 +241,82 @@ class ToolsRegistry:
     # ------------------------------------------------------------------ #
     # 13. Ação de energia/sistema
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _os_power_action_result(os_adapter, action: str, delay_minutes: int = 0) -> tuple[bool, str]:
+        """Normaliza o retorno de ``os.power_action`` (``(ok, msg)`` ou legado None)."""
+        try:
+            result = os_adapter.power_action(action, delay_minutes)
+        except Exception as exc:
+            return False, str(exc)
+        if isinstance(result, tuple) and len(result) == 2:
+            return bool(result[0]), str(result[1] or "")
+        return True, ""
+
+    def request_power_action(self, action: str, delay_seconds: int = 0) -> str:
+        """Pede desligar/reiniciar; devolve a pergunta de confirmação por voz.
+
+        Usado pelas rotas rápidas do ``FastCommandRouter``. Quando não há
+        ``PowerController`` (fakes/legado), nunca executa energia direto: pede
+        confirmação explícita pelo fluxo antigo apenas para lock/suspend.
+        """
+        act = str(action or "").strip().lower()
+        if act not in ("shutdown", "restart"):
+            return "Ação de energia não suportada."
+        try:
+            delay = max(0, min(86400, int(delay_seconds or 0)))
+        except (TypeError, ValueError):
+            delay = 0
+        if self.power is not None:
+            return str(self.power.request(act, delay))
+        return "Não consigo confirmar uma ação de energia por voz agora. Comando não executado."
+
+    def cancel_scheduled_power(self) -> str:
+        """Cancela desligamento/reinício agendado (timer interno + legado do SO)."""
+        if self.power is not None:
+            return str(self.power.cancel_scheduled())
+        ok, _msg = self._os_power_action_result(self.os, "cancel_shutdown", 0)
+        if not ok:
+            return "Não há nenhum desligamento ou reinício agendado."
+        return "Cancelando desligamento/reinício agendado."
+
     def system_power_action(self, action: str, delay_minutes: int = 0) -> str:
-        """Executa ação de energia: lock, suspend, shutdown, restart, cancel_shutdown."""
-        self.os.power_action(action, delay_minutes)
-        if action == "lock":
+        """Executa ação de energia: lock, suspend, shutdown, restart, cancel_shutdown.
+
+        ``shutdown``/``restart`` passam OBRIGATORIAMENTE pelo ``PowerController``
+        (confirmação por voz + timer interno) quando ele existe — inclusive
+        quando o pedido chega via Function Calling do Gemini.
+        """
+        act = str(action or "").strip().lower()
+        try:
+            delay_min = max(0, int(float(delay_minutes or 0)))
+        except (TypeError, ValueError):
+            delay_min = 0
+        if act in ("shutdown", "restart") and self.power is not None:
+            return str(self.power.request(act, delay_min * 60))
+        if act == "cancel_shutdown" and self.power is not None:
+            return str(self.power.cancel_scheduled())
+        if act in ("shutdown", "restart", "cancel_shutdown"):
+            ok, msg = self._os_power_action_result(self.os, act, delay_min)
+            if not ok:
+                if act == "cancel_shutdown":
+                    return f"Não foi possível cancelar o agendamento: {msg}"
+                verbo = "desligar" if act == "shutdown" else "reiniciar"
+                return f"Não consegui {verbo} o computador: {msg}"
+            if act == "cancel_shutdown":
+                return "Cancelando desligamento/reinício agendado."
+            rotulo = "Desligando" if act == "shutdown" else "Reiniciando"
+            if delay_min > 0:
+                return f"{rotulo} em {delay_min} minuto(s)."
+            return f"{rotulo} o computador agora."
+        # lock / suspend: ação direta (não encerra o SO; mantém comportamento).
+        ok, msg = self._os_power_action_result(self.os, act, delay_min)
+        if not ok and act in ("lock", "suspend"):
+            return f"Não foi possível executar '{act}': {msg}"
+        if act == "lock":
             return "Travando a sessão."
-        if action == "suspend":
+        if act == "suspend":
             return "Suspendendo o sistema."
-        if action == "shutdown":
-            return f"Desligando em {delay_minutes} minuto(s)."
-        if action == "restart":
-            return f"Reiniciando em {delay_minutes} minuto(s)."
-        if action == "cancel_shutdown":
-            return "Cancelando desligamento/reinício agendado."
-        return f"Ação de energia executada: {action}."
+        return f"Ação de energia executada: {act}."
 
     # ------------------------------------------------------------------ #
     # 14. Controle de áudio do sistema

@@ -522,42 +522,81 @@ class OSAdapter:
     # ------------------------------------------------------------------ #
     # Energia / sistema
     # ------------------------------------------------------------------ #
-    def power_action(self, action: str, delay_minutes: int = 0) -> None:
-        if sys.platform.startswith("linux"):
-            self._power_linux(action, delay_minutes)
-        elif sys.platform == "win32":
-            self._power_windows(action, delay_minutes)
+    def _power_service(self):
+        """``PowerService`` injetável (criado sob demanda e memoizado)."""
+        service = getattr(self, "_power_service_instance", None)
+        if service is None:
+            from core.power_service import PowerService  # noqa: PLC0415
 
-    def _power_linux(self, action: str, delay: int) -> None:
+            service = PowerService(config_manager=getattr(self, "config", None))
+            self._power_service_instance = service
+        return service
+
+    def power_action(self, action: str, delay_minutes: int = 0) -> tuple[bool, str]:
+        """Executa ação de energia e devolve ``(ok, detalhe)``.
+
+        ``delay_minutes`` é mantido por compatibilidade de assinatura; o
+        agendamento com cancelamento por voz é responsabilidade do
+        ``PowerController`` (timer interno), não do SO.
+        """
+        act = str(action or "").strip().lower()
+        if sys.platform.startswith("linux"):
+            return self._power_linux(act, delay_minutes)
+        if sys.platform == "win32":
+            return self._power_windows(act, delay_minutes)
+        return False, f"Plataforma não suportada para energia: {sys.platform}"
+
+    def _power_linux(self, action: str, delay: int) -> tuple[bool, str]:
         if action == "lock":
             for command in (["cinnamon-screensaver-command", "-l"], ["loginctl", "lock-session"]):
                 try:
                     subprocess.Popen(command, close_fds=True, start_new_session=True)
+                    return True, "Travando a sessão."
                 except Exception:
                     continue
-        elif action == "suspend":
-            subprocess.Popen(["systemctl", "suspend"], close_fds=True, start_new_session=True)
-        elif action in ("shutdown", "restart", "cancel_shutdown"):
-            if action == "cancel_shutdown":
-                subprocess.run(["shutdown", "-c"], check=False)
-            else:
-                flag = "-h" if action == "shutdown" else "-r"
-                subprocess.run(["shutdown", flag, f"+{delay}"], check=False)
+            return False, "Não foi possível bloquear a sessão."
+        if action == "suspend":
+            try:
+                subprocess.Popen(
+                    ["systemctl", "suspend"], close_fds=True, start_new_session=True
+                )
+                return True, "Suspendendo o sistema."
+            except Exception as exc:
+                return False, str(exc)
+        service = self._power_service()
+        if action in ("shutdown", "restart"):
+            return service.execute(action)
+        if action == "cancel_shutdown":
+            return service.cancel_os_schedule()
+        return False, f"Ação de energia não suportada: {action or 'vazia'}"
 
-    def _power_windows(self, action: str, delay: int) -> None:
+    def _power_windows(self, action: str, delay: int) -> tuple[bool, str]:
         # ``rundll32.exe`` é subsistema GUI (não abre console), então não precisa
-        # de CREATE_NO_WINDOW. Já ``shutdown.exe`` é console e piscaria a janela.
+        # de CREATE_NO_WINDOW. ``shutdown.exe`` fica no PowerService, com tokens
+        # separados ("/t", "0"), sem "/f" e com captura de erro/returncode.
         if action == "lock":
-            subprocess.Popen(["rundll32.exe", "user32.dll,LockWorkStation"], close_fds=True)
-        elif action == "suspend":
-            subprocess.Popen(
-                ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
-                close_fds=True,
-            )
-        elif action in ("shutdown", "restart", "cancel_shutdown"):
-            flag = "/s" if action == "shutdown" else "/r" if action == "restart" else "/a"
-            t = f"/t {delay * 60}" if action != "cancel_shutdown" else ""
-            subprocess.run(["shutdown", flag, t], check=False, creationflags=CREATE_NO_WINDOW)
+            try:
+                subprocess.Popen(
+                    ["rundll32.exe", "user32.dll,LockWorkStation"], close_fds=True
+                )
+                return True, "Travando a sessão."
+            except Exception as exc:
+                return False, str(exc)
+        if action == "suspend":
+            try:
+                subprocess.Popen(
+                    ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                    close_fds=True,
+                )
+                return True, "Suspendendo o sistema."
+            except Exception as exc:
+                return False, str(exc)
+        service = self._power_service()
+        if action in ("shutdown", "restart"):
+            return service.execute(action)
+        if action == "cancel_shutdown":
+            return service.cancel_os_schedule()
+        return False, f"Ação de energia não suportada: {action or 'vazia'}"
 
     # ------------------------------------------------------------------ #
     # Captura de tela e area de transferencia

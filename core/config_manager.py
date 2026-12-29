@@ -124,6 +124,14 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "manual_listen_hotkey": "<ctrl>+<space>",
     "follow_up_enabled": False,
     "follow_up_seconds": 6,
+    # Controle de energia (v1.4.0): confirmação por voz obrigatória, janela de
+    # resposta e período de graça para fechar apps do usuário antes do SO.
+    "power_confirm_timeout_seconds": 10,
+    "power_app_grace_seconds": 4,
+    "power_close_terminal_apps": False,
+    # Fecha também apps de bandeja (sem janela mapeada) por allowlist estrita,
+    # sempre com SIGTERM (Linux) / WM_CLOSE nas janelas do PID (Windows).
+    "power_close_tray_apps": True,
     "tts_profile": "male_natural",
     "tts_voice": "pt-BR-AntonioNeural",
     "tts_voice_en": "en-US-AndrewNeural",
