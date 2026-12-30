@@ -448,15 +448,21 @@ class OSAdapter:
         self._app_path_cache[cache_key] = ([], "")
         return None, None
 
+    #: Executáveis ``.exe`` por chave canônica no Windows (usados tanto na
+    #: descoberta por instalação quanto no fallback de PATH do ramo ``win32``).
+    _WINDOWS_APP_FILENAMES: dict[str, set[str]] = {
+        "vscode": {"code.exe"}, "intellij": {"idea64.exe"}, "pycharm": {"pycharm64.exe"},
+        "dbeaver": {"dbeaver.exe"}, "pgadmin": {"pgadmin4.exe"}, "firefox": {"firefox.exe"},
+        "chrome": {"chrome.exe"}, "edge": {"msedge.exe"}, "brave": {"brave.exe"},
+        "opera": {"opera.exe"}, "vivaldi": {"vivaldi.exe"},
+        "spotify": {"spotify.exe"}, "discord": {"discord.exe"},
+    }
+
     def _windows_app_paths(self, key: str) -> list[str]:
         roots = [Path(os.environ.get("ProgramFiles", "C:/Program Files")),
                  Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")),
                  Path(os.environ.get("LOCALAPPDATA", ""))]
-        filenames = {"vscode": {"code.exe"}, "intellij": {"idea64.exe"}, "pycharm": {"pycharm64.exe"},
-                     "dbeaver": {"dbeaver.exe"}, "pgadmin": {"pgadmin4.exe"}, "firefox": {"firefox.exe"},
-                     "chrome": {"chrome.exe"}, "edge": {"msedge.exe"}, "brave": {"brave.exe"},
-                     "opera": {"opera.exe"}, "vivaldi": {"vivaldi.exe"},
-                     "spotify": {"spotify.exe"}, "discord": {"discord.exe"}}
+        filenames = self._WINDOWS_APP_FILENAMES
         found: list[str] = []
         for root in roots:
             if not root.is_dir():
@@ -776,6 +782,12 @@ class OSAdapter:
             for binary in self._windows_app_paths(key):
                 if Path(binary).is_file():
                     return [str(binary)], "installation"
+            # Shims/instalações fora de Program Files (scoop/winget/portátil):
+            # procura o executável Windows real (msedge.exe/brave.exe/...) no PATH.
+            for name in sorted(self._WINDOWS_APP_FILENAMES.get(key, set())):
+                found = shutil.which(name)
+                if found:
+                    return [str(found)], "PATH"
         for executable in self._app_candidates(key)[0]:
             found = executable if Path(executable).is_file() else shutil.which(executable)
             if found:

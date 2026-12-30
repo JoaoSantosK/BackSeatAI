@@ -11,12 +11,16 @@ necessário).
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import core.os_adapter as os_adapter_module
 from core.config_manager import DEFAULT_CONFIG, ConfigManager
 from core.os_adapter import OSAdapter
 from skills.fast_router import FastCommandRouter
@@ -489,14 +493,58 @@ class RoutineRunnerTests(unittest.TestCase):
 # ---------------------------------------------------------------------------- #
 # 5. OSAdapter: navegadores extras + open_urls em lote (sem .lnk/cmd)
 # ---------------------------------------------------------------------------- #
-from unittest.mock import MagicMock  # noqa: E402  (agrupado com os testes de OS)
+@contextlib.contextmanager
+def _fake_platform(name: str):
+    """Fixa ``sys.platform`` apenas durante o bloco (restaura no fim).
+
+    Os testes de ``OSAdapter`` precisam rodar os DOIS ramos (Linux e Windows)
+    de forma determinística, independentemente do runner de CI. Em ``win32``
+    também cria ``subprocess.DETACHED_PROCESS``/``CREATE_NEW_PROCESS_GROUP``
+    (constantes que não existem no Linux) para ``_detached_kwargs`` funcionar —
+    ``subprocess.Popen`` é sempre mockado nesses blocos.
+    """
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(os_adapter_module.sys, "platform", name))
+        if name == "win32":
+            stack.enter_context(
+                patch.object(subprocess, "DETACHED_PROCESS", 0x00000008, create=True)
+            )
+            stack.enter_context(
+                patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200, create=True)
+            )
+        yield
+
+
+@contextlib.contextmanager
+def _isolated_windows_env(tmp_dir: str, which=None):
+    """Ambiente Windows isolado: sem atalhos/instalações reais do runner.
+
+    Aponta ``APPDATA``/``ProgramData``/``LOCALAPPDATA``/``ProgramFiles`` para um
+    diretório temporário vazio (o ramo ``win32`` de ``resolve_app_command``
+    varre o Start Menu e ``_windows_app_paths``) e substitui ``shutil.which``.
+    """
+    env = {
+        "APPDATA": tmp_dir,
+        "ProgramData": tmp_dir,
+        "LOCALAPPDATA": tmp_dir,
+        "ProgramFiles": tmp_dir,
+        "ProgramFiles(x86)": tmp_dir,
+    }
+    with _fake_platform("win32"), patch.dict(os.environ, env):
+        with patch("core.os_adapter.shutil.which", side_effect=which or (lambda _name: None)):
+            yield
+
+
+def _which_absolute_only(name):
+    """``shutil.which`` falso: aceita apenas caminhos POSIX absolutos."""
+    return name if str(name).startswith("/") else None
 
 
 class OSAdapterBrowserTests(unittest.TestCase):
     @staticmethod
-    def _adapter(**extra):
+    def _adapter():
         with patch("core.os_adapter.Controller", MagicMock()):
-            return OSAdapter(_FakeConfig({}, apps={}, **extra))
+            return OSAdapter(_FakeConfig({}, apps={}))
 
     def test_linux_candidates_cover_edge_brave_opera_vivaldi(self):
         executables, flatpaks = OSAdapter._app_candidates("brave")
@@ -508,21 +556,33 @@ class OSAdapterBrowserTests(unittest.TestCase):
         self.assertIn("opera", OSAdapter._app_candidates("opera")[0])
         self.assertIn("vivaldi", OSAdapter._app_candidates("vivaldi")[0])
 
-    def test_windows_filenames_cover_new_browsers(self):
-        with patch.object(OSAdapter, "_windows_app_paths", autospec=True) as mocked:
-            mocked.return_value = []
-            adapter = self._adapter()
-            adapter._windows_app_paths("edge")
-        # Só valida que o método existe; a tabela é checada pela fonte abaixo.
-        self.assertTrue(callable(adapter._windows_app_paths))
-        source = (Path(__file__).resolve().parent.parent / "core" / "os_adapter.py").read_text(
-            encoding="utf-8"
-        )
-        for filename in ("msedge.exe", "brave.exe", "opera.exe", "vivaldi.exe"):
-            with self.subTest(filename=filename):
-                self.assertIn(filename, source)
+    def test_windows_app_paths_table_finds_new_browsers(self):
+        """Tabela de ``.exe`` do Windows validada em árvore temporária (sem FS real)."""
+        adapter = self._adapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            expected = {
+                "chrome": Path("Google/Chrome/Application/chrome.exe"),
+                "edge": Path("Microsoft/Edge/Application/msedge.exe"),
+                "brave": Path("BraveSoftware/Brave-Browser/Application/brave.exe"),
+                "opera": Path("Opera/opera.exe"),
+                "vivaldi": Path("Vivaldi/Application/vivaldi.exe"),
+            }
+            for relative in expected.values():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("", encoding="utf-8")
+            env = {"ProgramFiles": tmp, "ProgramFiles(x86)": tmp, "LOCALAPPDATA": tmp}
+            with patch.dict(os.environ, env):
+                for key, relative in expected.items():
+                    with self.subTest(key=key):
+                        found = [Path(item).name.casefold() for item in adapter._windows_app_paths(key)]
+                        self.assertIn(relative.name.casefold(), found)
+                # Chave sem executável no diretório continua vazia (sem vazamento).
+                self.assertEqual(adapter._windows_app_paths("firefox"), [])
 
-    def test_resolve_app_command_uses_candidate_binary(self):
+    def test_linux_resolve_app_command_uses_candidate_binary(self):
+        """Ramo Linux: ``brave`` resolve pelo binário real do ``PATH``."""
         adapter = self._adapter()
 
         def fake_which(name):
@@ -530,16 +590,19 @@ class OSAdapterBrowserTests(unittest.TestCase):
                 return "/usr/bin/brave-browser"
             return None
 
-        with patch("core.os_adapter.shutil.which", side_effect=fake_which), \
+        with _fake_platform("linux"), \
+                patch("core.os_adapter.shutil.which", side_effect=fake_which), \
                 patch.object(OSAdapter, "_desktop_entries", staticmethod(lambda: [])):
             argv, method = adapter.resolve_app_command("brave")
         self.assertEqual(argv, ["/usr/bin/brave-browser"])
         self.assertEqual(method, "PATH")
 
-    def test_open_urls_batches_all_urls_in_one_process(self):
+    def test_linux_open_urls_batches_all_urls_in_one_process(self):
+        """Ramo Linux: 1 ``Popen`` com todas as URLs + ``start_new_session``."""
         adapter = self._adapter()
         urls = ["https://www.netflix.com", "https://github.com/a/b"]
-        with patch.object(
+        with _fake_platform("linux"), patch("core.os_adapter.shutil.which",
+                                            side_effect=_which_absolute_only), patch.object(
             OSAdapter,
             "resolve_app_command",
             return_value=(["/usr/bin/firefox"], "PATH"),
@@ -553,39 +616,83 @@ class OSAdapterBrowserTests(unittest.TestCase):
         self.assertEqual(argv, ["/usr/bin/firefox", *urls])
         kwargs = popen.call_args.kwargs
         self.assertTrue(kwargs["close_fds"])
-        self.assertTrue(kwargs["start_new_session"] or "creationflags" in kwargs)
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertNotIn("creationflags", kwargs)
 
-    def test_open_urls_accepts_flatpak_run(self):
+    def test_linux_open_urls_accepts_flatpak_run(self):
         adapter = self._adapter()
-        with patch.object(
+        with _fake_platform("linux"), patch.object(
             OSAdapter,
             "resolve_app_command",
             return_value=(["flatpak", "run", "com.google.Chrome"], "Flatpak"),
         ), patch("core.os_adapter.subprocess.Popen") as popen:
-            ok, _detail = adapter.open_urls(["https://a.com"], browser="chrome")
+            ok, detail = adapter.open_urls(["https://a.com"], browser="chrome")
         self.assertTrue(ok)
+        self.assertEqual(detail, "Flatpak")
         self.assertEqual(
             popen.call_args.args[0],
             ["flatpak", "run", "com.google.Chrome", "https://a.com"],
         )
 
-    def test_open_urls_refuses_windows_shortcut_lnk(self):
+    def test_windows_open_urls_uses_installed_exe(self):
+        """Ramo Windows: ``_windows_app_paths`` -> ``detail == "installation"``."""
         adapter = self._adapter()
-        with patch.object(
-            OSAdapter,
-            "resolve_app_command",
-            return_value=([r"C:\Users\me\Start Menu\Chrome.lnk"], "start-menu"),
-        ), patch.object(OSAdapter, "_windows_app_paths", return_value=[]), \
-                patch("core.os_adapter.shutil.which", return_value=None), \
-                patch("core.os_adapter.subprocess.Popen") as popen:
-            ok, detail = adapter.open_urls(["https://a.com"], browser="chrome")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "Chrome" / "Application" / "chrome.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("", encoding="utf-8")
+            with _isolated_windows_env(tmp), \
+                    patch.object(OSAdapter, "_windows_app_paths", return_value=[str(exe)]), \
+                    patch("core.os_adapter.subprocess.Popen") as popen:
+                ok, detail = adapter.open_urls(["https://a.com"], browser="chrome")
+        self.assertTrue(ok)
+        self.assertEqual(detail, "installation")
+        self.assertEqual(popen.call_args.args[0], [str(exe), "https://a.com"])
+        kwargs = popen.call_args.kwargs
+        self.assertIn("creationflags", kwargs)
+        self.assertTrue(kwargs["close_fds"])
+        self.assertNotIn("start_new_session", kwargs)
+
+    def test_windows_edge_and_brave_resolve_via_path_when_not_installed(self):
+        """Ramo Windows: sem instalação, resolve ``msedge.exe``/``brave.exe`` no PATH."""
+        expected = {"edge": r"C:\Tools\msedge.exe", "brave": r"C:\Tools\brave.exe"}
+        which_map = {"msedge.exe": expected["edge"], "brave.exe": expected["brave"]}
+
+        def fake_which(name):
+            return which_map.get(name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for browser, executable in expected.items():
+                with self.subTest(browser=browser):
+                    adapter = self._adapter()
+                    with _isolated_windows_env(tmp, which=fake_which), \
+                            patch.object(OSAdapter, "_windows_app_paths", return_value=[]), \
+                            patch("core.os_adapter.subprocess.Popen") as popen:
+                        ok, detail = adapter.open_urls(["https://a.com"], browser=browser)
+                    self.assertTrue(ok)
+                    self.assertEqual(detail, "PATH")
+                    self.assertEqual(popen.call_args.args[0], [executable, "https://a.com"])
+
+    def test_windows_open_urls_refuses_shortcut_lnk(self):
+        """Ramo Windows: atalho ``.lnk`` é rejeitado (nunca recebe URLs)."""
+        adapter = self._adapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            with _isolated_windows_env(tmp), patch.object(
+                OSAdapter,
+                "resolve_app_command",
+                return_value=([r"C:\Users\me\Start Menu\Chrome.lnk"], "start-menu"),
+            ), patch.object(OSAdapter, "_windows_app_paths", return_value=[]), \
+                    patch("core.os_adapter.subprocess.Popen") as popen:
+                ok, detail = adapter.open_urls(["https://a.com"], browser="chrome")
         self.assertFalse(ok)
         self.assertIn("navegador", detail)
+        self.assertNotIn("https://a.com", detail)
         popen.assert_not_called()
 
-    def test_open_urls_returns_false_on_popen_error(self):
+    def test_linux_open_urls_returns_false_on_popen_error(self):
         adapter = self._adapter()
-        with patch.object(
+        with _fake_platform("linux"), patch("core.os_adapter.shutil.which",
+                                            side_effect=_which_absolute_only), patch.object(
             OSAdapter,
             "resolve_app_command",
             return_value=(["/usr/bin/firefox"], "PATH"),
@@ -600,12 +707,14 @@ class OSAdapterBrowserTests(unittest.TestCase):
             self.assertEqual(adapter.open_urls([], browser="firefox"), (True, ""))
         popen.assert_not_called()
 
-    def test_open_url_stays_untouched(self):
+    def test_linux_open_url_keeps_xdg_open(self):
+        """``open_url`` segue intacto: ``xdg-open`` + ``start_new_session``."""
         adapter = self._adapter()
-        with patch("core.os_adapter.subprocess.Popen") as popen:
+        with _fake_platform("linux"), patch("core.os_adapter.subprocess.Popen") as popen:
             adapter.open_url("https://example.com")
-        if popen.called:
-            self.assertEqual(popen.call_args.args[0][-1], "https://example.com")
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args[0], ["xdg-open", "https://example.com"])
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
 
 
 
