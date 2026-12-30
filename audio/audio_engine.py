@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import concurrent.futures
+import contextlib
 import math
 import importlib
 import io
@@ -117,6 +119,24 @@ class AudioEngine(QObject):
     _TTS_RECEIVE_TIMEOUT_SECONDS = 10
     _TTS_MAX_RETRIES = 0
     _TTS_RETRY_DELAY_SECONDS = 0.25
+    # Timeouts curtos do warmup (background): limitam o tempo que o warmup
+    # consegue segurar ``_tts_synth_lock`` se o servidor ficar mudo.
+    _TTS_WARMUP_CONNECT_TIMEOUT_SECONDS = 2
+    _TTS_WARMUP_RECEIVE_TIMEOUT_SECONDS = 4
+    # Circuit breaker por (voz, rate): após N falhas seguidas de
+    # ``ConnectionClosedBeforeAudio`` o par entra em cooldown e é PULADO nas
+    # próximas falas (evita queimar 4-6,5s de retry em toda frase).
+    _TTS_BREAKER_FAILURES = 2
+    _TTS_BREAKER_COOLDOWN_SECONDS = 180.0
+    # Cadência segura do warmup: evita rajada de ~4 req/s na Microsoft logo
+    # após ``invalidate_tts_cache()`` (rate-limit -> close code 1006).
+    _TTS_WARMUP_RESTART_DELAY_SECONDS = 5.0
+    _TTS_WARMUP_HOT_GAP_SECONDS = 0.40
+    _TTS_WARMUP_HOT_PHRASES = 12
+    _TTS_WARMUP_GAP_SECONDS = 0.75
+    _TTS_WARMUP_BATCH = 6
+    _TTS_WARMUP_BATCH_PAUSE_SECONDS = 2.0
+    _TTS_WARMUP_MAX_CONSECUTIVE_FAILURES = 2
     # Teto de espera por frase (síntese e fila de resultados): falha mais rápido
     # que os 30s antigos sem cortar respostas longas do Gemini.
     _TTS_SENTENCE_TIMEOUT_SECONDS = 15.0
@@ -205,6 +225,27 @@ class AudioEngine(QObject):
         self._tts_loop_lock = threading.Lock()
         self._tts_loop_ready = threading.Event()
         self._tts_connector: aiohttp.TCPConnector | None = None
+        # Refcount + aposentadoria de connectors (gerenciados SOMENTE na thread
+        # do loop ``BackseatTtsLoop``): impedem que ``_reset_tts_connector_async``
+        # feche um connector que outra corrotina ainda está usando (origem do
+        # ``ClientConnectionError: Connector is closed.`` em concorrência).
+        self._tts_connector_refs: dict[int, int] = {}
+        self._tts_retired_connectors: list[tuple[int, aiohttp.TCPConnector]] = []
+        # Exclusão estrita warmup x live (apenas em cache MISS; o cache hit
+        # nunca toca neste lock para manter o TTFA < 30 ms).
+        self._tts_synth_lock = threading.Lock()
+        # Future da síntese de warmup em voo: cancelado por speak/cancel_tts
+        # (sem adquirir ``_tts_synth_lock``) para o live nunca esperar.
+        self._tts_warmup_future = None
+        self._tts_warmup_future_lock = threading.Lock()
+        # Circuit breaker por (voz, rate).
+        self._tts_breaker_lock = threading.Lock()
+        self._tts_breaker_fails: dict[tuple[str, str], int] = {}
+        self._tts_breaker_until: dict[tuple[str, str], float] = {}
+        # Canal thread-local para o candidato vencedor (chave de escrita do
+        # cache = voz/rate que REALMENTE gerou o áudio; nunca envenena o cache
+        # da voz primária com áudio de fallback).
+        self._tts_render_tls = threading.local()
         # Telemetria granular do TTS (logada em cache miss).
         self._last_tts_first_chunk_ms = 0.0
         self._last_tts_download_ms = 0.0
@@ -220,6 +261,10 @@ class AudioEngine(QObject):
         # Geração do warmup: invalidar o cache incrementa e encerra
         # cooperativamente qualquer warmup anterior (nunca 2 concorrentes).
         self._warmup_generation = 0
+        # Reaquecimento pendente: quando ``invalidate_tts_cache`` roda com um
+        # warmup antigo ainda vivo, o ``finally`` dele dispara o novo ciclo —
+        # nunca 2 threads de warmup e nunca cache vazio sem reaquecer.
+        self._warmup_restart_pending = False
 
     @property
     def state(self) -> str:
@@ -706,6 +751,7 @@ class AudioEngine(QObject):
         print(f"[BargeIn] Interrupção solicitada ({reason}).", flush=True)
         with self._tts_lock:
             self._tts_generation += 1
+            self._cancel_warmup_future()
             self._tts_busy.clear()
             try:
                 sd.stop()
@@ -888,6 +934,8 @@ class AudioEngine(QObject):
         with self._tts_lock:
             self._tts_generation += 1
             generation = self._tts_generation
+            # Warmup em voo perde a vez na hora (sem lock de síntese).
+            self._cancel_warmup_future()
             self._tts_busy.set()
             try:
                 sd.stop()
@@ -1068,6 +1116,16 @@ class AudioEngine(QObject):
                 except Exception:
                     pass
             self._tts_connector = None
+            # Connectors aposentados por ``_reset_tts_connector_async`` (que
+            # ainda tinham corrotinas usando) são drenados aqui.
+            for _retired_id, retired in list(self._tts_retired_connectors):
+                if retired is not None and not retired.closed:
+                    try:
+                        loop.run_until_complete(retired.close())
+                    except Exception:
+                        pass
+            self._tts_retired_connectors.clear()
+            self._tts_connector_refs.clear()
             try:
                 loop.run_until_complete(loop.shutdown_asyncgens())
             except Exception:
@@ -1083,6 +1141,10 @@ class AudioEngine(QObject):
             loop.call_soon_threadsafe(loop.stop)
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
+        # ``_run_tts_loop`` já fechou/drenou os connectors ao sair; aqui só
+        # limpamos as referências para não deixar estado pendurado.
+        self._tts_retired_connectors.clear()
+        self._tts_connector_refs.clear()
         with self._tts_loop_lock:
             self._tts_loop = None
             self._tts_loop_thread = None
@@ -1111,20 +1173,64 @@ class AudioEngine(QObject):
             self._tts_connector = connector
         return connector
 
-    def _reset_tts_connector_async(self) -> None:
-        """Fecha e descarta o connector TTS no loop dedicado (best-effort).
+    def _acquire_tts_connector(self) -> aiohttp.TCPConnector:
+        """Obtém o connector ativo e conta uma referência (thread do loop).
 
-        Chamado após erro de conexão para que a reconexão não reuse sockets
-        mortos do pool. Executa a corrotina dentro de ``BackseatTtsLoop``.
+        O refcount é o que impede ``_reset_tts_connector_async`` de fechar um
+        connector que ainda tem corrotinas usando (origem do
+        ``ClientConnectionError: Connector is closed.`` em concorrência).
+        """
+        connector = self._get_tts_connector()
+        key = id(connector)
+        self._tts_connector_refs[key] = self._tts_connector_refs.get(key, 0) + 1
+        return connector
+
+    async def _release_tts_connector(self, connector: aiohttp.TCPConnector | None) -> None:
+        """Solta a referência e fecha o connector se ele já foi aposentado."""
+        if connector is None:
+            return
+        key = id(connector)
+        remaining = self._tts_connector_refs.get(key, 0) - 1
+        if remaining > 0:
+            self._tts_connector_refs[key] = remaining
+            return
+        self._tts_connector_refs.pop(key, None)
+        retired: aiohttp.TCPConnector | None = None
+        for index, (retired_id, candidate) in enumerate(self._tts_retired_connectors):
+            if retired_id == key:
+                retired = self._tts_retired_connectors.pop(index)[1]
+                break
+        if retired is not None and not retired.closed:
+            try:
+                await retired.close()
+            except (Exception, asyncio.CancelledError):
+                pass
+
+    def _reset_tts_connector_async(self) -> None:
+        """Aposenta o connector TTS no loop dedicado SEM derrubar corrotinas vivas.
+
+        Chamado após erro de conexão para que a reconexão use um connector novo.
+        Se o connector ainda tem referências (outra corrotina sintetizando em
+        paralelo), ele **não** é fechado: vai para ``_tts_retired_connectors`` e
+        é fechado no último ``_release_tts_connector``. Executa a corrotina
+        dentro de ``BackseatTtsLoop``.
         """
         async def _reset() -> None:
             connector = self._tts_connector
             self._tts_connector = None
-            if connector is not None and not connector.closed:
-                try:
-                    await connector.close()
-                except Exception:
-                    pass
+            if connector is None or connector.closed:
+                return
+            key = id(connector)
+            if self._tts_connector_refs.get(key, 0) > 0:
+                # Em uso: apenas aposenta. Fechar aqui abortava o transporte da
+                # outra corrotina (1006/Connector is closed).
+                self._tts_retired_connectors.append((key, connector))
+                return
+            self._tts_connector_refs.pop(key, None)
+            try:
+                await connector.close()
+            except (Exception, asyncio.CancelledError):
+                pass
 
         try:
             loop = self._ensure_tts_loop()
@@ -1132,6 +1238,116 @@ class AudioEngine(QObject):
             future.result(timeout=5.0)
         except Exception as exc:
             print(f"[Audio] Falha ao recriar connector TTS: {exc}", flush=True)
+
+    # ------------------------------------------------------------------ #
+    # Circuit breaker por (voz, rate) + candidatos de síntese
+    # ------------------------------------------------------------------ #
+    def _tts_candidates(
+        self, voice: str, rate: str, fallback_voice: str | None
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """Ordem de candidatos ``(voz, rate)`` respeitando o circuit breaker.
+
+        Ordem base (sem duplicatas): principal → fallback de voz → principal
+        ``+0%``. Pares em cooldown (``_tts_breaker_until``) são filtrados e
+        devolvidos em ``pulados``. Se TODOS estiverem em cooldown, a ordem
+        original é devolvida — nunca ficamos sem candidato.
+        """
+        ordered: list[tuple[str, str]] = [(voice, rate)]
+        if fallback_voice and fallback_voice != voice:
+            ordered.append((fallback_voice, rate))
+        if rate != "+0%":
+            ordered.append((voice, "+0%"))
+        deduped: list[tuple[str, str]] = []
+        for pair in ordered:
+            if pair not in deduped:
+                deduped.append(pair)
+        now = time.monotonic()
+        active: list[tuple[str, str]] = []
+        skipped: list[tuple[str, str]] = []
+        with self._tts_breaker_lock:
+            for pair in deduped:
+                if self._tts_breaker_until.get(pair, 0.0) > now:
+                    skipped.append(pair)
+                else:
+                    active.append(pair)
+        if not active:
+            return deduped, []
+        return active, skipped
+
+    def _is_tts_candidate_cooling(self, voice: str, rate: str) -> bool:
+        with self._tts_breaker_lock:
+            return self._tts_breaker_until.get((voice, rate), 0.0) > time.monotonic()
+
+    @staticmethod
+    def _is_connection_closed_before_audio(exc: Exception) -> bool:
+        return any(
+            klass.__name__ == "ConnectionClosedBeforeAudio" for klass in type(exc).__mro__
+        )
+
+    def _note_tts_candidate_failure(self, voice: str, rate: str, exc: Exception) -> None:
+        """Abre o breaker do par (voz, rate) após N falhas seguidas de 1006.
+
+        Só ``ConnectionClosedBeforeAudio`` conta (cancelamento, timeout e
+        respostas vazias não abrem o breaker).
+        """
+        if not self._is_connection_closed_before_audio(exc):
+            return
+        pair = (voice, rate)
+        opened = False
+        with self._tts_breaker_lock:
+            fails = self._tts_breaker_fails.get(pair, 0) + 1
+            if fails >= self._TTS_BREAKER_FAILURES:
+                self._tts_breaker_fails[pair] = 0
+                self._tts_breaker_until[pair] = (
+                    time.monotonic() + self._TTS_BREAKER_COOLDOWN_SECONDS
+                )
+                opened = True
+            else:
+                self._tts_breaker_fails[pair] = fails
+        if opened:
+            print(
+                f"[Audio] Circuit breaker TTS aberto por "
+                f"{int(self._TTS_BREAKER_COOLDOWN_SECONDS)}s para ({voice}, {rate})",
+                flush=True,
+            )
+
+    def _note_tts_candidate_success(self, voice: str, rate: str) -> None:
+        pair = (voice, rate)
+        with self._tts_breaker_lock:
+            self._tts_breaker_fails.pop(pair, None)
+            self._tts_breaker_until.pop(pair, None)
+
+    def _clear_tts_breaker(self) -> None:
+        with self._tts_breaker_lock:
+            self._tts_breaker_fails.clear()
+            self._tts_breaker_until.clear()
+
+    # ------------------------------------------------------------------ #
+    # Cancelamento cooperativo do warmup em voo
+    # ------------------------------------------------------------------ #
+    def _set_warmup_future(self, future) -> None:
+        with self._tts_warmup_future_lock:
+            self._tts_warmup_future = future
+
+    def _clear_warmup_future(self, future=None) -> None:
+        with self._tts_warmup_future_lock:
+            if future is None or self._tts_warmup_future is future:
+                self._tts_warmup_future = None
+
+    def _cancel_warmup_future(self) -> None:
+        """Cancela a síntese de warmup em voo (chamado por speak/cancel/invalidate).
+
+        Não adquire ``_tts_synth_lock``: apenas pede cancelamento ao future, então
+        ``cancel_tts()``/barge-in continuam instantâneos.
+        """
+        with self._tts_warmup_future_lock:
+            future = self._tts_warmup_future
+            self._tts_warmup_future = None
+        if future is not None:
+            try:
+                future.cancel()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ #
     # Warmup silencioso do cache (respostas reais do FastCommandRouter)
@@ -1145,11 +1361,36 @@ class AudioEngine(QObject):
         volume/mídia/mute/sistema). Não são comandos do usuário: são respostas.
         """
         return [
-            # Sites comuns (FastCommandRouter._route_common_site).
+            # ---- Bloco "hot-first" (primeiras _TTS_WARMUP_HOT_PHRASES frases) ----
+            # Controle de energia (PowerController): 8 frases estáticas — respostas
+            # interativas, sensíveis a latência (usuário aguardando confirmação).
+            "Tem certeza de que deseja desligar o computador?",
+            "Tem certeza de que deseja reiniciar o computador?",
+            "Confirmado. Fechando aplicativos e desligando o computador.",
+            "Confirmado. Fechando aplicativos e reiniciando o computador.",
+            "Certo, desligamento cancelado.",
+            "Certo, reinício cancelado.",
+            "Não recebi uma resposta a tempo. Comando cancelado por segurança.",
+            "Não entendi uma confirmação clara. Comando cancelado por segurança.",
+            # Atalhos de site mais usados (FastCommandRouter._route_common_site).
             "Abrindo Youtube.",
             "Abrindo Google.",
             "Abrindo Gmail.",
             "Abrindo Github.",
+            # ---- Demais frases (gap maior) ----
+            # Controle de energia: as 10 perguntas paramétricas mais comuns
+            # (durações usuais). As demais durações continuam dinâmicas (miss).
+            "Tem certeza de que deseja desligar o computador em 1 minuto?",
+            "Tem certeza de que deseja desligar o computador em 5 minutos?",
+            "Tem certeza de que deseja desligar o computador em 10 minutos?",
+            "Tem certeza de que deseja desligar o computador em 15 minutos?",
+            "Tem certeza de que deseja desligar o computador em 30 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 1 minuto?",
+            "Tem certeza de que deseja reiniciar o computador em 5 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 10 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 15 minutos?",
+            "Tem certeza de que deseja reiniciar o computador em 30 minutos?",
+            # Sites comuns restantes.
             "Abrindo Whatsapp.",
             "Abrindo Instagram.",
             "Abrindo Facebook.",
@@ -1178,107 +1419,164 @@ class AudioEngine(QObject):
             "Modo silencioso ativado.",
             "Modo silencioso desativado.",
             "Nenhum timer ativo.",
-            # Controle de energia (PowerController): 8 frases estáticas + as 10
-            # perguntas paramétricas mais comuns (durações usuais). As demais
-            # durações continuam dinâmicas (miss de cache).
-            "Tem certeza de que deseja desligar o computador?",
-            "Tem certeza de que deseja reiniciar o computador?",
-            "Tem certeza de que deseja desligar o computador em 1 minuto?",
-            "Tem certeza de que deseja desligar o computador em 5 minutos?",
-            "Tem certeza de que deseja desligar o computador em 10 minutos?",
-            "Tem certeza de que deseja desligar o computador em 15 minutos?",
-            "Tem certeza de que deseja desligar o computador em 30 minutos?",
-            "Tem certeza de que deseja reiniciar o computador em 1 minuto?",
-            "Tem certeza de que deseja reiniciar o computador em 5 minutos?",
-            "Tem certeza de que deseja reiniciar o computador em 10 minutos?",
-            "Tem certeza de que deseja reiniciar o computador em 15 minutos?",
-            "Tem certeza de que deseja reiniciar o computador em 30 minutos?",
-            "Confirmado. Fechando aplicativos e desligando o computador.",
-            "Confirmado. Fechando aplicativos e reiniciando o computador.",
-            "Certo, desligamento cancelado.",
-            "Certo, reinício cancelado.",
-            "Não recebi uma resposta a tempo. Comando cancelado por segurança.",
-            "Não entendi uma confirmação clara. Comando cancelado por segurança.",
         ]
 
-    def _warmup_tts_cache(self, warmup_generation: int | None = None) -> None:
+    def _warmup_tts_cache(
+        self, warmup_generation: int | None = None, restart: bool = False
+    ) -> None:
         """Pré-sintetiza (sem tocar) as confirmações estáticas mais usadas.
 
-        Roda em thread daemon ~2s após ``start()``, cede a vez quando o TTS real
-        está ocupado e respeita ``cancel_tts``/``stop`` (via ``_warmup_stop`` e a
-        checagem de geração dentro de ``_synthesize_sentence``). O parâmetro
+        Roda em thread daemon (~2s após ``start()``; com ``restart=True`` espera
+        ``_TTS_WARMUP_RESTART_DELAY_SECONDS``) e cede a vez quando o TTS real
+        está ocupado. A síntese em si acontece em ``_synthesize_sentence``
+        (``is_warmup=True``), que só sintetiza com ``_tts_synth_lock`` livre e
+        re-checa ``_tts_busy`` lá dentro — nunca disputa rede/latência com a
+        resposta ao vivo. Cadência: gap curto no bloco hot-first, gap maior no
+        resto e micro-pausa por lote (evita rate-limit/1006 na Microsoft).
+
         ``warmup_generation`` (``_warmup_generation``) encerra cooperativamente
-        este warmup quando o cache é invalidado e outro é iniciado.
+        este warmup quando o cache é invalidado. No ``finally``, se
+        ``_warmup_restart_pending`` estiver ligado, o novo ciclo é disparado
+        aqui — no máximo 1 thread de warmup e o reaquecimento nunca se perde.
         """
-        # Pré-importa o DSP pesado já no boot (thread de warmup) para tirar o
-        # import frio (~660 ms do noisereduce) do caminho do 1º comando de voz.
-        for module_name in ("noisereduce", "scipy.signal"):
-            try:
-                importlib.import_module(module_name)
-            except Exception:
-                pass
-        if self._warmup_stop.wait(2.0):
-            return
-        phrases = list(self._warmup_phrases())
-        index = 0
-        while index < len(phrases):
-            if self._warmup_stop.is_set():
+        try:
+            # Pré-importa o DSP pesado já no boot (thread de warmup) para tirar o
+            # import frio (~660 ms do noisereduce) do caminho do 1º comando de voz.
+            for module_name in ("noisereduce", "scipy.signal"):
+                try:
+                    importlib.import_module(module_name)
+                except Exception:
+                    pass
+            initial_delay = (
+                self._TTS_WARMUP_RESTART_DELAY_SECONDS if restart else 2.0
+            )
+            if self._warmup_stop.wait(initial_delay):
                 return
-            if warmup_generation is not None and warmup_generation != self._warmup_generation:
-                return
-            if self._tts_busy.is_set():
-                # Resposta ao vivo em andamento: PAUSA sem sintetizar em
-                # paralelo (nunca disputa rede/latência com o usuário).
-                if self._warmup_stop.wait(0.25):
+            phrases = list(self._warmup_phrases())
+            index = 0
+            consecutive_failures = 0
+            batch_count = 0
+            while index < len(phrases):
+                if self._warmup_stop.is_set():
                     return
-                continue
-            phrase = phrases[index]
-            index += 1
-            try:
-                clean = self._clean_tts(phrase)
-                if not clean:
+                if warmup_generation is not None and warmup_generation != self._warmup_generation:
+                    return
+                if self._tts_busy.is_set():
+                    # Resposta ao vivo em andamento: PAUSA sem sintetizar em
+                    # paralelo (nunca disputa rede/latência com o usuário).
+                    if self._warmup_stop.wait(0.25):
+                        return
                     continue
-                voice, rate, pitch, fallback = self._resolve_voice(clean, None)
-                candidates: list[tuple[str, str]] = [(voice, rate)]
-                if fallback and fallback != voice:
-                    candidates.append((fallback, rate))
-                if rate != "+0%":
-                    candidates.append((voice, "+0%"))
-                cache_dir = self._tts_cache_dir()
-                cache_path = (
-                    cache_dir / f"{self._tts_cache_key(clean, voice, rate, pitch)}.mp3"
-                    if cache_dir
-                    else None
-                )
-                if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0:
-                    continue  # já aquecido
-                generation = self._tts_generation
-                self._synthesize_sentence(clean, candidates, pitch, generation)
-            except Exception as exc:
-                print(f"[Audio] Warmup TTS ignorou '{phrase}': {exc}", flush=True)
-            if self._warmup_stop.wait(0.25):
+                phrase = phrases[index]
+                index += 1
+                try:
+                    clean = self._clean_tts(phrase)
+                    if not clean:
+                        continue
+                    voice, rate, pitch, fallback = self._resolve_voice(clean, None)
+                    if self._is_tts_candidate_cooling(voice, rate):
+                        # Voz primária em cooldown do breaker: NÃO aquecer 47
+                        # frases com a voz de fallback (agravaria o rate-limit e
+                        # poluiria o cache com outra voz).
+                        print(
+                            "[Audio] Warmup pausado: voz primária em cooldown do circuit breaker.",
+                            flush=True,
+                        )
+                        return
+                    candidates, _skipped = self._tts_candidates(voice, rate, fallback)
+                    cache_dir = self._tts_cache_dir()
+                    cache_path = (
+                        cache_dir / f"{self._tts_cache_key(clean, voice, rate, pitch)}.mp3"
+                        if cache_dir
+                        else None
+                    )
+                    if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0:
+                        continue  # já aquecido
+                    generation = self._tts_generation
+                    result = self._synthesize_sentence(
+                        clean, candidates, pitch, generation, is_warmup=True
+                    )
+                    if result:
+                        consecutive_failures = 0
+                    elif (
+                        self._warmup_stop.is_set()
+                        or self._tts_busy.is_set()
+                        or generation != self._tts_generation
+                    ):
+                        # Cedeu ao live / cancelado: não é falha de rede.
+                        continue
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= self._TTS_WARMUP_MAX_CONSECUTIVE_FAILURES:
+                            print(
+                                "[Audio] Warmup pausado após falhas consecutivas de conexão TTS.",
+                                flush=True,
+                            )
+                            return
+                except Exception as exc:
+                    print(f"[Audio] Warmup TTS ignorou '{phrase}': {exc}", flush=True)
+                batch_count += 1
+                if batch_count >= self._TTS_WARMUP_BATCH:
+                    batch_count = 0
+                    gap = self._TTS_WARMUP_BATCH_PAUSE_SECONDS
+                elif (index - 1) < self._TTS_WARMUP_HOT_PHRASES:
+                    gap = self._TTS_WARMUP_HOT_GAP_SECONDS
+                else:
+                    gap = self._TTS_WARMUP_GAP_SECONDS
+                if self._warmup_stop.wait(gap):
+                    return
+        finally:
+            self._finish_warmup_cycle()
+
+    def _start_warmup_thread_locked(
+        self, warmup_generation: int | None, restart: bool = True
+    ) -> None:
+        """Cria/inicia a thread de warmup (chamador deve segurar ``_warmup_lock``)."""
+        self._warmup_restart_pending = False
+        self._warmup_stop.clear()
+        self._warmup_thread = threading.Thread(
+            target=self._warmup_tts_cache,
+            args=(warmup_generation,),
+            kwargs={"restart": restart},
+            daemon=True,
+            name="BackseatTtsWarmup",
+        )
+        self._warmup_thread.start()
+
+    def _finish_warmup_cycle(self) -> None:
+        """Dispara o reaquecimento pendente (se houver) ao fim de um ciclo."""
+        with self._warmup_lock:
+            if self._stop_event.is_set():
+                self._warmup_restart_pending = False
                 return
+            if not self._warmup_restart_pending:
+                return
+            self._start_warmup_thread_locked(self._warmup_generation, restart=True)
 
     def invalidate_tts_cache(self, restart_warmup: bool = True) -> None:
         """Descarta o cache de TTS em disco e (opcionalmente) reaquece.
 
         Chamado quando ``tts_rate``/voz mudam (a chave do cache inclui voz,
         rate e pitch, então todas as entradas antigas viram lixo). Um contador
-        de geração encerra cooperativamente qualquer warmup em andamento antes
-        de subir outro — nunca existem dois warmups concorrentes. A remoção dos
-        ``*.mp3`` é best-effort (tolera ``OSError``/lock de arquivo no Windows).
+        de geração encerra cooperativamente qualquer warmup em andamento e o
+        circuit breaker é zerado (voz/rate novos começam limpos). Se a thread
+        antiga não morrer no join, ``_warmup_restart_pending`` faz o ``finally``
+        dela subir o novo ciclo — nunca 2 warmups e nunca cache vazio sem
+        reaquecer. A remoção dos ``*.mp3`` é best-effort (tolera ``OSError``).
         """
         with self._warmup_lock:
             self._warmup_generation += 1
             new_generation = self._warmup_generation
             previous_thread = self._warmup_thread
             self._warmup_stop.set()
+        self._cancel_warmup_future()  # acorda a thread antiga imediatamente
+        self._clear_tts_breaker()
         if (
             previous_thread is not None
             and previous_thread.is_alive()
             and previous_thread is not threading.current_thread()
         ):
-            previous_thread.join(timeout=5.0)
+            previous_thread.join(timeout=2.0)
         removed = 0
         cache_dir = self._tts_cache_dir()
         if cache_dir is not None:
@@ -1292,25 +1590,32 @@ class AudioEngine(QObject):
         if not restart_warmup or self._stop_event.is_set():
             return
         with self._warmup_lock:
-            self._warmup_stop.clear()
-            self._warmup_thread = threading.Thread(
-                target=self._warmup_tts_cache,
-                args=(new_generation,),
-                daemon=True,
-                name="BackseatTtsWarmup",
+            if (
+                previous_thread is not None
+                and previous_thread.is_alive()
+                and previous_thread is not threading.current_thread()
+            ):
+                # Thread antiga ainda viva: o finally dela dispara o novo ciclo.
+                self._warmup_restart_pending = True
+                return
+            already_restarted = (
+                self._warmup_thread is not None
+                and self._warmup_thread is not previous_thread
+                and self._warmup_thread.is_alive()
             )
-            self._warmup_thread.start()
+            if not already_restarted:
+                self._start_warmup_thread_locked(new_generation, restart=True)
 
     @classmethod
-    def _build_tts_communicate(cls, sentence, voice, rate, pitch, connector):
+    def _build_tts_communicate(cls, sentence, voice, rate, pitch, connector, is_warmup: bool = False):
         """Cria o ``edge_tts.Communicate`` com timeouts curtos e retry no laço.
 
         ``connect_timeout``/``receive_timeout`` curtos falham rápido em socket
-        morto. ``max_retries=0`` desliga o retry interno (silencioso) do
-        edge-tts: o retry de conexão fica visível em ``_render_sentence_mp3``,
-        que descarta o connector antes de repetir na mesma voz. Fakes/legados de
-        teste que não aceitam os kwargs novos continuam funcionando via
-        ``TypeError``.
+        morto (e são ainda mais curtos no warmup). ``max_retries=0`` desliga o
+        retry interno (silencioso) do edge-tts: o retry de conexão fica visível
+        em ``_render_sentence_mp3``, que aposenta o connector antes de repetir
+        na mesma voz. Fakes/legados de teste que não aceitam os kwargs novos
+        continuam funcionando via ``TypeError``.
         """
         base_kwargs = {
             "voice": voice,
@@ -1319,8 +1624,16 @@ class AudioEngine(QObject):
             "connector": connector,
         }
         fast_kwargs = {
-            "connect_timeout": cls._TTS_CONNECT_TIMEOUT_SECONDS,
-            "receive_timeout": cls._TTS_RECEIVE_TIMEOUT_SECONDS,
+            "connect_timeout": (
+                cls._TTS_WARMUP_CONNECT_TIMEOUT_SECONDS
+                if is_warmup
+                else cls._TTS_CONNECT_TIMEOUT_SECONDS
+            ),
+            "receive_timeout": (
+                cls._TTS_WARMUP_RECEIVE_TIMEOUT_SECONDS
+                if is_warmup
+                else cls._TTS_RECEIVE_TIMEOUT_SECONDS
+            ),
             "max_retries": cls._TTS_MAX_RETRIES,
             "retry_delay": cls._TTS_RETRY_DELAY_SECONDS,
         }
@@ -1345,32 +1658,44 @@ class AudioEngine(QObject):
             return True
         return isinstance(exc, (aiohttp.ClientError, TimeoutError, OSError))
 
-    def _render_sentence_mp3(self, sentence, candidates, pitch, generation) -> bytes | None:
+    def _render_sentence_mp3(
+        self, sentence, candidates, pitch, generation, is_warmup: bool = False
+    ) -> bytes | None:
         """Sintetiza UMA frase testando cada candidato ``(voz, rate)``.
 
         Executa no loop asyncio persistente (``_ensure_tts_loop``) com
         ``TCPConnector`` IPv4 ``force_close`` (conexão nova por frase: sockets
         ociosos do Edge TTS somavam 4-6s e disparavam
-        ``ConnectionClosedBeforeAudio``). Em erro de conexão, descarta o
-        connector e faz 1 reconexão limpa na MESMA voz antes de cair para o
-        próximo candidato/fallback.
+        ``ConnectionClosedBeforeAudio``). Em erro de conexão, aposenta o
+        connector (sem derrubar corrotinas vivas) e faz 1 reconexão limpa na
+        MESMA voz antes de cair para o próximo candidato/fallback. Cada
+        candidato em cooldown do circuit breaker é registrado/limpo aqui.
         Retorna os bytes MP3 ou ``None`` (cancelado/erro).
         """
+        self._tts_render_tls.winner = None
+
         async def synth(selected_voice: str, selected_rate: str):
             output = bytearray()
             started = time.perf_counter()
             first_chunk_ms: float | None = None
-            connector = self._get_tts_connector()
-            communicator = self._build_tts_communicate(
-                sentence, selected_voice, selected_rate, pitch, connector
-            )
-            async for chunk in communicator.stream():
-                if not self._is_current_tts(generation):
-                    return b"", None, None
-                if chunk.get("type") == "audio":
-                    if first_chunk_ms is None:
-                        first_chunk_ms = (time.perf_counter() - started) * 1000.0
-                    output.extend(chunk["data"])
+            connector = self._acquire_tts_connector()
+            try:
+                communicator = self._build_tts_communicate(
+                    sentence, selected_voice, selected_rate, pitch, connector,
+                    is_warmup=is_warmup,
+                )
+                # ``aclosing`` fecha a WebSocket na hora em saída antecipada por
+                # mudança de geração (antes ficava para o GC consumir quota).
+                async with contextlib.aclosing(communicator.stream()) as stream:
+                    async for chunk in stream:
+                        if not self._is_current_tts(generation):
+                            return b"", None, None
+                        if chunk.get("type") == "audio":
+                            if first_chunk_ms is None:
+                                first_chunk_ms = (time.perf_counter() - started) * 1000.0
+                            output.extend(chunk["data"])
+            finally:
+                await self._release_tts_connector(connector)
             download_ms = (time.perf_counter() - started) * 1000.0
             return bytes(output), first_chunk_ms, download_ms
 
@@ -1392,9 +1717,15 @@ class AudioEngine(QObject):
                     future = asyncio.run_coroutine_threadsafe(
                         synth(selected_voice, selected_rate), loop
                     )
+                    if is_warmup:
+                        self._set_warmup_future(future)
                     mp3, first_chunk_ms, download_ms = future.result(
                         timeout=self._TTS_SENTENCE_TIMEOUT_SECONDS
                     )
+                except (asyncio.CancelledError, concurrent.futures.CancelledError):
+                    # Cancelado porque o live/stop assumiu: sai quieto — SEM log
+                    # de falha, SEM resetar connector, SEM retry e SEM breaker.
+                    return None
                 except Exception as exc:
                     if future is not None:
                         future.cancel()
@@ -1406,12 +1737,16 @@ class AudioEngine(QObject):
                         f"{type(exc).__name__}: {exc}",
                         flush=True,
                     )
+                    self._note_tts_candidate_failure(selected_voice, selected_rate, exc)
                     if attempt + 1 < attempts and self._is_connection_tts_error(exc):
                         self._reset_tts_connector_async()
                         retry_ms += (time.perf_counter() - attempt_started) * 1000.0
                         continue
                     retry_ms += (time.perf_counter() - attempt_started) * 1000.0
                     break
+                finally:
+                    if is_warmup:
+                        self._clear_warmup_future(future)
                 attempts_used += 1
                 if not self._is_current_tts(generation):
                     return None
@@ -1420,6 +1755,10 @@ class AudioEngine(QObject):
                     self._last_tts_download_ms = download_ms or 0.0
                     self._last_tts_attempts = attempts_used
                     self._last_tts_retry_ms = retry_ms
+                    # Vencedor real: a chave de ESCRITA do cache usa esta voz/rate
+                    # (nunca a do candidato primário → sem veneno de fallback).
+                    self._tts_render_tls.winner = (selected_voice, selected_rate)
+                    self._note_tts_candidate_success(selected_voice, selected_rate)
                     return mp3
                 if first_chunk_ms is None and download_ms is None:
                     # Cancelado durante a síntese: não tenta outras vozes.
@@ -1432,11 +1771,19 @@ class AudioEngine(QObject):
             print(f"[Audio] TTS: todas as tentativas falharam: {last_error}", flush=True)
         return None
 
-    def _synthesize_sentence(self, sentence, candidates, pitch, generation):
+    def _synthesize_sentence(self, sentence, candidates, pitch, generation, is_warmup: bool = False):
         """Devolve ``(mp3_bytes, cache_hit)``; bytes ``None`` em caso de falha.
 
         O MP3 é decodificado em memória depois (sem arquivos temporários no
         Windows). O disco serve apenas como cache opcional de bytes válidos.
+
+        Cache HIT acontece ANTES de qualquer lock (o caminho real de ``speak()``
+        continua < 30 ms e nunca toca em ``_tts_synth_lock``). Só o cache MISS
+        entra no lock: o live adquire bloqueante; o warmup tenta sem bloquear e
+        desiste — e, ao adquirir, re-checa ``_tts_busy``/``_warmup_stop``
+        (duplo check que fecha o TOCTOU warmup x live). A chave de ESCRITA usa
+        o candidato vencedor real (``_tts_render_tls.winner``), então áudio de
+        voz de fallback nunca é gravado sob a chave da voz primária.
         """
         cache_dir = self._tts_cache_dir()
         voice, rate = candidates[0]
@@ -1460,26 +1807,49 @@ class AudioEngine(QObject):
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
-        mp3 = self._render_sentence_mp3(sentence, candidates, pitch, generation)
-        if not mp3:
-            return None
-        if path is not None:
-            tmp = path.with_name(path.name + ".part")
-            try:
-                tmp.write_bytes(mp3)
-                tmp.replace(path)
-                self._prune_tts_cache(cache_dir)
-            except OSError:
+        # Cache MISS: única parte que pega o lock de síntese. O live adquire
+        # bloqueante; o warmup tenta sem bloquear e desiste (não disputa rede).
+        if is_warmup:
+            if not self._tts_synth_lock.acquire(blocking=False):
+                return None
+        else:
+            self._tts_synth_lock.acquire()
+        try:
+            if is_warmup and (self._tts_busy.is_set() or self._warmup_stop.is_set()):
+                # Duplo check: fecha o TOCTOU entre o gate do warmup e o lock.
+                return None
+            self._tts_render_tls.winner = None
+            mp3 = self._render_sentence_mp3(
+                sentence, candidates, pitch, generation, is_warmup=is_warmup
+            )
+            if not mp3:
+                return None
+            winner = getattr(self._tts_render_tls, "winner", None) or candidates[0]
+            store_voice, store_rate = winner
+            store_path = (
+                cache_dir / f"{self._tts_cache_key(sentence, store_voice, store_rate, pitch)}.mp3"
+                if cache_dir
+                else None
+            )
+            if store_path is not None:
+                tmp = store_path.with_name(store_path.name + ".part")
                 try:
-                    path.write_bytes(mp3)
+                    tmp.write_bytes(mp3)
+                    tmp.replace(store_path)
+                    self._prune_tts_cache(cache_dir)
                 except OSError:
-                    pass
-                finally:
                     try:
-                        tmp.unlink(missing_ok=True)
+                        store_path.write_bytes(mp3)
                     except OSError:
                         pass
-        return mp3, False
+                    finally:
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            return mp3, False
+        finally:
+            self._tts_synth_lock.release()
 
     def _wait_playback(self, generation: int) -> None:
         while self._is_current_tts(generation):
@@ -1504,14 +1874,15 @@ class AudioEngine(QObject):
         first_audio_done = False
         try:
             voice, rate, pitch, fallback = self._resolve_voice(text, profile_id)
-            # Candidatos (voz, rate): principal → fallback de voz → principal +0%.
-            candidates: list[tuple[str, str]] = [(voice, rate)]
-            if fallback and fallback != voice:
-                candidates.append((fallback, rate))
-            if rate != "+0%":
-                candidates.append((voice, "+0%"))
+            # Candidatos (voz, rate): principal → fallback de voz → principal +0%,
+            # já filtrados pelo circuit breaker (pares em cooldown são pulados).
+            candidates, skipped_candidates = self._tts_candidates(voice, rate, fallback)
+            skipped_labels = [
+                f"{cand_voice}{cand_rate}" for cand_voice, cand_rate in skipped_candidates
+            ]
             sentences = self._split_sentences(text) or [text]
             results: queue.Queue = queue.Queue()
+            winner_box: dict[str, str] = {}
 
             def synth_worker() -> None:
                 for sentence in sentences:
@@ -1524,6 +1895,9 @@ class AudioEngine(QObject):
                         print(f"[Audio] Erro TTS na frase: {exc}", flush=True)
                         results.put(None)
                         return
+                    winner = getattr(self._tts_render_tls, "winner", None)
+                    if winner:
+                        winner_box["label"] = f"{winner[0]}{winner[1]}"
                     results.put(item)
 
             threading.Thread(target=synth_worker, daemon=True, name="BackseatTtsSynth").start()
@@ -1572,12 +1946,19 @@ class AudioEngine(QObject):
                             if self._last_tts_retry_ms > 0
                             else ""
                         )
+                        winner_label = winner_box.get("label") or f"{voice}{rate}"
+                        skipped_part = (
+                            f" breaker=skip:{','.join(skipped_labels)}"
+                            if skipped_labels
+                            else ""
+                        )
                         print(
                             f"[TTS] ttfa={self._last_ttfa_ms:.1f}ms "
                             f"first_chunk={self._last_tts_first_chunk_ms:.1f}ms "
                             f"download={self._last_tts_download_ms:.1f}ms "
                             f"decode={self._last_tts_decode_ms:.1f}ms "
-                            f"attempts={self._last_tts_attempts}{retry_part} cache=miss",
+                            f"attempts={self._last_tts_attempts}{retry_part}"
+                            f" cand={winner_label}{skipped_part} cache=miss",
                             flush=True,
                         )
                     self.first_audio_played.emit(int(self._last_ttfa_ms), self._last_tts_cache)
@@ -1619,6 +2000,7 @@ class AudioEngine(QObject):
         """Invalida qualquer síntese/reprodução e devolve o estado ao repouso."""
         with self._tts_lock:
             self._tts_generation += 1
+            self._cancel_warmup_future()
             self._tts_busy.clear()
             try:
                 sd.stop()

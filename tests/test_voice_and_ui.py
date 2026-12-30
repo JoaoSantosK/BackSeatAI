@@ -1849,7 +1849,7 @@ class TtsAccelerationTests(unittest.TestCase):
                     patch.object(engine, "_tts_cache_dir", lambda: cache), \
                     patch.object(
                         engine, "_synthesize_sentence",
-                        lambda sentence, candidates, pitch, generation: (
+                        lambda sentence, candidates, pitch, generation, is_warmup=False: (
                             captured.append(sentence) or (b"mp3", False)
                         ),
                     ):
@@ -2266,6 +2266,555 @@ class TtsAccelerationTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------- #
+    # -- concorrência / circuit breaker / cache (v1.5.1) -------------------- #
+    def test_tts_candidates_order_dedup_and_breaker_filter(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            active, skipped = engine._tts_candidates(
+                "pt-BR-AntonioNeural", "+15%", "pt-BR-FranciscaNeural"
+            )
+            self.assertEqual(
+                active,
+                [
+                    ("pt-BR-AntonioNeural", "+15%"),
+                    ("pt-BR-FranciscaNeural", "+15%"),
+                    ("pt-BR-AntonioNeural", "+0%"),
+                ],
+            )
+            self.assertEqual(skipped, [])
+            # +0% não gera candidato duplicado.
+            active0, _ = engine._tts_candidates(
+                "pt-BR-AntonioNeural", "+0%", "pt-BR-FranciscaNeural"
+            )
+            self.assertEqual(
+                active0,
+                [("pt-BR-AntonioNeural", "+0%"), ("pt-BR-FranciscaNeural", "+0%")],
+            )
+            # fallback == voz principal não duplica.
+            same, _ = engine._tts_candidates(
+                "pt-BR-FranciscaNeural", "+0%", "pt-BR-FranciscaNeural"
+            )
+            self.assertEqual(same, [("pt-BR-FranciscaNeural", "+0%")])
+            # Par em cooldown é pulado; restantes mantêm a ordem.
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_until[("pt-BR-AntonioNeural", "+15%")] = (
+                    time.monotonic() + 60.0
+                )
+            active2, skipped2 = engine._tts_candidates(
+                "pt-BR-AntonioNeural", "+15%", "pt-BR-FranciscaNeural"
+            )
+            self.assertEqual(
+                active2,
+                [("pt-BR-FranciscaNeural", "+15%"), ("pt-BR-AntonioNeural", "+0%")],
+            )
+            self.assertEqual(skipped2, [("pt-BR-AntonioNeural", "+15%")])
+            self.assertTrue(engine._is_tts_candidate_cooling("pt-BR-AntonioNeural", "+15%"))
+            # TODOS em cooldown -> devolve a ordem original (nunca zero candidatos).
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_until[("pt-BR-FranciscaNeural", "+15%")] = (
+                    time.monotonic() + 60.0
+                )
+                engine._tts_breaker_until[("pt-BR-AntonioNeural", "+0%")] = (
+                    time.monotonic() + 60.0
+                )
+            active3, skipped3 = engine._tts_candidates(
+                "pt-BR-AntonioNeural", "+15%", "pt-BR-FranciscaNeural"
+            )
+            self.assertEqual(len(active3), 3)
+            self.assertEqual(skipped3, [])
+        finally:
+            engine._wake.close()
+
+    def test_circuit_breaker_opens_after_two_failures_and_skips_candidate(self):
+        engine = AudioEngine(FakeConfig())
+        calls: list = []
+
+        class ConnectionClosedBeforeAudio(Exception):
+            pass
+
+        class _FakeCommunicate:
+            def __init__(self, text, voice=None, rate=None, pitch=None, connector=None, **_kw):
+                self.voice = voice
+                calls.append(voice)
+
+            async def stream(self):
+                if self.voice == "pt-BR-AntonioNeural":
+                    raise ConnectionClosedBeforeAudio("close code 1006")
+                yield {"type": "audio", "data": b"mp3-fallback"}
+
+        try:
+            with patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate), \
+                    patch.object(engine, "_reset_tts_connector_async", lambda: None):
+                candidates, _ = engine._tts_candidates(
+                    "pt-BR-AntonioNeural", "+15%", "pt-BR-FranciscaNeural"
+                )
+                result = engine._render_sentence_mp3(
+                    "Certo, desligamento cancelado.",
+                    candidates, "+0Hz", engine._tts_generation,
+                )
+                self.assertEqual(result, b"mp3-fallback")
+                # 2 tentativas no candidato 1 + 1 no vencedor = 3 chamadas.
+                self.assertEqual(
+                    calls,
+                    ["pt-BR-AntonioNeural", "pt-BR-AntonioNeural", "pt-BR-FranciscaNeural"],
+                )
+                self.assertTrue(engine._is_tts_candidate_cooling("pt-BR-AntonioNeural", "+15%"))
+                self.assertEqual(
+                    getattr(engine._tts_render_tls, "winner", None),
+                    ("pt-BR-FranciscaNeural", "+15%"),
+                )
+                # Próxima fala: candidato em cooldown é PULADO (não queima retry).
+                calls.clear()
+                candidates2, skipped2 = engine._tts_candidates(
+                    "pt-BR-AntonioNeural", "+15%", "pt-BR-FranciscaNeural"
+                )
+                self.assertEqual(skipped2, [("pt-BR-AntonioNeural", "+15%")])
+                result2 = engine._render_sentence_mp3(
+                    "Outra frase.", candidates2, "+0Hz", engine._tts_generation
+                )
+                self.assertEqual(result2, b"mp3-fallback")
+                self.assertEqual(calls, ["pt-BR-FranciscaNeural"])
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+    def test_circuit_breaker_success_clears_failures_and_recovers(self):
+        engine = AudioEngine(FakeConfig())
+
+        class ConnectionClosedBeforeAudio(Exception):
+            pass
+
+        try:
+            pair = ("pt-BR-AntonioNeural", "+15%")
+            engine._note_tts_candidate_failure(pair[0], pair[1], ConnectionClosedBeforeAudio("x"))
+            self.assertFalse(engine._is_tts_candidate_cooling(*pair))
+            engine._note_tts_candidate_success(pair[0], pair[1])
+            engine._note_tts_candidate_failure(pair[0], pair[1], ConnectionClosedBeforeAudio("x"))
+            # 1 falha + sucesso + 1 falha NÃO abre o breaker.
+            self.assertFalse(engine._is_tts_candidate_cooling(*pair))
+            # Erro que não é ConnectionClosedBeforeAudio nunca conta.
+            engine._note_tts_candidate_failure(pair[0], pair[1], TimeoutError("t"))
+            self.assertFalse(engine._is_tts_candidate_cooling(*pair))
+            # Cooldown vencido devolve o par à frente da lista.
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_until[pair] = time.monotonic() - 1.0
+            active, skipped = engine._tts_candidates(pair[0], pair[1], "pt-BR-FranciscaNeural")
+            self.assertEqual(active[0], pair)
+            self.assertEqual(skipped, [])
+        finally:
+            engine._wake.close()
+
+    def test_connector_reset_does_not_close_in_use_connector(self):
+        import asyncio
+
+        engine = AudioEngine(FakeConfig())
+        try:
+            loop = engine._ensure_tts_loop()
+
+            async def _acquire():
+                return engine._acquire_tts_connector()
+
+            held = asyncio.run_coroutine_threadsafe(_acquire(), loop).result(timeout=5.0)
+            # Com refcount > 0 o reset apenas APOSENTA (não fecha o transporte).
+            engine._reset_tts_connector_async()
+            self.assertFalse(held.closed)
+            fresh = asyncio.run_coroutine_threadsafe(_acquire(), loop).result(timeout=5.0)
+            self.assertIsNot(fresh, held)
+            self.assertFalse(fresh.closed)
+
+            async def _release_two():
+                await engine._release_tts_connector(fresh)
+                await engine._release_tts_connector(held)
+
+            asyncio.run_coroutine_threadsafe(_release_two(), loop).result(timeout=5.0)
+            # O último release do connector aposentado fecha de fato.
+            self.assertTrue(held.closed)
+            self.assertFalse(fresh.closed)
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+
+
+    def test_cache_hit_does_not_touch_synth_lock(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            cache = Path(tempfile.mkdtemp())
+            key = engine._tts_cache_key("Frase.", "pt-BR-AntonioNeural", "+15%", "+0Hz")
+            (cache / f"{key}.mp3").write_bytes(b"cached-mp3")
+            # Com o lock de síntese preso por outra thread, o cache hit (< 30 ms)
+            # precisa devolver na hora — prova que NÃO toca em _tts_synth_lock.
+            self.assertTrue(engine._tts_synth_lock.acquire(blocking=False))
+            start = time.perf_counter()
+            with patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_render_sentence_mp3",
+                        side_effect=AssertionError("não deveria sintetizar"),
+                    ):
+                data, hit = engine._synthesize_sentence(
+                    "Frase.", [("pt-BR-AntonioNeural", "+15%")], "+0Hz",
+                    engine._tts_generation,
+                )
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            self.assertTrue(hit)
+            self.assertEqual(data, b"cached-mp3")
+            self.assertLess(elapsed_ms, 30.0)
+        finally:
+            engine._tts_synth_lock.release()
+            engine._wake.close()
+
+    def test_fallback_audio_is_not_cached_under_primary_key(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            cache = Path(tempfile.mkdtemp())
+            primary_key = engine._tts_cache_key(
+                "Certo, desligamento cancelado.", "pt-BR-AntonioNeural", "+15%", "+0Hz"
+            )
+            fallback_key = engine._tts_cache_key(
+                "Certo, desligamento cancelado.", "pt-BR-FranciscaNeural", "+15%", "+0Hz"
+            )
+
+            def _fake_render(sentence, candidates, pitch, generation, is_warmup=False):
+                engine._tts_render_tls.winner = candidates[1]
+                return b"mp3-fallback"
+
+            with patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(engine, "_render_sentence_mp3", _fake_render):
+                mp3, hit = engine._synthesize_sentence(
+                    "Certo, desligamento cancelado.",
+                    [("pt-BR-AntonioNeural", "+15%"), ("pt-BR-FranciscaNeural", "+15%")],
+                    "+0Hz",
+                    engine._tts_generation,
+                )
+            self.assertEqual(mp3, b"mp3-fallback")
+            self.assertFalse(hit)
+            # Sem veneno: a chave da voz primária NÃO recebe o áudio da fallback.
+            self.assertFalse((cache / f"{primary_key}.mp3").exists())
+            self.assertTrue((cache / f"{fallback_key}.mp3").is_file())
+        finally:
+            engine._wake.close()
+
+    def test_warmup_synthesis_skips_when_busy_after_lock_and_when_lock_busy(self):
+        engine = AudioEngine(FakeConfig())
+        render_calls: list = []
+        try:
+            cache = Path(tempfile.mkdtemp())
+            candidates = [("pt-BR-AntonioNeural", "+15%")]
+            with patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_render_sentence_mp3",
+                        lambda *a, **k: render_calls.append(a) or b"mp3",
+                    ):
+                # (1) Lock livre, mas o busy subiu DEPOIS do gate do warmup:
+                # o duplo check dentro do lock impede a síntese paralela.
+                engine._tts_busy.set()
+                self.assertIsNone(
+                    engine._synthesize_sentence(
+                        "Frase.", candidates, "+0Hz", engine._tts_generation, is_warmup=True
+                    )
+                )
+                engine._tts_busy.clear()
+                # (2) Lock ocupado pelo live: warmup desiste sem esperar.
+                self.assertTrue(engine._tts_synth_lock.acquire(blocking=False))
+                try:
+                    self.assertIsNone(
+                        engine._synthesize_sentence(
+                            "Frase.", candidates, "+0Hz", engine._tts_generation, is_warmup=True
+                        )
+                    )
+                finally:
+                    engine._tts_synth_lock.release()
+            self.assertEqual(render_calls, [])
+            self.assertFalse(engine._tts_synth_lock.locked())
+        finally:
+            engine._tts_busy.clear()
+            engine._wake.close()
+
+
+    def test_cancelled_warmup_future_is_silent_and_has_no_side_effects(self):
+        engine = AudioEngine(FakeConfig())
+        resets: list = []
+
+        class _FakeCommunicate:
+            def __init__(self, text, voice=None, rate=None, pitch=None, connector=None, **_kw):
+                pass
+
+            async def stream(self):
+                import asyncio
+
+                await asyncio.sleep(5)
+                yield {"type": "audio", "data": b"late"}
+
+        try:
+            with patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate), \
+                    patch.object(
+                        engine, "_reset_tts_connector_async", lambda: resets.append(1)
+                    ), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                timer = threading.Timer(0.05, engine._cancel_warmup_future)
+                timer.start()
+                result = engine._render_sentence_mp3(
+                    "Frase.", [("pt-BR-AntonioNeural", "+15%")], "+0Hz",
+                    engine._tts_generation, is_warmup=True,
+                )
+                timer.cancel()
+            self.assertIsNone(result)
+            # Cancelamento do live/stop: sem log de falha, sem reset, sem breaker.
+            self.assertEqual(resets, [])
+            self.assertNotIn("[Audio] TTS falhou", out.getvalue())
+            self.assertEqual(engine._tts_breaker_fails, {})
+            self.assertFalse(engine._is_tts_candidate_cooling("pt-BR-AntonioNeural", "+15%"))
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+    def test_speak_and_cancel_cancel_inflight_warmup_without_synth_lock(self):
+        engine = AudioEngine(FakeConfig())
+
+        class _FakeFuture:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel(self):
+                self.cancelled = True
+                return True
+
+        fake_future = _FakeFuture()
+        try:
+            engine._set_warmup_future(fake_future)
+            with patch("audio.audio_engine.sd.stop"), \
+                    patch.object(engine, "_tts_thread", lambda *a, **k: None):
+                engine.speak("Olá.", open_follow_up=False)
+            self.assertTrue(fake_future.cancelled)
+            self.assertIsNone(engine._tts_warmup_future)
+            # cancel_tts NÃO espera o _tts_synth_lock (barge-in instantâneo).
+            self.assertTrue(engine._tts_synth_lock.acquire(blocking=False))
+            try:
+                second = _FakeFuture()
+                engine._set_warmup_future(second)
+                start = time.perf_counter()
+                with patch("audio.audio_engine.sd.stop"):
+                    engine.cancel_tts()
+                elapsed = time.perf_counter() - start
+                self.assertTrue(second.cancelled)
+                self.assertLess(elapsed, 0.2)
+            finally:
+                engine._tts_synth_lock.release()
+        finally:
+            engine._tts_busy.clear()
+            engine._wake.close()
+
+
+    def test_warmup_pauses_when_primary_in_breaker_cooldown(self):
+        engine = AudioEngine(FakeConfig())
+        fake_stop = MagicMock()
+        fake_stop.wait.return_value = False
+        fake_stop.is_set.return_value = False
+        calls: list = []
+        try:
+            cache = Path(tempfile.mkdtemp())
+            # FakeConfig não define tts_rate -> preset male_natural (+0%).
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_until[("pt-BR-AntonioNeural", "+0%")] = (
+                    time.monotonic() + 180.0
+                )
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_synthesize_sentence",
+                        lambda *a, **k: calls.append(a) or (b"mp3", False),
+                    ), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                engine._warmup_tts_cache()
+            # NÃO aquece 47 frases com a voz de fallback quando a primária caiu.
+            self.assertEqual(calls, [])
+            self.assertIn("cooldown do circuit breaker", out.getvalue())
+        finally:
+            engine._wake.close()
+
+    def test_warmup_stops_after_consecutive_connection_failures(self):
+        engine = AudioEngine(FakeConfig())
+        fake_stop = MagicMock()
+        fake_stop.wait.return_value = False
+        fake_stop.is_set.return_value = False
+        calls: list = []
+        try:
+            cache = Path(tempfile.mkdtemp())
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_synthesize_sentence",
+                        lambda *a, **k: calls.append(a) or None,
+                    ), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                engine._warmup_tts_cache()
+            # 2 falhas consecutivas interrompem a rodada (não 47 tentativas).
+            self.assertEqual(len(calls), AudioEngine._TTS_WARMUP_MAX_CONSECUTIVE_FAILURES)
+            self.assertIn("Warmup pausado após falhas consecutivas", out.getvalue())
+        finally:
+            engine._wake.close()
+
+    def test_warmup_cadence_uses_restart_delay_hot_gap_and_batch_pause(self):
+        engine = AudioEngine(FakeConfig())
+        waits: list = []
+        fake_stop = MagicMock()
+        fake_stop.wait.side_effect = lambda delay, *a, **k: waits.append(delay) or False
+        fake_stop.is_set.return_value = False
+        try:
+            cache = Path(tempfile.mkdtemp())
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch.object(engine, "_tts_cache_dir", lambda: cache), \
+                    patch.object(
+                        engine, "_synthesize_sentence", lambda *a, **k: (b"mp3", False)
+                    ):
+                engine._warmup_tts_cache(restart=True)
+        finally:
+            engine._wake.close()
+        # 1ª espera = atraso de reinício pós-invalidação.
+        self.assertAlmostEqual(
+            waits[0], AudioEngine._TTS_WARMUP_RESTART_DELAY_SECONDS, places=3
+        )
+        self.assertEqual(len(waits), 1 + len(engine._warmup_phrases()))
+        self.assertIn(AudioEngine._TTS_WARMUP_HOT_GAP_SECONDS, waits)
+        self.assertIn(AudioEngine._TTS_WARMUP_GAP_SECONDS, waits)
+        self.assertIn(AudioEngine._TTS_WARMUP_BATCH_PAUSE_SECONDS, waits)
+
+
+    def test_invalidate_clears_breaker_and_starts_single_restart_warmup(self):
+        engine = AudioEngine(FakeConfig())
+        created: list = []
+
+        class _FakeThread:
+            def __init__(self, target=None, args=(), kwargs=None, name=None, daemon=None, **_k):
+                self.kwargs = kwargs or {}
+                self.started = False
+                created.append(self)
+
+            def start(self):
+                self.started = True
+
+            def is_alive(self):
+                return False
+
+            def join(self, timeout=None):
+                return None
+
+        try:
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_fails[("pt-BR-AntonioNeural", "+15%")] = 1
+                engine._tts_breaker_until[("pt-BR-AntonioNeural", "+15%")] = (
+                    time.monotonic() + 60.0
+                )
+            engine._warmup_thread = None
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch("audio.audio_engine.threading.Thread", _FakeThread):
+                engine.invalidate_tts_cache(restart_warmup=True)
+            self.assertEqual(len(created), 1)
+            self.assertTrue(created[0].started)
+            self.assertTrue(created[0].kwargs.get("restart"))
+            self.assertEqual(engine._tts_breaker_fails, {})
+            self.assertEqual(engine._tts_breaker_until, {})
+        finally:
+            engine._warmup_stop.clear()
+            engine._wake.close()
+
+    def test_warmup_finally_starts_pending_restart_cycle(self):
+        engine = AudioEngine(FakeConfig())
+        created: list = []
+        fake_stop = MagicMock()
+        fake_stop.wait.return_value = True  # sai no primeiro wait
+        fake_stop.is_set.return_value = False
+
+        class _FakeThread:
+            def __init__(self, target=None, args=(), kwargs=None, **_k):
+                self.kwargs = kwargs or {}
+                self.started = False
+                created.append(self)
+
+            def start(self):
+                self.started = True
+
+            def is_alive(self):
+                return False
+
+        try:
+            engine._warmup_restart_pending = True
+            with patch.object(engine, "_warmup_stop", fake_stop), \
+                    patch("audio.audio_engine.threading.Thread", _FakeThread):
+                engine._warmup_tts_cache()
+            self.assertEqual(len(created), 1)
+            self.assertTrue(created[0].started)
+            self.assertTrue(created[0].kwargs.get("restart"))
+            self.assertFalse(engine._warmup_restart_pending)
+        finally:
+            engine._warmup_stop.clear()
+            engine._wake.close()
+
+    def test_render_closes_stream_when_generation_changes(self):
+        engine = AudioEngine(FakeConfig())
+        closed = {"n": 0}
+        checks = {"n": 0}
+
+        class _FakeCommunicate:
+            def __init__(self, text, **kwargs):
+                pass
+
+            async def stream(self):
+                try:
+                    yield {"type": "audio", "data": b"a"}
+                    yield {"type": "audio", "data": b"b"}
+                finally:
+                    closed["n"] += 1
+
+        def _is_current(_generation):
+            checks["n"] += 1
+            return checks["n"] <= 2
+
+        try:
+            with patch("audio.audio_engine.edge_tts.Communicate", _FakeCommunicate), \
+                    patch.object(engine, "_is_current_tts", _is_current):
+                result = engine._render_sentence_mp3(
+                    "Frase.", [("pt-BR-AntonioNeural", "+0%")], "+0Hz",
+                    engine._tts_generation,
+                )
+            self.assertIsNone(result)
+            # ``aclosing`` fecha a WebSocket na saída antecipada (não fica p/ GC).
+            self.assertEqual(closed["n"], 1)
+        finally:
+            engine._shutdown_tts_loop()
+            engine._wake.close()
+
+    def test_tts_miss_log_reports_candidate_and_breaker_skip(self):
+        engine = AudioEngine(FakeConfig())
+        try:
+            with engine._tts_breaker_lock:
+                engine._tts_breaker_until[("pt-BR-AntonioNeural", "+0%")] = (
+                    time.monotonic() + 180.0
+                )
+
+            def _fake_render(*_a, **_k):
+                engine._tts_render_tls.winner = ("pt-BR-FranciscaNeural", "+0%")
+                return b"mp3"
+
+            with patch.object(engine, "_tts_cache_dir", lambda: None), \
+                    patch.object(engine, "_render_sentence_mp3", _fake_render), \
+                    patch.object(engine, "_decode_tts_bytes",
+                                 lambda _b: (np.zeros(240, dtype=np.int16), 24000)), \
+                    patch("audio.audio_engine.sd.play"), \
+                    patch("audio.audio_engine.sd.get_stream", return_value=None), \
+                    patch("audio.audio_engine.sd.stop"), \
+                    patch("sys.stdout", new_callable=io.StringIO) as out:
+                generation = engine._tts_generation + 1
+                engine._tts_generation = generation
+                engine._tts_busy.set()
+                engine._tts_thread("Uma frase curta.", False, generation, None)
+            log = out.getvalue()
+        finally:
+            engine._wake.close()
+        self.assertIn("cand=pt-BR-FranciscaNeural+0%", log)
+        self.assertIn("breaker=skip:pt-BR-AntonioNeural+0%", log)
+
+
+
 # Otimizações de latência v1.5.0: FastCommandRouter (volume/mídia/lock/energia)
 # ---------------------------------------------------------------------------- #
 class FastRouterNaturalLanguageExpansionTests(unittest.TestCase):
