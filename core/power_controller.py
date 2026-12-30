@@ -20,7 +20,28 @@ import time
 import unicodedata
 from dataclasses import dataclass
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTimer, Signal, Slot
+
+try:  # shiboken6 acompanha o PySide6; o fallback mantém o módulo importável.
+    import shiboken6
+except ImportError:  # pragma: no cover - PySide6 sempre traz shiboken6 junto
+    shiboken6 = None
+
+
+def _is_qt_object_valid(obj) -> bool:
+    """``True`` enquanto o objeto C++ por trás do wrapper Python existir.
+
+    Em thread worker o ``PowerController`` pode já ter sido destruído pelo
+    fechamento do app: tocar em sinal/QTimer de um objeto C++ morto é segfault
+    nativo (não é exceção Python). Sem ``shiboken6`` assume-se válido.
+    """
+    if shiboken6 is None:
+        return True
+    try:
+        return bool(shiboken6.isValid(obj))
+    except Exception:
+        return False
+
 
 CONFIRM_COOLDOWN_MS = 400
 CONFIRM_TIMEOUT_DEFAULT_SECONDS = 10.0
@@ -164,6 +185,19 @@ class PowerController(QObject):
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
 
+        # Identidade (Python puro) da thread que criou este QObject: QTimer,
+        # ``speak`` e ``trigger_listening`` só podem rodar nela. NUNCA usar
+        # QThread::currentThread para descobrir isso: chamado de uma
+        # ``threading.Thread`` (worker de STT ou ``BackseatPowerExec``) o Qt
+        # adota a thread e o wrapper do Shiboken pode ser finalizado no fim
+        # dela -> SIGSEGV nativo (exit 139 no CI Linux). Assume que o
+        # PowerController permanece na thread Qt em que foi criado (nenhum
+        # ``moveToThread`` é feito no projeto).
+        self._ui_thread_ident = threading.get_ident()
+        # Threads daemon de execução vivas (para o join determinístico do
+        # shutdown). Sempre acessadas sob ``self._lock``.
+        self._exec_threads: set[threading.Thread] = set()
+
         self._state = STATE_IDLE
         self._pending: PowerRequest | None = None
         self._scheduled_action: str | None = None
@@ -172,6 +206,9 @@ class PowerController(QObject):
         self._prompt_tts_generation: int | None = None
         self._token = 0
         self._closing = False
+        # ``True`` a partir de shutdown(): nenhum comando de UI/QTimer novo é
+        # aceito e nenhuma thread de execução é criada.
+        self._closed = False
         # Evento armado antes da fala de confirmação: a thread de execução espera
         # a fala terminar (teto CONFIRM_SPEECH_WAIT_SECONDS) antes de fechar apps.
         self._speech_wait_event: threading.Event | None = None
@@ -314,14 +351,31 @@ class PowerController(QObject):
     # Despacho thread-safe para a thread Qt (QTimer/áudio só lá)
     # ------------------------------------------------------------------ #
     def _post_ui(self, kind: str, payload=None) -> None:
-        """Executa comando de UI/timer na thread do QObject (nunca fora dela)."""
-        if QThread.currentThread() == self.thread():
+        """Executa comando de UI/timer na thread do QObject (nunca fora dela).
+
+        ``threading.get_ident()`` (Python puro) decide se o comando roda direto
+        ou é enfileirado; nenhuma API do Qt é chamada por thread worker além do
+        ``emit`` (``Qt.QueuedConnection``), o que evita o crash do
+        QThread::currentThread em threads ``threading.Thread``. Após
+        ``shutdown()`` — ou com o QObject C++ já destruído — o comando é
+        descartado em silêncio.
+        """
+        if self._closed or not _is_qt_object_valid(self):
+            return
+        if threading.get_ident() == self._ui_thread_ident:
             self._run_ui_command(kind, payload)
-        else:
-            self._ui_command.emit(kind, payload)
+            return
+        if QCoreApplication.instance() is None:
+            return  # app Qt já encerrado: não posta evento em Qt morto
+        self._ui_command.emit(kind, payload)
 
     @Slot(str, object)
     def _run_ui_command(self, kind: str, payload) -> None:
+        if self._closed and kind not in ("stop_all_timers", "stop_confirm_timers"):
+            # shutdown() já encerrou o controlador: comandos atrasados (de
+            # timers ou eventos enfileirados) são ignorados. Parar timers
+            # continua permitido e é idempotente.
+            return
         if kind == "stop_confirm_timers":
             self._cooldown_timer.stop()
             self._confirm_watchdog.stop()
@@ -587,12 +641,7 @@ class PowerController(QObject):
                 if action == "shutdown"
                 else "Confirmado. Fechando aplicativos e reiniciando o computador."
             )
-            threading.Thread(
-                target=self._execute_now,
-                args=(pending,),
-                daemon=True,
-                name="BackseatPowerExec",
-            ).start()
+            self._spawn_exec(pending)
             return
         self._post_ui("schedule", int(pending.delay_seconds))
         label = "Desligamento" if action == "shutdown" else "Reinício"
@@ -606,42 +655,68 @@ class PowerController(QObject):
             f"{format_duration_pt(pending.delay_seconds)}. {cancel_hint}"
         )
 
+    def _spawn_exec(self, pending: PowerRequest) -> bool:
+        """Cria e registra a thread daemon ``BackseatPowerExec``.
+
+        Sob ``self._lock`` para não correr com ``shutdown()``: depois de
+        fechado o controlador não cria mais thread nenhuma (nada é executado
+        após o shutdown do app) e a thread criada já entra em
+        ``self._exec_threads``, garantindo o ``join`` determinístico.
+        """
+        with self._lock:
+            if self._closed:
+                return False
+            thread = threading.Thread(
+                target=self._execute_now,
+                args=(pending,),
+                daemon=True,
+                name="BackseatPowerExec",
+            )
+            self._exec_threads.add(thread)
+            thread.start()
+        return True
+
     def _execute_now(self, pending: PowerRequest) -> None:
         """Executa fechamento gracioso + comando do SO (thread daemon)."""
-        action = pending.action
-        service = self._service
-        grace = self._grace_seconds()
-        ok = False
-        msg = ""
-        # Espera a fala "Confirmado..."/"Desligando agora." terminar (teto de
-        # 3.5s) para não cortar a confirmação nem desligar no meio do áudio.
-        self._wait_for_confirmation_speech()
-        self._release_speech_wait()
         try:
-            report = service.close_user_apps(grace)
-            remaining = list(getattr(report, "remaining", []) or [])
-            closed = int(getattr(report, "closed", 0) or 0)
-            if remaining:
-                shown = ", ".join(str(name) for name in remaining[:8])
-                print(
-                    f"[Power] Após {grace:.1f}s ainda abertos "
-                    f"({len(remaining)}): {shown}",
-                    flush=True,
-                )
+            action = pending.action
+            service = self._service
+            grace = self._grace_seconds()
+            ok = False
+            msg = ""
+            # Espera a fala "Confirmado..."/"Desligando agora." terminar (teto de
+            # 3.5s) para não cortar a confirmação nem desligar no meio do áudio.
+            self._wait_for_confirmation_speech()
+            self._release_speech_wait()
+            try:
+                report = service.close_user_apps(grace)
+                remaining = list(getattr(report, "remaining", []) or [])
+                closed = int(getattr(report, "closed", 0) or 0)
+                if remaining:
+                    shown = ", ".join(str(name) for name in remaining[:8])
+                    print(
+                        f"[Power] Após {grace:.1f}s ainda abertos "
+                        f"({len(remaining)}): {shown}",
+                        flush=True,
+                    )
+                else:
+                    print(f"[Power] Apps fechados graciosamente: {closed}", flush=True)
+                ok, msg = service.execute(action)
+            except Exception as exc:
+                ok, msg = False, f"erro inesperado: {exc}"
+            with self._lock:
+                if self._state == STATE_EXECUTING:
+                    self._state = STATE_IDLE
+            if ok:
+                print(f"[Power] Ação '{action}' despachada: {msg}", flush=True)
             else:
-                print(f"[Power] Apps fechados graciosamente: {closed}", flush=True)
-            ok, msg = service.execute(action)
-        except Exception as exc:
-            ok, msg = False, f"erro inesperado: {exc}"
-        with self._lock:
-            if self._state == STATE_EXECUTING:
-                self._state = STATE_IDLE
-        if ok:
-            print(f"[Power] Ação '{action}' despachada: {msg}", flush=True)
-        else:
-            print(f"[Power] Falha ao executar '{action}': {msg}", flush=True)
-            verb = "desligar" if action == "shutdown" else "reiniciar"
-            self._emit_speak(f"Não consegui {verb} o computador. {msg}")
+                print(f"[Power] Falha ao executar '{action}': {msg}", flush=True)
+                verb = "desligar" if action == "shutdown" else "reiniciar"
+                self._emit_speak(f"Não consegui {verb} o computador. {msg}")
+        finally:
+            # Sai do registro antes de a thread terminar (o shutdown faz join).
+            with self._lock:
+                self._exec_threads.discard(threading.current_thread())
 
     def _on_warn_fired(self) -> None:
         with self._lock:
@@ -672,12 +747,7 @@ class PowerController(QObject):
             self._emit_speak("Desligando o computador agora.")
         else:
             self._emit_speak("Reiniciando o computador agora.")
-        threading.Thread(
-            target=self._execute_now,
-            args=(pending,),
-            daemon=True,
-            name="BackseatPowerExec",
-        ).start()
+        self._spawn_exec(pending)
 
 
     # ------------------------------------------------------------------ #
@@ -724,7 +794,14 @@ class PowerController(QObject):
         )
 
     def shutdown(self) -> None:
-        """Encerramento do app: para timers e cancela agendamentos sem erro."""
+        """Encerramento do app: para timers, cancela agendamentos e drena threads.
+
+        Determinístico e livre de corrida: marca ``_closed`` sob lock (nenhuma
+        thread nova nasce a partir daqui), acorda quem espera a fala de
+        confirmação, para todos os timers e faz ``join`` das threads
+        ``BackseatPowerExec`` **fora** do lock (a thread de execução também
+        pega ``_lock`` no seu ``finally``).
+        """
         with self._lock:
             had_schedule = (
                 self._state == STATE_SCHEDULED and self._scheduled_action is not None
@@ -733,8 +810,20 @@ class PowerController(QObject):
             self._scheduled_action = None
             self._deadline_monotonic = 0.0
             self._closing = True
-        self._post_ui("stop_all_timers", None)
+            self._closed = True
+            threads = list(self._exec_threads)
+        # Acorda uma eventual espera pela fala "Confirmado..."/"Desligando
+        # agora." antes do join, para a execução sair rápido.
         self._release_speech_wait()
+        # Para os timers sem depender de _post_ui (que descarta tudo pós-_closed).
+        if threading.get_ident() == self._ui_thread_ident:
+            self._run_ui_command("stop_all_timers", None)
+        elif _is_qt_object_valid(self) and QCoreApplication.instance() is not None:
+            self._ui_command.emit("stop_all_timers", None)
+        current = threading.current_thread()
+        for thread in threads:
+            if thread is not current:
+                thread.join(timeout=1.5)
         if had_schedule:
             print("[Power] agendamento cancelado no fechamento do app", flush=True)
         else:

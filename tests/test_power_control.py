@@ -60,6 +60,18 @@ def _wait_until(condition, timeout: float = 3.0) -> bool:
     return bool(condition())
 
 
+def _shutdown_controller(controller) -> None:
+    """``shutdown()`` determinístico + dreno dos eventos Qt enfileirados.
+
+    O controlador recebe ``_ui_command`` postados por threads worker
+    (``BackseatVoiceCommand``/``BackseatPowerExec``). Drenar com
+    ``processEvents()`` logo após o ``shutdown()`` garante que nenhum evento
+    atrasado caia no teste seguinte (origem do SIGSEGV no CI Linux).
+    """
+    controller.shutdown()
+    APP.processEvents()
+
+
 class _FakeConfig:
     def __init__(self, **values):
         base = {
@@ -485,6 +497,10 @@ class PowerControllerStateMachineTests(unittest.TestCase):
     def setUp(self):
         self.now = 0.0
 
+    def tearDown(self):
+        # Drena eventos Qt enfileirados por threads worker antes do próximo teste.
+        APP.processEvents()
+
     def _make_controller(self, service=None, config=None, audio=None):
         service = service or _FakePowerService()
         config = config or _FakeConfig()
@@ -519,7 +535,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             )
             self.assertIn("não suportada", controller.request("format", 0))
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_prompt_completed_arms_cooldown_then_confirm_listen(self):
         controller, _service, audio, _spoken = self._make_controller(
@@ -549,7 +565,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertTrue(controller._confirm_watchdog.isActive())
             self.assertEqual(controller._confirm_watchdog.interval(), 10000)
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_stale_or_missing_generation_does_not_arm(self):
         controller, _service, _audio, _spoken = self._make_controller()
@@ -567,8 +583,8 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertFalse(other._cooldown_timer.isActive())
             self.assertEqual(audio2.trigger_calls, [])
         finally:
-            controller.shutdown()
-            other.shutdown()
+            _shutdown_controller(controller)
+            _shutdown_controller(other)
 
     def test_interrupt_cancels_pending_without_listening(self):
         controller, _service, audio, spoken = self._make_controller()
@@ -582,7 +598,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(audio.trigger_calls, [])
             self.assertEqual(spoken, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_on_interrupt_never_speaks_feedback(self):
         controller, service, audio, spoken = self._make_controller()
@@ -596,7 +612,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(audio.speak_calls, [])
             self.assertEqual(service.execute_calls, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_execute_waits_for_confirmation_speech_with_cap(self):
         service = _FakePowerService()
@@ -616,7 +632,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(service.execute_calls, ["shutdown"])
             self.assertTrue(any("Confirmado" in text for text in spoken))
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_execute_releases_immediately_when_speech_finishes(self):
         service = _FakePowerService()
@@ -632,7 +648,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1.0)
             self.assertEqual(service.execute_calls, ["shutdown"])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_arm_zero_generation_or_muted_cancels(self):
         controller, _service, audio, spoken = self._make_controller()
@@ -647,7 +663,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(controller.state, STATE_IDLE)
             self.assertTrue(any("mutado" in text for text in spoken))
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
 
     def test_handle_transcript_yes_executes_immediately(self):
@@ -667,7 +683,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertTrue(_wait_until(lambda: controller.state == STATE_IDLE))
             self.assertFalse(controller._confirm_watchdog.isActive())
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_handle_transcript_no_cancels(self):
         controller, service, _audio, spoken = self._make_controller()
@@ -679,7 +695,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertIn("Certo, desligamento cancelado.", spoken)
             self.assertFalse(controller._confirm_watchdog.isActive())
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_handle_transcript_ambiguous_none_and_empty(self):
         controller, service, audio, spoken = self._make_controller()
@@ -707,7 +723,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(controller.state, STATE_IDLE)
             self.assertEqual(service.execute_calls, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_handle_transcript_ignored_outside_awaiting_answer(self):
         controller, _service, _audio, _spoken = self._make_controller()
@@ -716,7 +732,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertFalse(controller.handle_transcript("Sim"))
             self.assertEqual(controller.state, STATE_WAITING_SPEECH)
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
 
     def test_yes_with_delay_schedules_and_cancel(self):
@@ -750,7 +766,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             )
             self.assertEqual(service.execute_calls, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_schedule_fired_executes(self):
         service = _FakePowerService()
@@ -767,7 +783,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             self.assertEqual(service.execute_calls, ["shutdown"])
             self.assertTrue(any("Desligando o computador agora" in t for t in spoken))
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_timeout_watchdog_cancels(self):
         controller, service, _audio, spoken = self._make_controller()
@@ -781,7 +797,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             )
             self.assertEqual(service.execute_calls, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_execute_failure_reports_real_error(self):
         service = _FakePowerService(ok=False)
@@ -798,7 +814,7 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             )
             self.assertTrue(_wait_until(lambda: controller.state == STATE_IDLE))
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
 
     def test_handle_transcript_from_worker_thread_is_thread_safe(self):
         controller, service, _audio, spoken = self._make_controller()
@@ -815,8 +831,78 @@ class PowerControllerStateMachineTests(unittest.TestCase):
             )
             self.assertEqual(service.execute_calls, [])
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
         APP.processEvents()
+
+    def test_post_ui_from_worker_thread_defers_qt_commands_to_process_events(self):
+        """``_post_ui`` de uma ``threading.Thread`` nunca toca QTimer na worker."""
+        controller, _service, _audio, _spoken = self._make_controller()
+        try:
+            self._to_awaiting_answer(controller)
+            self.assertTrue(controller._confirm_watchdog.isActive())
+            worker = threading.Thread(
+                target=lambda: controller._post_ui("stop_all_timers", None)
+            )
+            worker.start()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            # O comando ficou enfileirado: nada de QTimer.stop() fora da thread Qt.
+            self.assertTrue(controller._confirm_watchdog.isActive())
+            APP.processEvents()
+            self.assertFalse(controller._confirm_watchdog.isActive())
+        finally:
+            _shutdown_controller(controller)
+
+    def test_shutdown_joins_exec_threads_and_blocks_late_post_ui(self):
+        """``shutdown()`` faz join da execução em voo e ignora ``_post_ui`` tardio."""
+        release = threading.Event()
+
+        class _SlowService(_FakePowerService):
+            def close_user_apps(self, grace_seconds=4.0):
+                self.close_calls.append(grace_seconds)
+                release.wait(timeout=1.0)
+                return CloseReport(closed=0, remaining=[])
+
+        controller, service, _audio, spoken = self._make_controller(
+            service=_SlowService()
+        )
+        self._to_awaiting_answer(controller)
+        self.assertTrue(controller.handle_transcript("Sim"))
+        threads = list(controller._exec_threads)
+        self.assertEqual(len(threads), 1)
+        self.assertTrue(threads[0].is_alive())
+        release.set()
+        # shutdown() acorda a espera de fala, para timers e faz join fora do lock.
+        _shutdown_controller(controller)
+        self.assertFalse(threads[0].is_alive())
+        self.assertEqual(controller._exec_threads, set())
+        self.assertEqual(service.execute_calls, ["shutdown"])
+        # Comandos tardios depois do shutdown são descartados sem erro.
+        controller._post_ui("speak", "tarde demais")
+        controller._post_ui("stop_all_timers", None)
+        APP.processEvents()
+        self.assertNotIn("tarde demais", spoken)
+
+    def test_stress_worker_confirm_and_shutdown_no_crash(self):
+        """20 ciclos worker -> confirmação -> exec -> shutdown sem crash/vazamento."""
+        def _live_exec_threads():
+            return [t for t in threading.enumerate() if t.name == "BackseatPowerExec"]
+
+        for _ in range(20):
+            controller, service, _audio, _spoken = self._make_controller()
+            self._to_awaiting_answer(controller)
+            worker = threading.Thread(
+                target=lambda: controller.handle_transcript("Sim")
+            )
+            worker.start()
+            worker.join(timeout=2.0)
+            self.assertFalse(worker.is_alive())
+            controller.on_speech_finished()
+            self.assertTrue(_wait_until(lambda: bool(service.execute_calls)))
+            _shutdown_controller(controller)
+            self.assertEqual(service.execute_calls, ["shutdown"])
+            self.assertTrue(_wait_until(lambda: not _live_exec_threads()))
+        self.assertEqual(_live_exec_threads(), [])
 
     def test_typed_input_cancel_pending_and_shutdown_stops_scheduled(self):
         controller, service, _audio, spoken = self._make_controller()
@@ -829,13 +915,13 @@ class PowerControllerStateMachineTests(unittest.TestCase):
                 controller.cancel_pending("typed_input", speak_feedback=False)
             )
         finally:
-            controller.shutdown()
+            _shutdown_controller(controller)
         # Agendamento cancelado limpo no fechamento do app.
         controller2, service2, _audio2, _sp2 = self._make_controller()
         self._to_awaiting_answer(controller2, action="shutdown", delay=600)
         self.assertTrue(controller2.handle_transcript("Sim"))
         self.assertEqual(controller2.state, STATE_SCHEDULED)
-        controller2.shutdown()
+        _shutdown_controller(controller2)
         self.assertEqual(controller2.state, STATE_IDLE)
         self.assertFalse(controller2._schedule_timer.isActive())
         self.assertFalse(controller2._warn_timer.isActive())
@@ -848,6 +934,10 @@ class MainIntegrationPowerTests(unittest.TestCase):
 
     def setUp(self):
         self.now = 0.0
+
+    def tearDown(self):
+        # Drena eventos Qt enfileirados por threads worker antes do próximo teste.
+        APP.processEvents()
 
     def _awaiting_power_controller(self, action="shutdown", delay=0):
         service = _FakePowerService()
@@ -910,7 +1000,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertTrue(_wait_until(lambda: power.state == STATE_IDLE))
             self.assertTrue(_wait_until(lambda: audio.state == "idle"))
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_voice_confirmation_no_cancels_without_llm(self):
         power, service = self._awaiting_power_controller(action="restart", delay=600)
@@ -924,7 +1014,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertEqual(responses, [])
             self.assertEqual(service.execute_calls, [])
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
 
     def test_voice_confirmation_none_transcript_cancels(self):
@@ -941,7 +1031,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertTrue(_wait_until(lambda: audio.reset_captures >= 1))
             self.assertEqual(audio.state, "idle")
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_typed_input_cancels_pending_confirmation(self):
         power, service = self._awaiting_power_controller()
@@ -959,7 +1049,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertEqual(service.execute_calls, [])
             self.assertTrue(replies and "Confirmação por voz cancelada" in replies[0])
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_hotkey_cancels_pending_and_starts_listening(self):
         power, _service = self._awaiting_power_controller()
@@ -975,7 +1065,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertEqual(power.state, STATE_IDLE)
             self.assertEqual(audio.trigger_calls[-1]["origin"], "hotkey")
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_interrupt_requested_cancels_pending_confirmation(self):
         power, _service = self._awaiting_power_controller()
@@ -990,7 +1080,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertEqual(power.state, STATE_IDLE)
             self.assertEqual(fake._turn_id, 1)
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_on_brain_response_arms_prompt_without_follow_up(self):
         service = _FakePowerService()
@@ -1017,7 +1107,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             self.assertTrue(power._prompt_armed)
             self.assertEqual(power._prompt_tts_generation, 42)
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_on_brain_response_stealth_cancels_unarmed_prompt(self):
         service = _FakePowerService()
@@ -1041,7 +1131,7 @@ class MainIntegrationPowerTests(unittest.TestCase):
             BackseatController._on_brain_response(fake, "Tem certeza?", False)
             self.assertEqual(power.state, STATE_IDLE)
         finally:
-            power.shutdown()
+            _shutdown_controller(power)
 
     def test_power_speak_requested_uses_audio_without_follow_up(self):
         audio = _FakeAudio()

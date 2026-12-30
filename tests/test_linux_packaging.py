@@ -366,8 +366,11 @@ class BuildLinuxWorkflowTests(unittest.TestCase):
         # instalado e a suíte executada sob xvfb-run (mantendo Qt offscreen).
         self.assertIn("xvfb", self.linux_job)
         self.assertIn(
-            "xvfb-run -a python -m unittest discover -s tests", self.linux_job
+            "xvfb-run -a python -X faulthandler -m unittest discover -s tests -v",
+            self.linux_job,
         )
+        # Crash nativo (SIGSEGV) tem de sair com pilha Python no log do CI.
+        self.assertIn('PYTHONFAULTHANDLER: "1"', self.linux_job)
 
 
 if __name__ == "__main__":
