@@ -244,9 +244,9 @@ class ConfigRetrocompatTests(unittest.TestCase):
         self.assertEqual(cfg.get("vad_silence_seconds"), 1.0)
         self.assertEqual(cfg.get("notes_path"), "/home/usuario/Documents/BackseatAI_Notas.md")
         self.assertEqual(cfg.get("wake_word_aliases"), ["Ohana"])
-        # Deep-merge preserva o valor do usuário E mantém as rotinas default.
-        self.assertEqual(cfg.get("routines").get("modo foco"), [])
-        self.assertIn("modo estudo", cfg.get("routines"))
+        # v1.4.0: rotinas pré-feitas removidas e rotinas legadas (lista de
+        # passos) descartadas -> o config v1.2.0 carrega com a aba Rotinas VAZIA.
+        self.assertEqual(cfg.get("routines"), {})
         # Novas chaves preenchidas com os defaults (aparência idêntica à v1.2.0).
         self.assertEqual(cfg.get("ui_mode"), "island")
         self.assertEqual(cfg.get("island_color_primary"), "#09090B")

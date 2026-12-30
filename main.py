@@ -710,6 +710,14 @@ class BackseatController(QObject):
                 self.config.get("assistant_name", "BackseatAI"), resposta
             )
             self._print_perf()
+            # Stealth não fala: ``speak()`` retorna 0 sem passar por
+            # "speaking"/``speaking_finished``, então nada devolveria a UI ao
+            # ocioso e a sanfona ficaria presa em "processing" (pensando) até o
+            # usuário falar "pare". Espelha o ramo de ``skip_tts`` abaixo.
+            if getattr(self.audio, "state", "idle") == "processing":
+                self.audio._set_state("idle")
+            if getattr(self.audio, "state", "idle") != "speaking":
+                self.update_state.emit("idle")
             if prompt_pending:
                 # Sem fala não há confirmação por voz: cancela por segurança.
                 power.arm_prompt_generation(0)

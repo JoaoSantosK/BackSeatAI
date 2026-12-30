@@ -302,6 +302,37 @@ MUTED_ALERT_DARK = "#B91C1C"  # variação escura para fundos claros
 MUTED_ALERT_LIGHT = "#FCA5A5"  # variação clara para fundos escuros/vermelhos
 
 
+# --------------------------------------------------------------------------- #
+# QSS compartilhada pelos diálogos (Configurações e editor de rotina)
+# --------------------------------------------------------------------------- #
+#: Tema escuro de alto contraste (monochrome/neon) usado por
+#: ``ui/settings_dialog.SettingsDialog`` e ``ui/routine_dialog.RoutineEditorDialog``.
+#: String pura (sem Qt): pode ser importada por qualquer camada/teste.
+SETTINGS_DIALOG_QSS = (
+    "QDialog { background:#09090B; color:#E4E4E7; } "
+    "QTabWidget::pane { border:1px solid #2B2B33; background:#16161A; } "
+    "QTabBar::tab { background:#1E1E24; color:#A1A1AA; padding:8px 16px; margin-right:4px; "
+    "border-top-left-radius:6px; border-top-right-radius:6px; } "
+    "QTabBar::tab:selected { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } "
+    "QGroupBox { border:1px solid #2B2B33; border-radius:8px; margin-top:12px; padding-top:8px; } "
+    "QGroupBox::title { color:#E4E4E7; font-weight:bold; } "
+    "QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox, QSpinBox { background:#141418; "
+    "color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:4px; } "
+    "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, "
+    "QSpinBox:focus { border:1.5px solid #FFFFFF; } "
+    "QPushButton { background:#24242B; color:#E4E4E7; border:1px solid #2B2B33; "
+    "border-radius:5px; padding:6px 12px; } "
+    "QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; } "
+    "QPushButton:checked { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } "
+    "QPushButton:disabled { color:#6E6E7A; background:#16161A; border:1px dashed #2B2B33; } "
+    "QListWidget { background:#141418; color:#E4E4E7; border:1px solid #2B2B33; border-radius:6px; "
+    "padding:4px; } "
+    "QListWidget::item { padding:6px 8px; border-radius:4px; } "
+    "QListWidget::item:selected { background:#FFFFFF; color:#09090B; } "
+    "QCheckBox { color:#E4E4E7; }"
+)
+
+
 def muted_alert_color(primary_hex: str) -> str:
     """Cor de alerta (mic mutado) legível sobre ``primary_hex``.
 
