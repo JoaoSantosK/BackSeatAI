@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import sounddevice as sd
@@ -291,6 +292,17 @@ class SettingsDialog(QDialog):
         self.combo_voice_profile.currentIndexChanged.connect(self._sync_voice_profile)
         self.edt_voice_en = QLineEdit()
         f.addRow("Voz neural (edge-tts Inglês):", self.edt_voice_en)
+        self.spin_tts_rate = QSpinBox()
+        self.spin_tts_rate.setRange(-10, 30)
+        self.spin_tts_rate.setSingleStep(5)
+        self.spin_tts_rate.setSuffix("%")
+        self.spin_tts_rate.setToolTip(
+            "Ritmo da fala (edge-tts). +15% soa mais ágil; -10% mais pausado. "
+            "Alterar limpa o cache de voz e reaquece as frases fixas."
+        )
+        self.spin_tts_rate.valueChanged.connect(self._update_tts_rate_prefix)
+        self._update_tts_rate_prefix(0)
+        f.addRow("Velocidade da fala:", self.spin_tts_rate)
 
         voice_mode = QGroupBox("Wake Word e sensibilidade de voz")
         vf = QFormLayout(voice_mode)
@@ -929,6 +941,18 @@ class SettingsDialog(QDialog):
         if preset is not None:
             self.edt_voice.setText(preset["voice"])
 
+    def _update_tts_rate_prefix(self, value: int) -> None:
+        """Exibe sinal explícito no spinbox: ``+15%``, ``0%``, ``-5%``."""
+        self.spin_tts_rate.setPrefix("+" if int(value) > 0 else "")
+
+    @staticmethod
+    def _parse_tts_rate(value) -> int:
+        """Converte ``"+15%"`` em ``15`` (clampado na faixa do spinbox)."""
+        match = re.fullmatch(r"\s*([+-]?\d{1,3})\s*%?\s*", str(value or ""))
+        if not match:
+            return 15
+        return max(-10, min(30, int(match.group(1))))
+
     def _test_selected_voice(self) -> None:
         profile_id = self.combo_voice_profile.currentData()
         if profile_id:
@@ -1197,6 +1221,7 @@ class SettingsDialog(QDialog):
         self.combo_voice_profile.setCurrentIndex(max(0, self.combo_voice_profile.findData(saved_profile)))
         self._sync_voice_profile()
         self.edt_voice_en.setText(self.config.get("tts_voice_en", "en-US-AndrewNeural"))
+        self.spin_tts_rate.setValue(self._parse_tts_rate(self.config.get("tts_rate", "+15%")))
         saved_wake_engine = str(self.config.get("wake_word_engine", "vosk_grammar")).lower()
         if saved_wake_engine == "vosk":
             saved_wake_engine = "vosk_grammar"
@@ -1208,7 +1233,7 @@ class SettingsDialog(QDialog):
         self.combo_oww_model.setCurrentText(self.config.get("oww_builtin_model", "hey_jarvis"))
         self.spin_oww_threshold.setValue(float(self.config.get("oww_threshold", 0.50)))
         self.spin_vad_threshold.setValue(float(self.config.get("vad_threshold", 0.45)))
-        self.spin_vad_silence.setValue(max(0.5, float(self.config.get("vad_silence_seconds", 0.7))))
+        self.spin_vad_silence.setValue(max(0.40, float(self.config.get("vad_silence_seconds", 0.6))))
         self.spin_mic_sensitivity.setValue(float(self.config.get("mic_sensitivity", 1.0)))
         saved_device = self.config.get("input_device_index", None)
         self._saved_device_index = saved_device
@@ -1328,6 +1353,7 @@ class SettingsDialog(QDialog):
         self.config.set("tts_profile", self.combo_voice_profile.currentData() or "male_natural")
         self.config.set("tts_voice", self.edt_voice.text().strip() or "pt-BR-AntonioNeural")
         self.config.set("tts_voice_en", self.edt_voice_en.text().strip() or "en-US-AndrewNeural")
+        self.config.set("tts_rate", f"{int(self.spin_tts_rate.value()):+d}%")
         self.config.set("wake_word_engine", self.combo_wake_engine.currentData() or "vosk_grammar")
         self.config.set("oww_custom_model_path", self.edt_oww_custom.text().strip())
         self.config.set("oww_builtin_model", self.combo_oww_model.currentText())

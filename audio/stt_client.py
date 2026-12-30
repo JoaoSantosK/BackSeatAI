@@ -110,6 +110,48 @@ class GroqWhisperSTT:
                 return normalized[len(wake):].strip()
         return text.strip()
 
+    def _post_transcription(self, wav_bytes: bytes, model: str, api_key: str):
+        """POST multipart com 1 retry imediato em socket keep-alive morto.
+
+        Um keep-alive ocioso fechado pelo servidor provoca
+        ``requests.ConnectionError`` (``RemoteDisconnected``) antes do envio do
+        corpo: recriar a sessão e repetir 1x evita cair no fallback offline ou
+        no Gemini multimodal. Erros HTTP (400/401/403/429) NÃO são repetidos —
+        ``raise_for_status`` os converte em ``HTTPError`` e saem na hora.
+        """
+        data = {
+            "model": model,
+            "response_format": "json",
+            "temperature": "0",
+            "prompt": self._build_prompt(),
+            # PT-BR travado por padrão; só é liberado quando o usuário
+            # ativa explicitamente "Detectar idioma automaticamente".
+            **({} if self.config.get("stt_auto_language", False) else {"language": "pt"}),
+        }
+        for attempt in range(2):
+            try:
+                response = self._session.post(
+                    self.ENDPOINT,
+                    files={"file": ("command.wav", wav_bytes, "audio/wav")},
+                    data=data,
+                    timeout=15,
+                )
+                response.raise_for_status()
+                return response
+            except requests.HTTPError:
+                raise
+            except requests.ConnectionError as exc:
+                if attempt == 0:
+                    print(
+                        f"[Groq Whisper] Conexão caiu ({exc}); recriando sessão HTTP e repetindo 1x.",
+                        flush=True,
+                    )
+                    self._session = requests.Session()
+                    if api_key:
+                        self._session.headers.update({"Authorization": f"Bearer {api_key}"})
+                    continue
+                raise
+
     def transcribe(self, wav_bytes: bytes, fallback_offline: bool = True) -> str | None:
         api_key = str(self.config.get("groq_api_key", "")).strip()
         if not wav_bytes:
@@ -126,21 +168,7 @@ class GroqWhisperSTT:
         self._session.headers["Authorization"] = f"Bearer {api_key}"
         for model in models:
             try:
-                response = self._session.post(
-                    self.ENDPOINT,
-                    files={"file": ("command.wav", wav_bytes, "audio/wav")},
-                    data={
-                        "model": model,
-                        "response_format": "json",
-                        "temperature": "0",
-                        "prompt": self._build_prompt(),
-                        # PT-BR travado por padrão; só é liberado quando o usuário
-                        # ativa explicitamente "Detectar idioma automaticamente".
-                        **({} if self.config.get("stt_auto_language", False) else {"language": "pt"}),
-                    },
-                    timeout=15,
-                )
-                response.raise_for_status()
+                response = self._post_transcription(wav_bytes, model, api_key)
                 text = str(response.json().get("text", "")).strip()
                 normalized = text.casefold()
                 if not text or any(term in normalized for term in self._HALLUCINATIONS):

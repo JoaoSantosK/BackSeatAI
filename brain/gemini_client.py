@@ -237,6 +237,47 @@ class GeminiBrain:
             )
         self._history = sanitized_history
 
+    @staticmethod
+    def _is_real_user_turn(content) -> bool:
+        """True para mensagem de usuário real (nunca ``function_response``)."""
+        if getattr(content, "role", None) != "user":
+            return False
+        for part in getattr(content, "parts", None) or []:
+            if getattr(part, "function_response", None) is not None:
+                return False
+        return True
+
+    def _prune_history(self, max_turns: int = 8) -> None:
+        """Mantém apenas os últimos ``max_turns`` turnos completos.
+
+        Um turno começa numa mensagem de usuário real (``role == "user"`` sem
+        ``function_response``) e carrega tudo até o próximo usuário real —
+        inclusive ``model(function_call)`` + ``user(function_response)`` e a
+        resposta final. A poda nunca fatia esse par e garante que
+        ``self._history[0]`` seja sempre um usuário real (sem ``function_response``
+        órfão). ``_reuse_last_user_turn`` continua válido porque o último turno
+        é sempre preservado.
+        """
+        if not self._history:
+            return
+        starts = [
+            index
+            for index, content in enumerate(self._history)
+            if self._is_real_user_turn(content)
+        ]
+        if not starts:
+            # Estado degenerado (só function_response/model): limpa para não
+            # deixar órfãos na frente do histórico.
+            self._history = []
+            return
+        if starts[0] != 0:
+            # Prefixo anterior ao 1º usuário real é órfão (ex.: resposta de
+            # função sem pergunta correspondente).
+            self._history = self._history[starts[0]:]
+            starts = [index - starts[0] for index in starts]
+        if max_turns > 0 and len(starts) > max_turns:
+            self._history = self._history[starts[-max_turns]:]
+
     def _replace_audio_turn_with_fallback_text(self, text: str) -> bool:
         """Troca o payload do último turno de áudio pela transcrição sem remover o turno."""
         for index in range(len(self._history) - 1, -1, -1):
@@ -509,6 +550,7 @@ class GeminiBrain:
             return "Desculpe, ocorreu um erro inesperado ao consultar o Gemini."
         finally:
             self._strip_audio_from_history()
+            self._prune_history()
 
     # ------------------------------------------------------------------ #
     # API pública: texto

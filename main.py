@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QApplication
 
 from core.config_manager import ConfigManager, get_app_dir
 from core.os_adapter import OSAdapter
+from core.power_controller import PowerController
+from core.power_service import PowerService
 from core.hotkey_utils import normalize_hotkey_string
 from audio.audio_engine import AudioEngine, VOICE_PRESETS
 from audio.stt_client import STTRouter
@@ -40,6 +42,26 @@ from core.version import __version__ as CURRENT_VERSION
 # Cooldown curto (ms) após o término do TTS antes de reabrir o microfone no
 # follow-up, para não captar o eco residual da própria resposta.
 FOLLOW_UP_COOLDOWN_MS = 400
+
+
+def _power_controller_of(controller):
+    """``PowerController`` do controller (``None`` em fakes/legado de testes)."""
+    return getattr(controller, "power", None)
+
+
+def _cancel_pending_power_of(controller, reason: str) -> None:
+    """Cancela confirmação de energia pendente sem quebrar fakes parciais."""
+    power = getattr(controller, "power", None)
+    if power is None:
+        return
+    try:
+        if power.cancel_pending(reason, speak_feedback=False):
+            print(f"[Power] Confirmação pendente cancelada ({reason}).", flush=True)
+            update = getattr(controller, "update_response", None)
+            if update is not None:
+                update.emit("Confirmação de energia cancelada.")
+    except Exception as exc:  # nunca bloqueia nova escuta
+        print(f"[Power] Falha ao cancelar confirmação pendente: {exc}", flush=True)
 
 
 def _save_config_safe(config) -> None:
@@ -150,8 +172,12 @@ class BackseatController(QObject):
         # --- Skills ---
         self.timers = TimerManager()
         self.spotify = SpotifySkill(self.config, self.os)
+        # Controle de energia: confirmação obrigatória por voz + timer interno.
+        self.power_service = PowerService(config_manager=self.config)
+        self.power = PowerController(self.power_service, self.config, parent=self)
         self.tools = ToolsRegistry(
-            self.config, self.os, self.timers, self.spotify, brain=None
+            self.config, self.os, self.timers, self.spotify, brain=None,
+            power_controller=self.power,
         )
         self.tools.set_stealth_callback(self._on_stealth_changed)
         self.fast_router = FastCommandRouter(self.tools, self.config)
@@ -162,7 +188,13 @@ class BackseatController(QObject):
 
         # --- Audio ---
         self.audio = AudioEngine(self.config)
+        # AudioEngine só existe depois do PowerController (que é usado pelo
+        # ToolsRegistry/FastCommandRouter); conecta agora.
+        self.power.set_audio(self.audio)
         self.stt = STTRouter(self.config)
+        # Assinatura voz/ritmo aplicada: se mudar em Configurações, o cache de
+        # TTS (cuja chave inclui voz+rate+pitch) é invalidado e reaquecido.
+        self._applied_tts_signature = self._tts_signature()
 
         # --- UI ---
         self.sidebar = SidebarWindow(self.config, self.os)
@@ -229,6 +261,12 @@ class BackseatController(QObject):
         self.audio.follow_up_open_requested.connect(self._schedule_follow_up)
         self.audio.interrupt_requested.connect(self._on_interrupt_requested)
         self.audio.first_audio_played.connect(self._on_first_audio_played)
+        # Confirmação de energia: fim REAL do TTS da pergunta → escuta de 10 s.
+        self.audio.speaking_completed.connect(self.power.on_prompt_completed)
+        # Fim de qualquer fala (inclusive cancelada/erro) libera a execução que
+        # aguardava a frase "Confirmado.../Desligando agora." (com teto de 3.5s).
+        self.audio.speaking_finished.connect(self.power.on_speech_finished)
+        self.power.speak_requested.connect(self._on_power_speak_requested)
 
         self.timers.alert_triggered.connect(self._on_timer_alert)
 
@@ -436,20 +474,36 @@ class BackseatController(QObject):
     # ------------------------------------------------------------------ #
     # Processamento de comando (voz ou texto)
     # ------------------------------------------------------------------ #
+    def _power_controller(self):
+        """``PowerController`` (ausente em fakes/legado de testes)."""
+        return _power_controller_of(self)
+
+    def _cancel_pending_power(self, reason: str) -> None:
+        """Cancela confirmação de energia pendente ao abrir nova escuta."""
+        _cancel_pending_power_of(self, reason)
+
     def _on_command_voice(self, text: str) -> None:
         if text == "__HOTKEY__":
+            _cancel_pending_power_of(self, "hotkey")
             self.audio.trigger_listening(is_follow_up=False, origin="hotkey")
             return
         if text == "__MIC__":
+            _cancel_pending_power_of(self, "mic_button")
             self.audio.trigger_listening(is_follow_up=False, origin="ui")
             return
         self._process_command(text)
 
-    def _on_audio_command_captured(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+    def _on_audio_command_captured(self, wav_payload, fallback_text: str = "") -> None:
         """Inicia a transcrição no worker, sem enviar wake-word isolada ao modelo."""
-        self._process_audio_command(wav_bytes, fallback_text)
+        self._process_audio_command(wav_payload, fallback_text)
 
-    def _process_audio_command(self, wav_bytes: bytes, fallback_text: str = "") -> None:
+    def _process_audio_command(self, wav_payload, fallback_text: str = "") -> None:
+        """Processa o comando de voz capturado.
+
+        ``wav_payload`` pode ser o PCM int16 bruto entregue por
+        ``AudioEngine._finish_capture`` (pré-processado aqui, no worker) ou um
+        WAV ``bytes`` já pronto (chamadores legados/testes) — retrocompatível.
+        """
         self._last_command_text = ""
         self._last_command_typed = False
         self.update_state.emit("processing")
@@ -458,18 +512,51 @@ class BackseatController(QObject):
             BackseatController._busy = True
             turn_id = self._turn_id
             command_start = time.perf_counter()
+            prep_ms = 0.0
             stt_ms = 0.0
             router_ms = 0.0
             llm_ms = 0.0
             tool_exec_ms = 0.0
             llm_attempts = 0
             skip_tts = False
+            wav_bytes = b""
             try:
+                if isinstance(wav_payload, (bytes, bytearray, memoryview)):
+                    wav_bytes = bytes(wav_payload)
+                else:
+                    # Noise reduction + passa-alta + ganho + padding + WAV saem
+                    # da thread de captura e passam a ser medidos aqui.
+                    prep_start = time.perf_counter()
+                    try:
+                        wav_bytes = self.audio.prepare_wav_for_stt(wav_payload) or b""
+                    except Exception as prep_exc:
+                        print(f"[Audio] Falha no pré-processamento do áudio: {prep_exc}", flush=True)
+                        wav_bytes = b""
+                    prep_ms = (time.perf_counter() - prep_start) * 1000.0
+                    if wav_bytes:
+                        # Gravação de debug em best-effort, já fora da captura.
+                        try:
+                            self.audio._save_debug_capture(wav_bytes)
+                        except Exception:
+                            pass
                 stt_start = time.perf_counter()
                 transcript = self.stt.transcribe(wav_bytes)
                 stt_ms = (time.perf_counter() - stt_start) * 1000.0
                 if transcript is not None:
                     transcript = self.stt.clean_transcript(transcript)
+                    power = _power_controller_of(self)
+                    if power is not None and power.awaiting_answer():
+                        # Resposta da confirmação de energia: NUNCA vai ao
+                        # FastCommandRouter nem ao Gemini (parser estrito).
+                        consumed = power.handle_transcript(transcript or "")
+                        if transcript:
+                            self._last_command_text = transcript.strip()
+                            self.update_response.emit(f"Você: {transcript.strip()}")
+                        if self.audio.state == "processing":
+                            self.audio._set_state("idle")
+                            self.audio._reset_capture()
+                        if consumed:
+                            return
                     if not transcript:
                         print("[BackseatAI] Apenas wake word detectada, ignorando.", flush=True)
                         self.audio._set_state("idle")
@@ -493,6 +580,15 @@ class BackseatController(QObject):
                         llm_attempts = int(self.brain._last_metrics.get("attempts", 0))
                         tool_exec_ms = float(self.brain._last_metrics.get("tool_exec_ms", 0.0))
                 elif transcript is None:
+                    power = _power_controller_of(self)
+                    if power is not None and power.awaiting_answer():
+                        # Sem transcrição durante a confirmação (ex.: STT
+                        # multimodal/desligado): cancela por segurança.
+                        power.handle_transcript(None)
+                        if self.audio.state == "processing":
+                            self.audio._set_state("idle")
+                            self.audio._reset_capture()
+                        return
                     route_start = time.perf_counter()
                     if (self.config.get("stt_provider", "auto") in {"auto", "deepgram", "groq", "gemini_audio"}
                             or self.config.get("use_multimodal_audio", True)) and str(self.config.get("gemini_api_key", "")).strip():
@@ -513,6 +609,7 @@ class BackseatController(QObject):
                 BackseatController._busy = False
                 self._perf_metrics = {
                     "vad_ms": float(getattr(self.audio, "_last_vad_ms", 0.0)),
+                    "prep_ms": prep_ms,
                     "encode_ms": float(getattr(self.audio, "_last_audio_encode_ms", 0.0)),
                     "stt_ms": stt_ms,
                     "route_ms": router_ms,
@@ -530,12 +627,25 @@ class BackseatController(QObject):
 
     def _process_command(self, user_text: str) -> None:
         if user_text == "__HOTKEY__":
+            _cancel_pending_power_of(self, "hotkey")
             self.audio.trigger_listening(is_follow_up=False, origin="hotkey")
             return
         if user_text == "__MIC__":
+            _cancel_pending_power_of(self, "mic_button")
             self.audio.trigger_listening(is_follow_up=False, origin="ui")
             return
         if not user_text:
+            return
+        power = _power_controller_of(self)
+        if power is not None and power.cancel_pending("typed_input", speak_feedback=False):
+            # Confirmação de energia é obrigatoriamente por VOZ: texto digitado
+            # cancela por segurança (e nunca é interpretado como "sim").
+            self.update_response.emit(f"Você: {user_text}")
+            self._on_brain_response(
+                "Confirmação por voz cancelada. Se ainda quiser desligar ou "
+                "reiniciar, peça novamente.",
+                False,
+            )
             return
         self.audio._last_audio_encode_ms = 0.0
         self._last_command_text = user_text
@@ -593,20 +703,44 @@ class BackseatController(QObject):
             self.sidebar.show_log()
         self._last_command_typed = False
         stealth = bool(self.config.get("stealth_mode", False))
+        power = _power_controller_of(self)
+        prompt_pending = power is not None and power.has_unarmed_prompt()
         if stealth:
             self.notify_tray.emit(
                 self.config.get("assistant_name", "BackseatAI"), resposta
             )
             self._print_perf()
+            if prompt_pending:
+                # Sem fala não há confirmação por voz: cancela por segurança.
+                power.arm_prompt_generation(0)
         elif not skip_tts:
-            self.audio.speak(
-                resposta,
-                open_follow_up=bool(self.config.get("follow_up_enabled", False)),
+            # Durante a pergunta de confirmação de energia o follow-up fica
+            # desligado: quem abre a escuta (10 s, sem wake-word) é o
+            # PowerController, via speaking_completed.
+            open_follow_up = (
+                bool(self.config.get("follow_up_enabled", False)) and not prompt_pending
             )
+            generation = self.audio.speak(resposta, open_follow_up=open_follow_up)
+            if prompt_pending:
+                power.arm_prompt_generation(generation)
         else:
             self._print_perf()
+            if prompt_pending:
+                power.arm_prompt_generation(0)
             if self.audio.state != "speaking":
                 self.update_state.emit("idle")
+
+    def _on_power_speak_requested(self, text: str) -> None:
+        """Falas curtas do controle de energia (feedback/agendamento/erro)."""
+        if not text:
+            return
+        self.update_response.emit(text)
+        if self.config.get("stealth_mode", False):
+            self.notify_tray.emit(
+                self.config.get("assistant_name", "BackseatAI"), text
+            )
+            return
+        self.audio.speak(text, open_follow_up=False)
 
     def _test_voice_profile(self, profile_id: str) -> None:
         if profile_id not in VOICE_PRESETS:
@@ -639,6 +773,12 @@ class BackseatController(QObject):
         """
         self._turn_id += 1
         self._follow_up_timer.stop()
+        power = _power_controller_of(self)
+        if power is not None:
+            try:
+                power.on_interrupt()
+            except Exception as exc:
+                print(f"[Power] Falha ao cancelar confirmação no barge-in: {exc}", flush=True)
         print("[BackseatAI] Interrupção: resposta em voo descartada.", flush=True)
         self.update_state.emit("idle")
 
@@ -650,11 +790,19 @@ class BackseatController(QObject):
             return
         self._perf_metrics = {}
         total = f"{total_to_audio_ms:.0f}ms" if total_to_audio_ms is not None else "n/a"
+        audio = getattr(self, "audio", None)
+        tts_attempts = int(getattr(audio, "_last_tts_attempts", 0) or 0)
+        tts_retry_ms = float(getattr(audio, "_last_tts_retry_ms", 0.0) or 0.0)
+        tts_detail = f"tts_attempts={tts_attempts}"
+        if tts_retry_ms > 0:
+            tts_detail += f"/retry={tts_retry_ms:.0f}ms"
         print(
-            f"[Perf] vad={metrics.get('vad_ms', 0.0):.0f}ms | encode={metrics.get('encode_ms', 0.0):.0f}ms | "
+            f"[Perf] vad={metrics.get('vad_ms', 0.0):.0f}ms | prep={metrics.get('prep_ms', 0.0):.0f}ms | "
+            f"encode={metrics.get('encode_ms', 0.0):.0f}ms | "
             f"stt={metrics.get('stt_ms', 0.0):.0f}ms | route={metrics.get('route_ms', 0.0):.0f}ms | "
             f"llm={metrics.get('llm_ms', 0.0):.0f}ms | tool={metrics.get('tool_exec_ms', 0.0):.0f}ms | "
-            f"tts_ttfa={tts_ttfa_ms:.0f}ms | total_to_audio={total} | tts_cache={tts_cache}",
+            f"tts_ttfa={tts_ttfa_ms:.0f}ms | total_to_audio={total} | tts_cache={tts_cache} | "
+            f"{tts_detail}",
             flush=True,
         )
 
@@ -673,6 +821,9 @@ class BackseatController(QObject):
     def _follow_up_stop(self) -> None:
         if not self.config.get("follow_up_enabled", False):
             return
+        power = _power_controller_of(self)
+        if power is not None and power.awaiting_confirmation():
+            return  # a escuta de confirmação é exclusiva do PowerController
         self.audio.trigger_listening(is_follow_up=True, origin="follow_up")
 
     def _schedule_follow_up(self, seconds: int = 0) -> None:
@@ -712,6 +863,14 @@ class BackseatController(QObject):
     # ------------------------------------------------------------------ #
     # Aplicacao de configuracoes (salvo no SettingsDialog)
     # ------------------------------------------------------------------ #
+    def _tts_signature(self) -> tuple[str, str, str]:
+        """Identidade da voz/ritmo aplicados (chave do cache de TTS)."""
+        return (
+            str(self.config.get("tts_voice", "") or ""),
+            str(self.config.get("tts_profile", "") or ""),
+            str(self.config.get("tts_rate", "") or ""),
+        )
+
     def apply_settings(self) -> None:
         name = self.config.get("assistant_name", "BackseatAI")
         self.app.setApplicationName(name)
@@ -722,6 +881,13 @@ class BackseatController(QObject):
         self.spotify.reset_client()
         self.audio.reload_engines()
         self._reload_hotkeys()
+        tts_signature = self._tts_signature()
+        if tts_signature != self._applied_tts_signature:
+            self._applied_tts_signature = tts_signature
+            try:
+                self.audio.invalidate_tts_cache(restart_warmup=True)
+            except Exception as exc:
+                print(f"[Audio] Falha ao invalidar o cache de TTS: {exc}", flush=True)
         if self.config.get("stealth_mode", False):
             self.audio.cancel_tts()
         self.sidebar.apply_settings()
@@ -864,6 +1030,12 @@ class BackseatController(QObject):
         except Exception:
             pass
         try:
+            power = _power_controller_of(self)
+            if power is not None:
+                power.shutdown()
+        except Exception:
+            pass
+        try:
             self.audio.stop()
         except Exception:
             pass
@@ -981,6 +1153,12 @@ class BackseatController(QObject):
             if self._hotkeys is not None:
                 self._hotkeys.stop()
             self.timers.shutdown()
+            try:
+                power = _power_controller_of(self)
+                if power is not None:
+                    power.shutdown()
+            except Exception:
+                pass
             self.audio.stop()
             if self._hotkey_thread is not None and self._hotkey_thread.is_alive():
                 self._hotkey_thread.join(timeout=1.0)

@@ -124,12 +124,20 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "manual_listen_hotkey": "<ctrl>+<space>",
     "follow_up_enabled": False,
     "follow_up_seconds": 6,
+    # Controle de energia (v1.4.0): confirmação por voz obrigatória, janela de
+    # resposta e período de graça para fechar apps do usuário antes do SO.
+    "power_confirm_timeout_seconds": 10,
+    "power_app_grace_seconds": 4,
+    "power_close_terminal_apps": False,
+    # Fecha também apps de bandeja (sem janela mapeada) por allowlist estrita,
+    # sempre com SIGTERM (Linux) / WM_CLOSE nas janelas do PID (Windows).
+    "power_close_tray_apps": True,
     "tts_profile": "male_natural",
     "tts_voice": "pt-BR-AntonioNeural",
     "tts_voice_en": "en-US-AndrewNeural",
-    # Ritmo da fala (edge-tts). +10% deixa a resposta perceptivelmente mais ágil
-    # mantendo boa inteligibilidade em PT-BR.
-    "tts_rate": "+10%",
+    # Ritmo da fala (edge-tts). +15% deixa a resposta perceptivelmente mais ágil
+    # mantendo boa inteligibilidade em PT-BR (configurável na UI de Configurações).
+    "tts_rate": "+15%",
     "gemini_api_key": "",
     "gemini_model": "gemini-3.5-flash-lite",
     "gemini_fallback_models": [],
@@ -148,9 +156,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "oww_threshold": 0.35,
     "vad_threshold": 0.30,
     # Silêncio necessário (s) para confirmar o fim da fala. Reduzido de 1.15s
-    # para 0.7s: maior ganho de latência sem cortar comandos (o pre-roll de
+    # para 0.6s: maior ganho de latência sem cortar comandos (o pre-roll de
     # 450 ms e a cauda de 250 ms preservam o começo/fim da fala).
-    "vad_silence_seconds": 0.7,
+    "vad_silence_seconds": 0.6,
     # Interrupção (barge-in): durante o raciocínio/TTS o microfone continua
     # ativo apenas para detectar stop-words diretas e a wake word.
     "barge_in_enabled": True,

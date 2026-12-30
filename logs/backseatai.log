@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/home/kaizen/Documentos/GitHub/BackSeatAI/main.py", line 768, in _on_first_audio_played
+    def _on_first_audio_played(self, ttfa_ms: int, cache: str) -> None:
+    
+KeyboardInterrupt
+
+Traceback (most recent call last):
+  File "/home/kaizen/Documentos/GitHub/BackSeatAI/ui/sidebar.py", line 758, in eventFilter
+    def eventFilter(self, obj, event) -> bool:
+    
+KeyboardInterrupt
+
