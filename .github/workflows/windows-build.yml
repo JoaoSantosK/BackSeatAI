@@ -149,6 +149,9 @@ jobs:
     env:
       PYTHONUTF8: "1"
       QT_QPA_PLATFORM: offscreen
+      # Pilha Python no SIGSEGV (sem isto um crash nativo no step de testes
+      # vira só "Segmentation fault (core dumped)" sem nenhum rastro).
+      PYTHONFAULTHANDLER: "1"
 
     steps:
       - name: Checkout
@@ -202,8 +205,9 @@ jobs:
       - name: Run unit tests
         # pynput precisa de um servidor X mesmo com o Qt em offscreen; o runner
         # ubuntu-22.04 é headless, então subimos um display virtual via xvfb-run.
-        # QT_QPA_PLATFORM=offscreen já vem do env do job.
-        run: xvfb-run -a python -m unittest discover -s tests
+        # QT_QPA_PLATFORM=offscreen já vem do env do job. '-v' nomeia cada teste
+        # e '-X faulthandler' imprime a pilha Python em caso de crash nativo.
+        run: xvfb-run -a python -X faulthandler -m unittest discover -s tests -v
 
       - name: Resolve version
         id: version
