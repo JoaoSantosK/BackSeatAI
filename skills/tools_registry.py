@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 from google.genai import types
 
 from core.os_adapter import SystemAudioError
+from skills.routine_runner import RoutineRunner
 from skills.text_normalizer import canonicalize_app_name
 
 
@@ -396,37 +397,20 @@ class ToolsRegistry:
         return f"Modo silencioso {'ativado' if enabled else 'desativado'}."
 
     # ------------------------------------------------------------------ #
-    # 20. Executar rotina
+    # 20. Executar rotina (motor 100% offline, schema v2)
     # ------------------------------------------------------------------ #
     def run_routine(self, routine_name: str) -> str:
-        """Executa uma rotina cadastrada (passos sequenciais: open_app, open_workspace, play_spotify, start_pomodoro, web_search)."""
-        routines = self.config.get("routines", {})
-        steps = routines.get(routine_name)
-        if not steps:
-            return f"Rotina '{routine_name}' não encontrada."
-        results = []
-        for step in steps:
-            action = step.get("action", "")
-            if action == "open_app":
-                results.append(self.open_application(step.get("app_name", "")))
-            elif action == "open_workspace":
-                results.append(self.open_workspace(step.get("workspace_name", ""), step.get("ide", "vscode")))
-            elif action == "play_spotify":
-                # Sem ``search_type`` explícito no JSON, deixa o SpotifySkill
-                # detectar automaticamente (ex.: "supremacy playlist" -> playlist).
-                results.append(self.play_spotify(step.get("query", ""), step.get("search_type") or ""))
-            elif action == "start_pomodoro":
-                results.append(self.control_pomodoro(
-                    "start",
-                    step.get("focus_minutes", 50),
-                    step.get("break_minutes", 10),
-                    step.get("cycles", 4),
-                ))
-            elif action == "web_search":
-                results.append(self.web_search(step.get("query", ""), step.get("engine", "google")))
-            else:
-                results.append(f"Passo desconhecido na rotina: {action}")
-        return "Rotina executada: " + " | ".join(results)
+        """Executa uma rotina do usuário (apps + abas) sem depender de Gemini/LLM.
+
+        Delega a ``skills.routine_runner.RoutineRunner``: abre os apps e manda
+        as abas para o 1º navegador listado nos Apps (em lote, 1 processo) e
+        devolve um relatório curto e tolerante a falhas.
+        """
+        runner = getattr(self, "_routine_runner", None)
+        if runner is None:
+            runner = RoutineRunner(self.config, self.os)
+            self._routine_runner = runner
+        return runner.run(routine_name)
 
     # ------------------------------------------------------------------ #
     # Declaracoes para o Gemini (Function Calling)
@@ -638,14 +622,10 @@ class ToolsRegistry:
                     required=["enabled"],
                 ),
             ),
-            types.FunctionDeclaration(
-                name="run_routine",
-                description="Executa uma rotina cadastrada (passos sequenciais: open_app, open_workspace, play_spotify, start_pomodoro, web_search).",
-                parameters=types.Schema(
-                    type=types.Type.OBJECT,
-                    properties={"routine_name": types.Schema(type=types.Type.STRING, description="nome da rotina")},
-                    required=["routine_name"],
-                ),
-            ),
         ]
+        # ``run_routine`` NÃO é declarada ao Gemini (v1.4.0): as rotinas são
+        # ativadas localmente e 100% offline pelo FastCommandRouter
+        # (``skills/routines.match_routine_name``) e executadas por
+        # ``skills/routine_runner.RoutineRunner``. A função continua registrada
+        # em ``_register_functions`` para compatibilidade.
         return [types.Tool(function_declarations=declarations)]

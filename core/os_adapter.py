@@ -235,9 +235,20 @@ class OSAdapter:
     # ------------------------------------------------------------------ #
     def _canonical_app_key(self, app_name: str) -> str:
         name = canonicalize_app_name(app_name)
-        if name not in {"chrome", "vscode", "spotify", "intellij", "dbeaver", "pycharm", "pgadmin", "discord", "firefox"}:
+        if name not in {
+            "chrome", "vscode", "spotify", "intellij", "dbeaver", "pycharm", "pgadmin",
+            "discord", "firefox", "edge", "brave", "opera", "vivaldi",
+        }:
             name = canonicalize_app_name(app_name, self._discovered_app_names())
-        aliases = {"vs code": "vscode", "code": "vscode", "visual studio": "vscode", "pgadmin 4": "pgadmin"}
+        aliases = {
+            "vs code": "vscode", "code": "vscode", "visual studio": "vscode", "pgadmin 4": "pgadmin",
+            # Navegadores (v1.4.0): apelidos falados/executáveis -> chave canônica.
+            "google chrome": "chrome", "google chrome stable": "chrome", "chromium": "chrome",
+            "chromium browser": "chrome",
+            "microsoft edge": "edge", "msedge": "edge", "microsoft edge stable": "edge",
+            "brave browser": "brave", "brave browser stable": "brave",
+            "vivaldi stable": "vivaldi",
+        }
         return aliases.get(name, name)
 
     def _discovered_app_names(self) -> list[str]:
@@ -307,6 +318,10 @@ class OSAdapter:
         executables = {
             "chrome": ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"],
             "firefox": ["firefox"],
+            "edge": ["microsoft-edge", "microsoft-edge-stable"],
+            "brave": ["brave-browser", "brave-browser-stable", "brave"],
+            "opera": ["opera"],
+            "vivaldi": ["vivaldi", "vivaldi-stable"],
             "vscode": ["code", "code-insiders"],
             "intellij": ["idea", "intellij-idea-community", "intellij-idea-ultimate"],
             "pycharm": ["pycharm", "pycharm-community"],
@@ -318,6 +333,10 @@ class OSAdapter:
         flatpaks = {
             "chrome": ["com.google.Chrome", "org.chromium.Chromium"],
             "firefox": ["org.mozilla.firefox"],
+            "edge": ["com.microsoft.Edge"],
+            "brave": ["com.brave.Browser"],
+            "opera": ["com.opera.opera"],
+            "vivaldi": ["com.vivaldi.Vivaldi"],
             "vscode": ["com.visualstudio.code"],
             "intellij": ["com.jetbrains.IntelliJ-IDEA-Community", "com.jetbrains.IntelliJ-IDEA-Ultimate"],
             "pycharm": ["com.jetbrains.PyCharm-Community", "com.jetbrains.PyCharm-Professional"],
@@ -386,6 +405,8 @@ class OSAdapter:
 
             name_terms = {
                 "chrome": ("google chrome", "chromium"), "firefox": ("firefox",),
+                "edge": ("microsoft edge", "msedge"), "brave": ("brave",),
+                "opera": ("opera",), "vivaldi": ("vivaldi",),
                 "vscode": ("visual studio code", "visual studio code - insiders"),
                 "intellij": ("intellij idea",), "pycharm": ("pycharm",),
                 "dbeaver": ("dbeaver",), "pgadmin": ("pgadmin",),
@@ -402,6 +423,8 @@ class OSAdapter:
                     candidates.append((entry["argv"], "Flatpak" if is_flatpak else ".desktop"))
             preferred_ids = {
                 "chrome": "com.google.Chrome", "firefox": "org.mozilla.firefox",
+                "edge": "com.microsoft.Edge", "brave": "com.brave.Browser",
+                "opera": "com.opera.opera", "vivaldi": "com.vivaldi.Vivaldi",
                 "vscode": "com.visualstudio.code", "intellij": "com.jetbrains.IntelliJ-IDEA-Community",
                 "pycharm": "com.jetbrains.PyCharm-Community", "dbeaver": "io.dbeaver.DBeaverCommunity",
                 "pgadmin": "org.pgadmin.pgadmin4", "spotify": "com.spotify.Client",
@@ -431,7 +454,9 @@ class OSAdapter:
                  Path(os.environ.get("LOCALAPPDATA", ""))]
         filenames = {"vscode": {"code.exe"}, "intellij": {"idea64.exe"}, "pycharm": {"pycharm64.exe"},
                      "dbeaver": {"dbeaver.exe"}, "pgadmin": {"pgadmin4.exe"}, "firefox": {"firefox.exe"},
-                     "chrome": {"chrome.exe"}, "spotify": {"spotify.exe"}, "discord": {"discord.exe"}}
+                     "chrome": {"chrome.exe"}, "edge": {"msedge.exe"}, "brave": {"brave.exe"},
+                     "opera": {"opera.exe"}, "vivaldi": {"vivaldi.exe"},
+                     "spotify": {"spotify.exe"}, "discord": {"discord.exe"}}
         found: list[str] = []
         for root in roots:
             if not root.is_dir():
@@ -445,7 +470,14 @@ class OSAdapter:
         return found
 
     def launch_app(self, app_name: str) -> bool:
-        argv, method = self.resolve_app_command(app_name)
+        # Caminho livre vindo da aba Rotinas (ex.: "/usr/bin/code",
+        # "C:\\...\\msedge.exe"): aceita direto quando o arquivo existe.
+        raw_name = str(app_name or "").strip()
+        direct = Path(raw_name) if raw_name else None
+        if direct is not None and direct.is_file():
+            argv, method = [str(direct)], "path"
+        else:
+            argv, method = self.resolve_app_command(app_name)
         if not argv:
             return False
         if method == "start-menu" and sys.platform == "win32":
@@ -692,6 +724,88 @@ class OSAdapter:
                 webbrowser.open(url)
         except Exception:
             webbrowser.open(url)
+
+    @staticmethod
+    def _detached_kwargs() -> dict[str, Any]:
+        """Flags de processo desacoplado (compartilhado por ``launch_app``/``open_urls``)."""
+        kwargs: dict[str, Any] = {"close_fds": True}
+        if sys.platform.startswith("linux"):
+            kwargs["start_new_session"] = True
+        elif sys.platform == "win32":
+            kwargs["creationflags"] = (
+                subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            )
+        return kwargs
+
+    @staticmethod
+    def _is_direct_executable(argv: list[str] | None, method: str | None = None) -> bool:
+        """Indica se ``argv`` aceita URLs como argumentos (1 processo, N abas).
+
+        Aceita executáveis reais (``.exe``/binário no PATH/arquivo existente) e
+        ``flatpak run <app_id>``. **Rejeita** atalhos ``.lnk``/``start-menu`` e
+        lançadores que não repassam múltiplas URLs (``cmd /c start``, ``env``,
+        ``gtk-launch``, ``xdg-open``...) — nesses casos o runner usa o fallback
+        ``open_url`` aba por aba.
+        """
+        if not argv:
+            return False
+        program = str(argv[0] or "")
+        name = Path(program.replace("\\", "/")).name.casefold()
+        if not name or method == "start-menu" or name.endswith(".lnk"):
+            return False
+        if name in {
+            "cmd", "cmd.exe", "start", "start.exe", "env", "sh", "bash", "zsh",
+            "gtk-launch", "gio", "xdg-open", "open", "explorer", "explorer.exe",
+        }:
+            return False
+        if name == "flatpak":
+            return len(argv) >= 3 and argv[1] == "run"
+        if name.endswith(".exe"):
+            return True
+        return Path(program).is_file() or bool(shutil.which(program))
+
+    def _resolve_browser_argv(self, browser: str) -> tuple[list[str] | None, str]:
+        """Resolve o navegador para um ``argv`` que aceita URLs como argumento."""
+        argv, method = self.resolve_app_command(browser)
+        if argv and self._is_direct_executable(argv, method):
+            return list(argv), method or ""
+        # ``resolve_app_command`` pode ter caído num atalho .lnk do Windows ou
+        # num lançador que não repassa URLs: procura o executável real.
+        key = self._canonical_app_key(browser)
+        if sys.platform == "win32":
+            for binary in self._windows_app_paths(key):
+                if Path(binary).is_file():
+                    return [str(binary)], "installation"
+        for executable in self._app_candidates(key)[0]:
+            found = executable if Path(executable).is_file() else shutil.which(executable)
+            if found:
+                return [str(found)], "PATH"
+        return None, ""
+
+    def open_urls(self, urls: list[str], browser: str | None = None) -> tuple[bool, str]:
+        """Abre várias URLs em **um único processo** do navegador informado.
+
+        Retorna ``(ok, detalhe)``: ``True`` quando o lote foi despachado (o
+        navegador abre todas as abas na mesma janela/instância) e ``False``
+        quando não há executável direto utilizável — o chamador
+        (``skills/routine_runner.py``) decide o fallback para :meth:`open_url`.
+        Nunca usa atalho ``.lnk`` nem ``cmd /c start`` como host das URLs.
+        """
+        clean_urls = [str(url).strip() for url in (urls or []) if str(url).strip()]
+        if not clean_urls:
+            return True, ""
+        program = str(browser or "").strip()
+        if not program:
+            return False, "Nenhum navegador informado."
+        argv, method = self._resolve_browser_argv(program)
+        if not argv:
+            return False, f"Não encontrei executável de navegador para '{program}'."
+        try:
+            subprocess.Popen(list(argv) + clean_urls, **self._detached_kwargs())
+            return True, method
+        except (OSError, ValueError) as exc:
+            print(f"[OS] Falha ao abrir abas em '{program}': {exc}", flush=True)
+            return False, str(exc)
 
     def web_search(self, query: str, engine: str = "google") -> None:
         from urllib.parse import quote

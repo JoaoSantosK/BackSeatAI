@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -46,6 +48,7 @@ from core.hotkey_utils import (
     qkeyevent_to_pynput_hotkey,
 )
 from ui.tray import load_assistant_icon
+from ui.routine_dialog import RoutineEditorDialog
 from audio.audio_engine import VOICE_PRESETS
 from core.config_manager import CUSTOM_COLOR_SLOTS_COUNT
 from core.version import __version__ as APP_VERSION
@@ -54,9 +57,11 @@ from core.theme import (
     DEFAULT_PRIMARY_COLOR,
     DEFAULT_SECONDARY_COLOR,
     DEFAULT_UI_MODE,
+    SETTINGS_DIALOG_QSS,
     VALID_UI_MODES,
     normalize_hex_color,
 )
+from skills.routines import normalize_routines
 
 
 class HotkeyCaptureEdit(QLineEdit):
@@ -150,7 +155,7 @@ class SettingsDialog(QDialog):
         self.input_devices_loaded.connect(self._populate_input_devices)
         self.setWindowTitle("Configurações - BackseatAI")
         self.setMinimumSize(680, 560)
-        self.setStyleSheet("QDialog { background:#09090B; color:#E4E4E7; } QTabWidget::pane { border:1px solid #2B2B33; background:#16161A; } QTabBar::tab { background:#1E1E24; color:#A1A1AA; padding:8px 16px; margin-right:4px; border-top-left-radius:6px; border-top-right-radius:6px; } QTabBar::tab:selected { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QGroupBox { border:1px solid #2B2B33; border-radius:8px; margin-top:12px; padding-top:8px; } QGroupBox::title { color:#E4E4E7; font-weight:bold; } QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox, QSpinBox { background:#141418; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:4px; } QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus { border:1.5px solid #FFFFFF; } QPushButton { background:#24242B; color:#E4E4E7; border:1px solid #2B2B33; border-radius:5px; padding:6px 12px; } QPushButton:hover { background:#FFFFFF; color:#09090B; border-color:#FFFFFF; } QPushButton:checked { background:#FFFFFF; color:#09090B; border:1px solid #FFFFFF; } QCheckBox { color:#E4E4E7; }")
+        self.setStyleSheet(SETTINGS_DIALOG_QSS)
         self._build_ui()
         self._load_into_ui()
 
@@ -1148,17 +1153,146 @@ class SettingsDialog(QDialog):
 
     def _build_rotinas(self) -> None:
         v = QVBoxLayout(self._tab_rotinas)
-        grp = QGroupBox("Rotinas / Macros (JSON)")
-        f = QFormLayout(grp)
-        self._configure_form(f)
-        self.edt_routines = QPlainTextEdit()
-        self.edt_routines.setMaximumHeight(260)
-        self.edt_routines.setPlaceholderText(
-            '{\n  "modo estudo": [\n    {"action": "open_app", "app_name": "vscode"},\n    {"action": "play_spotify", "query": "lofi beats study"}\n  ]\n}'
+        grp = QGroupBox("Rotinas")
+        g = QVBoxLayout(grp)
+        self.lbl_routines_hint = QLabel(
+            "Crie rotinas com apps e abas/sites e ative pela voz (ex.: "
+            '"ativa o modo Estudo"). O 1º navegador listado nos Apps abre as abas.'
         )
-        f.addRow("routines:", self.edt_routines)
+        self.lbl_routines_hint.setStyleSheet("color:#A1A1AA; font-size:11px;")
+        self.lbl_routines_hint.setWordWrap(True)
+        g.addWidget(self.lbl_routines_hint)
+
+        self.list_routines = QListWidget()
+        self.list_routines.setMinimumHeight(220)
+        self.list_routines.itemSelectionChanged.connect(self._refresh_routine_buttons)
+        self.list_routines.itemDoubleClicked.connect(lambda *_: self._edit_routine())
+        g.addWidget(self.list_routines)
+
+        row = QHBoxLayout()
+        self.btn_new_routine = QPushButton("Nova Rotina")
+        self.btn_new_routine.clicked.connect(self._new_routine)
+        self.btn_edit_routine = QPushButton("Editar")
+        self.btn_edit_routine.clicked.connect(self._edit_routine)
+        self.btn_delete_routine = QPushButton("Excluir")
+        self.btn_delete_routine.clicked.connect(self._delete_routine)
+        for button in (self.btn_new_routine, self.btn_edit_routine, self.btn_delete_routine):
+            button.setCursor(Qt.PointingHandCursor)
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        row.addWidget(self.btn_new_routine)
+        row.addWidget(self.btn_edit_routine)
+        row.addWidget(self.btn_delete_routine)
+        row.addStretch()
+        g.addLayout(row)
+
         v.addWidget(grp)
         v.addStretch()
+        # Rascunho em memória: só vai para o ``config`` no ``_on_save``.
+        self._routines_draft = normalize_routines(self.config.get("routines", {}))
+        self._refresh_routines_list()
+
+    # ------------------------------------------------------------------ #
+    # Aba Rotinas: lista + popup de criacao/edicao
+    # ------------------------------------------------------------------ #
+    def _routine_app_suggestions(self) -> list[str]:
+        """Apps/navegadores descobertos para popular o seletor do popup."""
+        suggestions: list[str] = []
+        discover = getattr(self.os, "_discovered_app_names", None)
+        if callable(discover):
+            try:
+                suggestions.extend(str(name) for name in (discover() or []))
+            except Exception:
+                pass
+        apps_cfg = self.config.get("apps", {}) or {}
+        if isinstance(apps_cfg, dict):
+            suggestions.extend(str(key) for key in apps_cfg.keys())
+        return suggestions
+
+    @staticmethod
+    def _routine_item_label(name: str, data: dict) -> str:
+        apps = len(data.get("apps") or [])
+        tabs = len(data.get("tabs") or [])
+        return f"{name} — {apps} app{'s' if apps != 1 else ''}, {tabs} aba{'s' if tabs != 1 else ''}"
+
+    def _refresh_routines_list(self) -> None:
+        """Redesenha a lista a partir de ``self._routines_draft``."""
+        selected = self._selected_routine_name()
+        self.list_routines.clear()
+        for name, data in (self._routines_draft or {}).items():
+            item = QListWidgetItem(self._routine_item_label(name, data))
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            self.list_routines.addItem(item)
+        if selected:
+            self._select_routine(selected)
+        self._refresh_routine_buttons()
+
+    def _selected_routine_name(self) -> str:
+        item = self.list_routines.currentItem() if hasattr(self, "list_routines") else None
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _select_routine(self, name: str) -> None:
+        for index in range(self.list_routines.count()):
+            item = self.list_routines.item(index)
+            if str(item.data(Qt.ItemDataRole.UserRole) or "") == name:
+                self.list_routines.setCurrentItem(item)
+                return
+
+    def _refresh_routine_buttons(self) -> None:
+        has_selection = bool(self._selected_routine_name())
+        self.btn_edit_routine.setEnabled(has_selection)
+        self.btn_delete_routine.setEnabled(has_selection)
+
+    def _new_routine(self) -> None:
+        self._open_routine_editor(name="", data=None)
+
+    def _edit_routine(self) -> None:
+        name = self._selected_routine_name()
+        if not name or name not in (self._routines_draft or {}):
+            return
+        self._open_routine_editor(name=name, data=self._routines_draft[name])
+
+    def _open_routine_editor(self, name: str, data: dict | None) -> None:
+        """Abre o popup (modal) e aplica o resultado no rascunho em memória."""
+        dialog = RoutineEditorDialog(
+            self,
+            name=name,
+            data=data,
+            existing_names=list((self._routines_draft or {}).keys()),
+            app_suggestions=self._routine_app_suggestions(),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        new_name = dialog.routine_name()
+        if not new_name:
+            return
+        draft = dict(self._routines_draft or {})
+        if name and name != new_name:
+            draft.pop(name, None)
+        draft[new_name] = dialog.routine_data()
+        self._routines_draft = normalize_routines(draft)
+        self._refresh_routines_list()
+        self._select_routine(new_name)
+
+    def _delete_routine(self) -> None:
+        name = self._selected_routine_name()
+        if not name or name not in (self._routines_draft or {}):
+            return
+        from PySide6.QtWidgets import QMessageBox
+
+        answer = QMessageBox.question(
+            self,
+            "Excluir rotina",
+            f'Excluir a rotina "{name}"?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._routines_draft.pop(name, None)
+        self._refresh_routines_list()
 
     # ------------------------------------------------------------------ #
     # Acoes da aba Geral
@@ -1269,7 +1403,8 @@ class SettingsDialog(QDialog):
 
         self.edt_apps.setPlainText(json.dumps(self.config.get("apps", {}), indent=2, ensure_ascii=False))
         self.edt_workspaces.setPlainText(json.dumps(self.config.get("workspaces", {}), indent=2, ensure_ascii=False))
-        self.edt_routines.setPlainText(json.dumps(self.config.get("routines", {}), indent=2, ensure_ascii=False))
+        self._routines_draft = normalize_routines(self.config.get("routines", {}))
+        self._refresh_routines_list()
         self._loading = False
 
     def _reload_style_controls(self) -> None:
@@ -1305,6 +1440,10 @@ class SettingsDialog(QDialog):
         try:
             self._snapshot_originals()
             self._reload_style_controls()
+            # A aba Rotinas vive num rascunho em memória: recarrega do config
+            # persistido para a lista nunca ficar defasada na reabertura.
+            self._routines_draft = normalize_routines(self.config.get("routines", {}))
+            self._refresh_routines_list()
         finally:
             self._loading = False
 
@@ -1316,7 +1455,6 @@ class SettingsDialog(QDialog):
         for key, widget in (
             ("apps", self.edt_apps),
             ("workspaces", self.edt_workspaces),
-            ("routines", self.edt_routines),
         ):
             texto = widget.toPlainText().strip()
             if texto:
@@ -1387,7 +1525,9 @@ class SettingsDialog(QDialog):
         })
         self.config.set("apps", json.loads(self.edt_apps.toPlainText() or "{}"))
         self.config.set("workspaces", json.loads(self.edt_workspaces.toPlainText() or "{}"))
-        self.config.set("routines", json.loads(self.edt_routines.toPlainText() or "{}"))
+        # Rotinas (schema v2): rascunho da aba Rotinas, já normalizado (máx. 8
+        # apps / 6 abas, sem entradas vazias e sem rotinas legadas).
+        self.config.set("routines", normalize_routines(self._routines_draft or {}))
 
         self.setEnabled(False)
         autostart_enabled = bool(self.chk_autostart.isChecked())

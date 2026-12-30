@@ -42,7 +42,7 @@ DIRECT_RETURN_TOOLS = {
     "play_spotify", "take_screenshot", "control_system_audio",
     "toggle_microphone_mute", "set_stealth_mode", "create_timer", "cancel_timer",
     "control_stopwatch", "control_pomodoro", "save_quick_note", "web_search",
-    "run_routine", "get_current_datetime",
+    "get_current_datetime",
 }
 
 

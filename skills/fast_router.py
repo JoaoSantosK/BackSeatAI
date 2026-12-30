@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import ast
-import difflib
 import math
 import operator
 import re
 import unicodedata
 from urllib.parse import urlparse
 
+from skills.routines import (
+    COMMON_SITES,
+    ROUTINE_PREFIX_RE,
+    match_routine_name,
+    strip_conversational_prefixes,
+)
 from skills.text_normalizer import (
     OPEN_INTENT_RE,
     is_known_game,
@@ -155,34 +160,9 @@ _UNARY_OPERATORS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
 # Atalhos para sites muito usados: "abrir youtube", "abre o gmail" etc. são
 # resolvidos localmente (sem Gemini) abrindo a URL diretamente. As chaves estão
-# na forma normalizada (sem acentos, minúsculas).
-_COMMON_SITES = {
-    "youtube": "https://www.youtube.com",
-    "google": "https://www.google.com",
-    "gmail": "https://mail.google.com",
-    "github": "https://github.com",
-    "whatsapp": "https://web.whatsapp.com",
-    "whats": "https://web.whatsapp.com",
-    "facebook": "https://www.facebook.com",
-    "instagram": "https://www.instagram.com",
-    "twitter": "https://twitter.com",
-    "x": "https://twitter.com",
-    "netflix": "https://www.netflix.com",
-    "twitch": "https://www.twitch.tv",
-    "linkedin": "https://www.linkedin.com",
-    "reddit": "https://www.reddit.com",
-    "discord": "https://discord.com/app",
-    "spotify web": "https://open.spotify.com",
-    "telegram": "https://web.telegram.org",
-    "steam": "https://store.steampowered.com",
-    "chatgpt": "https://chat.openai.com",
-    "gemini": "https://gemini.google.com",
-    "maps": "https://maps.google.com",
-    "drive": "https://drive.google.com",
-    "outlook": "https://outlook.live.com",
-    "amazon": "https://www.amazon.com",
-    "mercado livre": "https://www.mercadolivre.com.br",
-}
+# na forma normalizada (sem acentos, minúsculas). Fonte ÚNICA do mapa:
+# ``skills/routines.py`` (compartilhado com o campo Aba/Site das rotinas).
+_COMMON_SITES = COMMON_SITES
 
 # ""abre/abrir/abra/... [o|a|no|na] <site>"" -> captura o alvo do site.
 _COMMON_SITE_INTENT_RE = re.compile(
@@ -198,21 +178,8 @@ _SITE_TRAILING_COURTESY_RE = re.compile(
 # Prefixos conversacionais em PT-BR (já sem acentos), removidos em camadas
 # antes de comparar o comando com o nome de uma rotina. Inclui cortesias,
 # pedidos indiretos e verbos de ação ("ativi", "inicia", "liga", "roda"...).
-_ROUTINE_PREFIX_RE = re.compile(
-    r"^(?:"
-    r"eu quero que voce|quero que voce|voce pode|vc pode|voc pode|"
-    r"eu quero|quero|pode|por favor|favor|"
-    r"ative|ativa|ativar|ativ|"
-    r"inicie|inicia|iniciar|"
-    r"ligue|liga|ligar|"
-    r"rode|roda|rodar|"
-    r"execute|executa|executar|"
-    r"cola|coloca|colocar|"
-    r"entro|entre|entra|entrar|"
-    r"abri|abre|abra|abrir|"
-    r"nos|nas|no|na|os|as|o|a|um|uma|meu|minha"
-    r")\b[\s,]*"
-)
+# Fonte ÚNICA: ``skills/routines.py`` (compartilhado com o matcher offline).
+_ROUTINE_PREFIX_RE = ROUTINE_PREFIX_RE
 
 
 def _normalize_phrase(text: str) -> str:
@@ -336,12 +303,7 @@ def parse_ptbr_duration(text: str) -> int | None:
 
 def _strip_conversational_prefixes(text: str) -> str:
     """Remove, em camadas, verbos/cortesias iniciais de um comando PT-BR."""
-    cleaned = text
-    previous = None
-    while cleaned and cleaned != previous:
-        previous = cleaned
-        cleaned = _ROUTINE_PREFIX_RE.sub("", cleaned).strip()
-    return cleaned
+    return strip_conversational_prefixes(text)
 
 
 def _safe_calculate(expression: str) -> int | float | None:
@@ -553,11 +515,11 @@ class FastCommandRouter:
     # Rotinas cadastradas em config["routines"]
     # ------------------------------------------------------------------ #
     def _detect_routine(self, command: str) -> str | None:
-        """Detecta um pedido de rotina em linguagem natural PT-BR.
+        """Detecta um pedido de rotina em linguagem natural PT-BR (100% offline).
 
-        Compara o comando normalizado e sem prefixos conversacionais
-        ("eu quero que você", "pode", "ativa", "roda"...) contra o nome
-        normalizado de cada rotina cadastrada em ``config["routines"]``.
+        A comparação (exato -> sufixo seguro -> fuzzy não ambíguo, com guarda de
+        perguntas livres) vive em ``skills/routines.py``; aqui só entram o texto
+        normalizado do comando e as chaves de ``config["routines"]``.
 
         Retorna a chave exata presente no ``config`` (ex.: ``"modo estudo"``)
         ou ``None`` quando não houver match inequívoco.
@@ -567,45 +529,7 @@ class FastCommandRouter:
         routines = self.config.get("routines", {}) or {}
         if not isinstance(routines, dict) or not routines:
             return None
-
-        cleaned = _strip_conversational_prefixes(_normalize_phrase(self.normalize(command)))
-        if not cleaned:
-            return None
-
-        # Chaves normalizadas (ex.: "modo_estudo" -> "modo estudo").
-        normalized_keys: list[tuple[str, str]] = []
-        for key in routines:
-            norm_key = _normalize_phrase(key)
-            if norm_key:
-                normalized_keys.append((key, norm_key))
-        if not normalized_keys:
-            return None
-
-        # 1) Match exato.
-        for key, norm_key in normalized_keys:
-            if cleaned == norm_key:
-                return key
-
-        # 2) Sufixo claro: comando termina com o nome da rotina.
-        for key, norm_key in normalized_keys:
-            if cleaned.endswith(" " + norm_key):
-                return key
-
-        # 3) Fuzzy seguro e não ambíguo (>= 0.85 com margem clara do 2º).
-        best_key = None
-        best_ratio = 0.0
-        second_ratio = 0.0
-        for key, norm_key in normalized_keys:
-            ratio = difflib.SequenceMatcher(None, cleaned, norm_key).ratio()
-            if ratio > best_ratio:
-                second_ratio = best_ratio
-                best_ratio = ratio
-                best_key = key
-            elif ratio > second_ratio:
-                second_ratio = ratio
-        if best_ratio >= 0.85 and (best_ratio - second_ratio) >= 0.05:
-            return best_key
-        return None
+        return match_routine_name(self.normalize(command), list(routines.keys()))
 
     # ------------------------------------------------------------------ #
     # Sites comuns (atalhos locais)

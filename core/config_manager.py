@@ -14,6 +14,7 @@ from core.theme import (
     normalize_hex_color,
 )
 from core.geometry import validate_custom_position
+from skills.routines import normalize_routines
 
 
 def get_app_dir() -> str:
@@ -186,18 +187,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # têm prioridade sobre a descoberta automática (Steam/Epic/Heroic/Lutris/Riot...).
     "games": {},
     "workspaces": {},
-    "routines": {
-        "modo estudo": [
-            {"action": "open_app", "app_name": "vscode"},
-            {"action": "open_app", "app_name": "dbeaver"},
-            {"action": "play_spotify", "query": "lofi beats study"},
-            {"action": "start_pomodoro", "focus_minutes": 50, "break_minutes": 10, "cycles": 1},
-        ],
-        "modo foco": [
-            {"action": "open_app", "app_name": "vscode"},
-            {"action": "start_pomodoro", "focus_minutes": 25, "break_minutes": 5, "cycles": 1},
-        ],
-    },
+    # Rotinas (v1.4.0, schema v2): lista 100% do usuário, criada na aba Rotinas.
+    # Formato: {"Estudo": {"apps": ["firefox", "vscode"], "tabs": ["netflix"]}}
+    # — máx. 8 apps e 6 abas por rotina (ver ``skills/routines.py``). Começa
+    # VAZIA de propósito: nenhuma rotina pré-feita é herdada, e ``load()``
+    # descarta as rotinas legadas (lista de passos) de configs antigos.
+    "routines": {},
 }
 
 
@@ -237,6 +232,11 @@ class ConfigManager:
         self._config["island_custom_position"] = validate_custom_position(
             self._config.get("island_custom_position")
         )
+        # Rotinas (v1.4.0, schema v2): normaliza SEMPRE em memória — descarta
+        # rotinas legadas (valores em lista de passos), limita a 8 apps / 6 abas
+        # e remove entradas vazias. Nunca grava em disco aqui: o arquivo é
+        # limpo no próximo ``save()`` (ex.: ao salvar Configurações).
+        self._config["routines"] = normalize_routines(self._config.get("routines"))
         # Formato visual: apenas "island" ou "drip"; qualquer outro valor cai
         # para "island" (retrocompatível com config.json da v1.2.0).
         if self._config.get("ui_mode") not in VALID_UI_MODES:
