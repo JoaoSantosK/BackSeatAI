@@ -31,6 +31,20 @@ from skills.routines import (
 TAB_PACING_SECONDS = 0.15
 
 
+def _log_event(message: str) -> None:
+    """``[Routine]`` no stdout **e** no ``logs/backseatai.log`` (sem segredos)."""
+    try:
+        print(message, flush=True)
+    except Exception:
+        pass
+    try:
+        from core.win_runtime import append_log_line  # noqa: PLC0415
+
+        append_log_line(message)
+    except Exception:
+        pass
+
+
 def _short_list(items: list[str], limit: int = 3) -> str:
     """Lista curta para o relatório falado (até ``limit`` itens + contagem)."""
     shown = [str(item) for item in items[:limit] if str(item).strip()]
@@ -49,10 +63,14 @@ class RoutineRunner:
         config,
         os_adapter,
         sleep: Callable[[float], None] = time.sleep,
+        game_launcher=None,
     ) -> None:
         self.config = config
         self.os = os_adapter
         self._sleep = sleep
+        # Injeção opcional de um launcher de jogos (``core.game_launcher`` ou
+        # adapter equivalente). Sem ele, usa ``os_adapter.launch_game``.
+        self._game_launcher = game_launcher
 
     # ------------------------------------------------------------------ #
     # API pública
@@ -74,8 +92,10 @@ class RoutineRunner:
             url = resolve_tab_url(tab)
             if url:
                 urls.append(url)
+                _log_event(f"[Routine] aba '{tab}' -> {url}")
             else:
                 invalid_tabs.append(tab)
+                _log_event(f"[Routine] aba '{tab}': inválida (ignorada)")
 
         browser_indices = [index for index, app in enumerate(apps) if is_browser_app(app)]
         failed_apps: list[str] = []
@@ -90,6 +110,9 @@ class RoutineRunner:
                 result = self._open_urls(urls, apps[index])
                 if result is True:
                     tab_host_index = index
+                    _log_event(
+                        f"[Routine] {len(urls)} aba(s) -> navegador '{apps[index]}'"
+                    )
                     break
                 if result is None:
                     # Adaptador sem ``open_urls`` (legado/fake): não culpa o
@@ -119,6 +142,7 @@ class RoutineRunner:
             for position, url in enumerate(urls):
                 if not self._open_url(url):
                     failed_open.append(url)
+                    _log_event(f"[Routine] aba '{url}': falhou")
                 if position < len(urls) - 1:
                     try:
                         self._sleep(TAB_PACING_SECONDS)
@@ -126,13 +150,15 @@ class RoutineRunner:
                         pass
 
         opened_tabs = len(urls) - len(failed_open)
-        return self._report(
+        report = self._report(
             name,
             launched,
             failed_apps,
             invalid_tabs + failed_open,
             opened_tabs,
         )
+        _log_event(f"[Routine] rotina '{name}': {report}")
+        return report
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -146,14 +172,47 @@ class RoutineRunner:
             return {}
 
     def _launch_app(self, app: str) -> bool:
+        """Abre um app da rotina com fallback para jogos/launchers instalados."""
         launcher = getattr(self.os, "launch_app", None)
-        if not callable(launcher):
+        if callable(launcher):
+            try:
+                if bool(launcher(app)):
+                    _log_event(f"[Routine] app '{app}': aberto")
+                    return True
+            except Exception as exc:
+                _log_event(f"[Rotina] Falha ao abrir app '{app}': {exc}")
+        if self._launch_game(app):
+            _log_event(f"[Routine] app '{app}': aberto como jogo/launcher")
+            return True
+        _log_event(f"[Routine] app '{app}': não encontrado")
+        return False
+
+    def _launch_game(self, app: str) -> bool:
+        """Fallback: tratar o item da rotina como jogo/launcher (Epic/Steam...)."""
+        launcher = self._game_launcher
+        if launcher is not None:
+            for attr in ("launch", "launch_game"):
+                method = getattr(launcher, attr, None)
+                if callable(method):
+                    return self._call_game_launcher(method, app)
+            if callable(launcher):
+                return self._call_game_launcher(launcher, app)
             return False
+        os_launcher = getattr(self.os, "launch_game", None)
+        if not callable(os_launcher):
+            return False
+        return self._call_game_launcher(os_launcher, app)
+
+    @staticmethod
+    def _call_game_launcher(method, app: str) -> bool:
         try:
-            return bool(launcher(app))
+            result = method(app)
         except Exception as exc:
-            print(f"[Rotina] Falha ao abrir app '{app}': {exc}", flush=True)
+            _log_event(f"[Rotina] Falha no jogo/launcher '{app}': {exc}")
             return False
+        if isinstance(result, tuple):
+            return bool(result[0]) if result else False
+        return bool(result)
 
     def _open_urls(self, urls: list[str], browser: str) -> bool | None:
         """Lote de abas no navegador informado (1 processo).
@@ -168,7 +227,7 @@ class RoutineRunner:
         try:
             result = opener(list(urls), browser=browser)
         except Exception as exc:
-            print(f"[Rotina] Falha no lote de abas em '{browser}': {exc}", flush=True)
+            _log_event(f"[Rotina] Falha no lote de abas em '{browser}': {exc}")
             return False
         if isinstance(result, tuple):
             return bool(result[0]) if result else False
@@ -182,7 +241,7 @@ class RoutineRunner:
             opener(url)
             return True
         except Exception as exc:
-            print(f"[Rotina] Falha ao abrir aba '{url}': {exc}", flush=True)
+            _log_event(f"[Rotina] Falha ao abrir aba '{url}': {exc}")
             return False
 
     @staticmethod

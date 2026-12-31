@@ -127,6 +127,25 @@ def _install_dev_excepthook() -> None:
     sys.excepthook = _dev_excepthook
 
 
+def _log_event(message: str) -> None:
+    """``[FastPath]``/telemetria: stdout (quando existe) **e** ``logs/backseatai.log``.
+
+    Garante rastro persistente da execução real (build ``--windowed`` não tem
+    console). Nunca deve receber chaves/segredos — só eventos operacionais.
+    """
+    try:
+        if sys.stdout is not None:
+            print(message, flush=True)
+    except Exception:  # noqa: BLE001 - stream fechado nunca derruba a execução
+        pass
+    try:
+        from core.win_runtime import append_log_line  # noqa: PLC0415
+
+        append_log_line(message)
+    except Exception:  # noqa: BLE001 - log best-effort
+        pass
+
+
 def should_show_log(command: str = "", response: str = "", informative_tool: bool = False, typed_command: bool = False) -> bool:
     """Decide se a interação exige leitura visual ou foi solicitada manualmente."""
     if typed_command or informative_tool:
@@ -168,6 +187,14 @@ class BackseatController(QObject):
         # --- Core ---
         self.config = ConfigManager()
         self.os = OSAdapter(self.config)
+        # Aquece o índice de apps/jogos em thread daemon: a thread Qt nunca
+        # varre disco ao abrir Configurações/Rotinas (cache hit < 30 ms).
+        prefetch_app_index = getattr(self.os, "prefetch_app_index", None)
+        if callable(prefetch_app_index):
+            try:
+                prefetch_app_index()
+            except Exception:  # noqa: BLE001 - prefetch nunca derruba o boot
+                pass
 
         # --- Skills ---
         self.timers = TimerManager()
@@ -572,7 +599,7 @@ class BackseatController(QObject):
                     handled, resposta, skip_tts = self.fast_router.route(transcript)
                     router_ms = (time.perf_counter() - route_start) * 1000.0
                     if handled:
-                        print(f"[FastPath] Executado localmente em {router_ms:.1f}ms", flush=True)
+                        _log_event(f"[FastPath] Executado localmente em {router_ms:.1f}ms")
                     else:
                         llm_start = time.perf_counter()
                         resposta = self.brain.ask(transcript)
@@ -667,7 +694,7 @@ class BackseatController(QObject):
                 handled, resposta, skip_tts = self.fast_router.route(user_text)
                 router_ms = (time.perf_counter() - route_start) * 1000.0
                 if handled:
-                    print(f"[FastPath] Executado localmente em {router_ms:.1f}ms", flush=True)
+                    _log_event(f"[FastPath] Executado localmente em {router_ms:.1f}ms")
                 else:
                     llm_start = time.perf_counter()
                     resposta = self.brain.ask(user_text)

@@ -1196,14 +1196,33 @@ class SettingsDialog(QDialog):
     # Aba Rotinas: lista + popup de criacao/edicao
     # ------------------------------------------------------------------ #
     def _routine_app_suggestions(self) -> list[str]:
-        """Apps/navegadores descobertos para popular o seletor do popup."""
+        """Apps/navegadores descobertos para popular o seletor do popup.
+
+        Usa o índice unificado do ``OSAdapter`` (``list_installed_apps``) com
+        snapshot cacheado e espera curtíssima — a thread Qt nunca faz varredura
+        de disco. Sem ``list_installed_apps`` (adapters legados/fakes de teste),
+        cai de volta para ``_discovered_app_names``.
+        """
         suggestions: list[str] = []
-        discover = getattr(self.os, "_discovered_app_names", None)
-        if callable(discover):
+        listed = getattr(self.os, "list_installed_apps", None)
+        if callable(listed):
             try:
-                suggestions.extend(str(name) for name in (discover() or []))
+                names = listed(max_wait=0.05)
+            except TypeError:
+                try:
+                    names = listed()
+                except Exception:
+                    names = []
             except Exception:
-                pass
+                names = []
+            suggestions.extend(str(name) for name in (names or []) if str(name).strip())
+        else:
+            discover = getattr(self.os, "_discovered_app_names", None)
+            if callable(discover):
+                try:
+                    suggestions.extend(str(name) for name in (discover() or []))
+                except Exception:
+                    pass
         apps_cfg = self.config.get("apps", {}) or {}
         if isinstance(apps_cfg, dict):
             suggestions.extend(str(key) for key in apps_cfg.keys())
