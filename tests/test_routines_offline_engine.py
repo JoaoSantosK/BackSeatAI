@@ -206,6 +206,33 @@ class TabUrlResolutionTests(unittest.TestCase):
     def test_unknown_plain_name_falls_back_to_com(self):
         self.assertEqual(resolve_tab_url("meusiteincrivel"), "https://www.meusiteincrivel.com")
 
+    def test_popular_v115_shortcuts_resolve_to_correct_hosts(self):
+        """Catálogo ampliado: sites populares que antes caíam em ``www.<slug>.com``."""
+        expected = {
+            "gemini": "https://gemini.google.com",
+            "Gemini": "https://gemini.google.com",
+            "claude": "https://claude.ai",
+            "calendar": "https://calendar.google.com",
+            "google calendar": "https://calendar.google.com",
+            "agenda": "https://calendar.google.com",
+            "meet": "https://meet.google.com",
+            "google meet": "https://meet.google.com",
+            "docs": "https://docs.google.com",
+            "google docs": "https://docs.google.com",
+            "sheets": "https://sheets.google.com",
+            "google sheets": "https://sheets.google.com",
+            "planilhas": "https://sheets.google.com",
+            "stackoverflow": "https://stackoverflow.com",
+            "stack overflow": "https://stackoverflow.com",
+            "notion": "https://www.notion.so",
+            "trello": "https://trello.com",
+            "figma": "https://www.figma.com",
+            "canva": "https://www.canva.com",
+        }
+        for entry, url in expected.items():
+            with self.subTest(entry=entry):
+                self.assertEqual(resolve_tab_url(entry), url)
+
 
 class BrowserDetectionTests(unittest.TestCase):
     def test_recognizes_browser_names_and_aliases(self):
@@ -517,11 +544,15 @@ def _fake_platform(name: str):
 
 @contextlib.contextmanager
 def _isolated_windows_env(tmp_dir: str, which=None):
-    """Ambiente Windows isolado: sem atalhos/instalações reais do runner.
+    """Ambiente Windows isolado: sem atalhos, Registro, jogos ou binários reais.
 
     Aponta ``APPDATA``/``ProgramData``/``LOCALAPPDATA``/``ProgramFiles`` para um
-    diretório temporário vazio (o ramo ``win32`` de ``resolve_app_command``
-    varre o Start Menu e ``_windows_app_paths``) e substitui ``shutil.which``.
+    diretório temporário vazio (Start Menu e ``_windows_app_paths``), substitui
+    ``shutil.which`` e **zera** as fontes que leem o host real: o Registro do
+    Windows (``winreg`` — ``App Paths``/``Uninstall``) e o índice de jogos do
+    ``GameLauncher``. Sem isso, um runner ``windows-latest`` com Chrome/Edge
+    instalados devolveria ``method="registry"`` e jogos reais vazariam para o
+    ``resolve_app_command``/índice do teste.
     """
     env = {
         "APPDATA": tmp_dir,
@@ -531,7 +562,10 @@ def _isolated_windows_env(tmp_dir: str, which=None):
         "ProgramFiles(x86)": tmp_dir,
     }
     with _fake_platform("win32"), patch.dict(os.environ, env):
-        with patch("core.os_adapter.shutil.which", side_effect=which or (lambda _name: None)):
+        with patch("core.os_adapter.shutil.which", side_effect=which or (lambda _name: None)), \
+                patch.object(OSAdapter, "_windows_app_path_records", return_value=[]), \
+                patch.object(OSAdapter, "_windows_uninstall_records", return_value=[]), \
+                patch.object(OSAdapter, "_installed_game_names", staticmethod(lambda: [])):
             yield
 
 

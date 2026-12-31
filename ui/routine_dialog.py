@@ -40,6 +40,7 @@ from skills.routines import (
     is_browser_app,
     normalize_routine_name,
 )
+from skills.text_normalizer import canonicalize_app_name
 
 _ERROR_STYLE = "color:#EF4444; font-size:11px;"
 _HINT_STYLE = "color:#A1A1AA; font-size:11px;"
@@ -83,15 +84,35 @@ class RoutineEditorDialog(QDialog):
     # Construção da UI
     # ------------------------------------------------------------------ #
     @staticmethod
+    def _suggestion_key(text: str) -> str:
+        """Chave de dedupe: colapsa ``chrome`` / ``Google Chrome`` / ``com.google.Chrome``."""
+        raw = str(text or "").strip()
+        if not raw:
+            return ""
+        candidate = raw
+        if " " not in raw and "." in raw:
+            candidate = raw.rsplit(".", 1)[-1]
+        try:
+            canonical = canonicalize_app_name(candidate)
+        except Exception:
+            canonical = candidate
+        return normalize_routine_name(canonical) or normalize_routine_name(raw)
+
+    @staticmethod
     def _build_suggestions(app_suggestions: Iterable[str]) -> list[str]:
-        """Sugestões do seletor de Apps: navegadores primeiro, depois descobertos."""
+        """Sugestões do seletor de Apps: navegadores primeiro, depois descobertos.
+
+        Deduplica por chave canônica normalizada preservando o primeiro rótulo
+        legível — o texto escolhido é exatamente o que vai para o ``config``.
+        """
         ordered: list[str] = ["firefox", "chrome", "edge", "brave", "opera", "vivaldi"]
-        seen = {item.casefold() for item in ordered}
+        seen = {RoutineEditorDialog._suggestion_key(item) for item in ordered}
         for item in app_suggestions or ():
             text = str(item or "").strip()
-            if not text or text.casefold() in seen:
+            key = RoutineEditorDialog._suggestion_key(text)
+            if not text or key in seen:
                 continue
-            seen.add(text.casefold())
+            seen.add(key)
             ordered.append(text)
         return ordered
 

@@ -47,6 +47,7 @@ __all__ = [
     "CACHE_TTL_SECONDS",
     "discover_games",
     "get_games",
+    "installed_game_names",
     "reset_cache",
     "search_games",
     "find_best_game",
@@ -1669,6 +1670,30 @@ def reset_cache() -> None:
     global _cache
     with _cache_lock:
         _cache = None
+
+
+def installed_game_names() -> list[str]:
+    """Nomes limpos dos jogos/launchers instalados (reaproveita o cache TTL).
+
+    Fonte única para o seletor de Apps das rotinas
+    (``OSAdapter.list_installed_apps``) e para o fallback de execução
+    (``OSAdapter.launch_app`` -> ``launch_game``). Não altera em nada a
+    descoberta (Steam/Epic/Heroic/Lutris/Riot): apenas lê :func:`get_games`.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    try:
+        games = get_games()
+    except Exception:  # noqa: BLE001 - descoberta nunca derruba quem chama
+        return names
+    for entry in games or ():
+        name = str(getattr(entry, "name", "") or "").strip()
+        key = _normalize_game_name(name)
+        if not name or not key or key in seen:
+            continue
+        seen.add(key)
+        names.append(name)
+    return names
 
 # --------------------------------------------------------------------------- #
 # Busca aproximada (fuzzy) e abertura

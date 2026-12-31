@@ -56,6 +56,31 @@ def _open_log_stream(path: Path) -> Optional[IO[str]]:
         return None
 
 
+def append_log_line(message: str) -> None:
+    """Anexa uma linha ao ``logs/backseatai.log`` (best-effort, nunca levanta).
+
+    Usado pelas linhas de telemetria ``[FastPath]``/``[OS]``/``[Routine]`` para
+    que a execução real fique registrada mesmo em build ``--windowed`` (sem
+    console). Nunca deve receber segredos/chaves — apenas eventos operacionais.
+    """
+    try:
+        text = str(message or "").rstrip("\n")
+        if not text:
+            return
+        # Suíte de testes não deve poluir o log real do usuário (o stdout já é
+        # capturado pelo unittest); o app congelado sempre grava.
+        if "unittest" in sys.modules and not is_frozen():
+            return
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > _LOG_MAX_BYTES:
+            path.write_text("", encoding="utf-8")
+        with open(path, "a", encoding="utf-8", errors="replace") as handle:
+            handle.write(text + "\n")
+    except Exception:  # noqa: BLE001 - log nunca pode derrubar o app
+        return
+
+
 def redirect_standard_streams() -> Optional[IO[str]]:
     """Redireciona ``stdout``/``stderr`` ausentes em binário ``--windowed``.
 
