@@ -31,7 +31,7 @@ from unittest.mock import MagicMock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from core import os_adapter as os_adapter_module
-from core.os_adapter import OSAdapter, _clean_subprocess_env
+from core.os_adapter import OSAdapter, _clean_subprocess_env, _normalize_env_path
 from skills.routine_runner import RoutineRunner
 from ui.routine_dialog import RoutineEditorDialog
 from ui.settings_dialog import SettingsDialog
@@ -279,7 +279,8 @@ class CleanSubprocessEnvTests(unittest.TestCase):
     def test_removes_pyinstaller_and_venv_leakage(self):
         venv = "/tmp/fake-venv"
         base_env = {
-            "PATH": f"{venv}/bin:/usr/bin:/bin",
+            # Entrada do venv com barra final (deve ser normalizada) + PATH POSIX.
+            "PATH": f"{venv}/bin/:/usr/bin:/bin",
             "LD_LIBRARY_PATH": "/tmp/_MEI123456:/usr/lib",
             "PYTHONHOME": "/tmp/_MEI123456",
             "PYTHONPATH": "/tmp/_MEI123456/base_library.zip",
@@ -290,24 +291,42 @@ class CleanSubprocessEnvTests(unittest.TestCase):
             "VIRTUAL_ENV": venv,
             "HOME": "/home/user",
         }
-        with patch.dict(os.environ, base_env, clear=True), patch.object(
-            sys, "prefix", venv
-        ), patch.object(sys, "base_prefix", "/usr"):
-            env = _clean_subprocess_env()
-        self.assertIsNotNone(env)
-        for key in (
-            "PYTHONHOME",
-            "PYTHONPATH",
-            "QT_PLUGIN_PATH",
-            "QML2_IMPORT_PATH",
-            "QT_QPA_PLATFORM",
-            "QT_QPA_PLATFORM_PLUGIN_PATH",
-            "VIRTUAL_ENV",
-            "LD_LIBRARY_PATH",
-        ):
-            self.assertNotIn(key, env)
-        self.assertEqual(env["PATH"], "/usr/bin:/bin")
-        self.assertEqual(env["HOME"], "/home/user")
+        # O ``PATH`` saneado é sempre POSIX (separador ``:`` e ``/``), mesmo num
+        # runner Windows de CI: exercita as 4 combinações host x ``os.pathsep``.
+        for platform_name in ("linux", "win32"):
+            for pathsep in (":", ";"):
+                with self.subTest(platform=platform_name, os_pathsep=pathsep):
+                    with _platform(platform_name), patch.object(
+                        os, "pathsep", pathsep
+                    ), patch.dict(os.environ, base_env, clear=True), patch.object(
+                        sys, "prefix", venv
+                    ), patch.object(sys, "base_prefix", "/usr"):
+                        env = _clean_subprocess_env()
+                    self.assertIsNotNone(env)
+                    for key in (
+                        "PYTHONHOME",
+                        "PYTHONPATH",
+                        "QT_PLUGIN_PATH",
+                        "QML2_IMPORT_PATH",
+                        "QT_QPA_PLATFORM",
+                        "QT_QPA_PLATFORM_PLUGIN_PATH",
+                        "VIRTUAL_ENV",
+                        "LD_LIBRARY_PATH",
+                    ):
+                        self.assertNotIn(key, env)
+                    self.assertEqual(env["PATH"], "/usr/bin:/bin")
+                    self.assertEqual(env["HOME"], "/home/user")
+
+    def test_normalize_env_path_uses_posix_separator(self):
+        """``_normalize_env_path`` normaliza ``\\`` -> ``/`` e tira a barra final."""
+        with _platform("linux"):
+            self.assertEqual(_normalize_env_path("/tmp/venv/bin/"), "/tmp/venv/bin")
+            self.assertEqual(_normalize_env_path(r"C:\proj\.venv\Scripts"), "C:/proj/.venv/Scripts")
+        with _platform("win32"):
+            # Em host Windows a comparação é case-insensitive (FS case-insensitive).
+            self.assertEqual(
+                _normalize_env_path(r"C:\Proj\.VENV\Scripts"), "c:/proj/.venv/scripts"
+            )
 
     def test_ld_library_path_orig_is_restored(self):
         env_in = {

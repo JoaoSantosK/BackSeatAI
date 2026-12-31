@@ -130,6 +130,20 @@ def _log_event(message: str) -> None:
         pass
 
 
+def _normalize_env_path(value: str) -> str:
+    """Normaliza uma entrada de ``PATH`` para comparação determinística.
+
+    O ambiente saneado é consumido apenas no Linux (``PATH`` com separador
+    ``:`` e paths POSIX), mas a suíte roda também em hosts Windows de CI:
+    normaliza sempre com ``/`` e sem barra final (em vez de ``os.path.normpath``,
+    que viraria ``\\`` no Windows) e aplica ``casefold`` só em ``win32``.
+    """
+    text = str(value or "").strip().replace("\\", "/")
+    while len(text) > 1 and text.endswith("/"):
+        text = text[:-1]
+    return text.casefold() if sys.platform == "win32" else text
+
+
 def _clean_subprocess_env() -> dict[str, str] | None:
     """Ambiente saneado para lançar apps externos no Linux (PyInstaller/venv).
 
@@ -160,26 +174,32 @@ def _clean_subprocess_env() -> dict[str, str] | None:
     for key in _ENV_STRIP_KEYS:
         env.pop(key, None)
 
-    venv_bin_dirs: set[str] = set()
+    # ``PATH`` do subprocesso é POSIX: separador ``:`` e diretórios com ``/``
+    # mesmo quando este módulo roda num runner Windows (nunca ``os.pathsep``/``Path``).
+    path_sep = ":"
+    venv_roots: list[str] = []
     prefix = str(getattr(sys, "prefix", "") or "")
     base_prefix = str(getattr(sys, "base_prefix", prefix) or prefix)
     venv_env = str(os.environ.get("VIRTUAL_ENV", "") or "")
     if prefix and (prefix != base_prefix or venv_env):
-        for candidate in (Path(prefix) / "bin", Path(prefix) / "Scripts"):
-            venv_bin_dirs.add(os.path.normpath(str(candidate)))
+        venv_roots.append(prefix)
     if venv_env:
-        for candidate in (Path(venv_env) / "bin", Path(venv_env) / "Scripts"):
-            venv_bin_dirs.add(os.path.normpath(str(candidate)))
+        venv_roots.append(venv_env)
+    venv_bin_dirs = {
+        _normalize_env_path(f"{root}/{leaf}")
+        for root in venv_roots
+        for leaf in ("bin", "Scripts")
+    }
 
     raw_path = str(env.get("PATH", "") or "")
     if raw_path and venv_bin_dirs:
         keep = [
             item
-            for item in raw_path.split(os.pathsep)
-            if item and os.path.normpath(item) not in venv_bin_dirs
+            for item in raw_path.split(path_sep)
+            if item and _normalize_env_path(item) not in venv_bin_dirs
         ]
         if keep:
-            env["PATH"] = os.pathsep.join(keep)
+            env["PATH"] = path_sep.join(keep)
     return env
 
 

@@ -544,11 +544,15 @@ def _fake_platform(name: str):
 
 @contextlib.contextmanager
 def _isolated_windows_env(tmp_dir: str, which=None):
-    """Ambiente Windows isolado: sem atalhos/instalações reais do runner.
+    """Ambiente Windows isolado: sem atalhos, Registro, jogos ou binários reais.
 
     Aponta ``APPDATA``/``ProgramData``/``LOCALAPPDATA``/``ProgramFiles`` para um
-    diretório temporário vazio (o ramo ``win32`` de ``resolve_app_command``
-    varre o Start Menu e ``_windows_app_paths``) e substitui ``shutil.which``.
+    diretório temporário vazio (Start Menu e ``_windows_app_paths``), substitui
+    ``shutil.which`` e **zera** as fontes que leem o host real: o Registro do
+    Windows (``winreg`` — ``App Paths``/``Uninstall``) e o índice de jogos do
+    ``GameLauncher``. Sem isso, um runner ``windows-latest`` com Chrome/Edge
+    instalados devolveria ``method="registry"`` e jogos reais vazariam para o
+    ``resolve_app_command``/índice do teste.
     """
     env = {
         "APPDATA": tmp_dir,
@@ -558,7 +562,10 @@ def _isolated_windows_env(tmp_dir: str, which=None):
         "ProgramFiles(x86)": tmp_dir,
     }
     with _fake_platform("win32"), patch.dict(os.environ, env):
-        with patch("core.os_adapter.shutil.which", side_effect=which or (lambda _name: None)):
+        with patch("core.os_adapter.shutil.which", side_effect=which or (lambda _name: None)), \
+                patch.object(OSAdapter, "_windows_app_path_records", return_value=[]), \
+                patch.object(OSAdapter, "_windows_uninstall_records", return_value=[]), \
+                patch.object(OSAdapter, "_installed_game_names", staticmethod(lambda: [])):
             yield
 
 
